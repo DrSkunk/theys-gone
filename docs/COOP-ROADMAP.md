@@ -127,7 +127,11 @@ with the host's missions.
    `BendCrowdSkeletalMeshActor_SwarmerB_C`, not AI pawns, so the scan cannot
    see them
    ([research log](REPLICATION-RESEARCH.md#what-a-woken-world-horde-is-made-of-2026-11-08-one-pc-one-game)).
-   Next: stream those components' positions to the guest.
+   Each member's position and facing can be read; its animation cannot, and
+   promotion to a full pawn returned none
+   ([research log](REPLICATION-RESEARCH.md#reading-a-woken-hordes-members-2026-11-08-one-pc-one-game)).
+   Next: find how a member's death shows, then stream member positions and
+   facing to the guest, animated there from movement.
    *Start:* `FinishEnemyScan` and `SharedEnemy` in `coop.cpp`,
    `src/coop/enemy.hpp` (`kEnemyMaxStreamed`, packets), `BendCrowdGroupHorde`
    and `HordeSwarmerPawn_C` in the reflection dump.

@@ -4365,3 +4365,43 @@ separate-PC behavior.
   pool; how a member's animation state and death can be read from its
   component; whether members are ever promoted to the pooled pawns in combat.
 - **Cleanup:** lab clone destroyed. Archive: `<archive>/wake-20261108-1724/`.
+
+## Reading a woken horde's members (2026-11-08, one PC, one game)
+
+- **Question:** what state of a woken horde's members can the host read for
+  streaming (position, facing, animation, death), and can a member be
+  promoted to a full pawn that the enemy scan already streams?
+- **Build:** worktree `anim-mirror-probe` after `3d51d95`. New
+  `wake-horde` modes: `members` (each visible `CrowdSkeletalMeshComponent`
+  with location, yaw, mesh, `AnimationMode`, `AnimScriptInstance`, its
+  `CurrentAsset`, `GetPosition` and `GetPlayRate`; the crowd manager's
+  `GetClosestIndividualHordeMembersPositions`; the group's controller and
+  `GetAnyMember` handle) and `promote` (the same, then
+  `RequestPromoteCrowdMember_Immediate` on that handle, 30 s, 100 m).
+- **Setup:** one lab instance, the Deck `missionstart.sav`, steps
+  `hibernate 10` by day, `members`, `promote`, `members`, `crowd-probe`
+  after each. Run `wake-20261108-1731`.
+- **Result:** PASS for position and facing; FAIL for animation state and for
+  promotion.
+- **Observed:**
+  - 10 visible members, 1 to 4 m from the player, each with its own yaw
+    that changes between probes, and meshes `swarmer_horde_a` to `_h`.
+  - Every member has `AnimationMode` 0, no `AnimScriptInstance`, and
+    position and play rate 0: its animation is not driven by an engine anim
+    instance.
+  - `GetClosestIndividualHordeMembersPositions` lists 0 positions with the
+    horde around the player.
+  - The group `HordeLL296_HordeGroup` has 10 members, 10 alive, 0 died, and
+    controller `BendCrowdController_4`; `GetAnyMember` returns handle 32768.
+  - `promote`: the call runs and returns no pawn; the 8 pooled
+    `HordeSwarmerPawn_C` stay parked and the scan streams 0.
+- **Derived:** the host can stream each member's position and facing from
+  its component; the guest has to animate members itself (for example from
+  their movement), because their animation is not readable through
+  reflection. Promotion is not a route to the guest: it gave no pawn here,
+  and only 8 horde pawns were pooled in every run, far fewer than a horde.
+- **Unknown:** how a member's death shows on its component (hidden,
+  removed or reused); whether promotion needs a different handle or
+  combat; whether the crowd manager's position list covers another horde
+  type.
+- **Cleanup:** lab clone destroyed. Archive: `<archive>/wake-20261108-1731/`.

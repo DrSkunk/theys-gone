@@ -4990,9 +4990,99 @@ bool WakeHibernating(UObject* localPawn, const FVector& me, int count, std::stri
               std::to_string(called) + " generate calls, group members " + std::to_string(members());
     return true;
 }
+// members [promote]: the visible crowd members (CrowdSkeletalMeshComponents, which a woken horde is made of) with
+// their animation state, the crowd manager's own list of individual horde member positions, and the controller of
+// the nearest horde group with members; promote asks the crowd manager to turn one of its members into a full pawn.
+bool HordeMembers(const FVector& me, bool promote, std::string& summary) {
+    int visible = 0, logged = 0;
+    for (auto c : LiveOf("CrowdSkeletalMeshComponent")) {
+        Call shown(c, "IsVisible");
+        if (!shown.invoke() || !shown.get<bool>("ReturnValue")) continue;
+        ++visible;
+        Call where(c, "K2_GetComponentLocation"), turn(c, "K2_GetComponentRotation");
+        FVector p = where.invoke() ? where.get<FVector>("ReturnValue") : FVector{};
+        float yaw = turn.invoke() ? turn.get<FRotator>("ReturnValue").yaw : 0.f;
+        float d = Distance(p, me);
+        if (d > 8000.f || logged >= 12) continue;
+        ++logged;
+        UObject* anim = PropOr<UObject*>(c, "AnimScriptInstance", nullptr);
+        UObject* asset = IsLive(anim) ? PropOr<UObject*>(anim, "CurrentAsset", nullptr) : nullptr;
+        UObject* mesh = PropOr<UObject*>(c, "SkeletalMesh", nullptr);
+        Call position(c, "GetPosition"), rate(c, "GetPlayRate");
+        Log("horde-members: %s of %s at %.0f m offset %.0f %.0f (z %.0f) yaw %.0f: mesh %s, mode %d, anim %s, "
+            "asset %s, position %.2f, rate %.2f",
+            Name(c).c_str(), IsLive(c->outer) ? Name(c->outer).c_str() : "none", d / 100, (p.x - me.x) / 100,
+            (p.y - me.y) / 100, (p.z - me.z) / 100, yaw, IsLive(mesh) ? Name(mesh).c_str() : "none",
+            PropOr<uint8_t>(c, "AnimationMode", 255), IsLive(anim) ? Name(anim->cls).c_str() : "none",
+            IsLive(asset) ? Name(asset).c_str() : "none", position.invoke() ? position.get<float>("ReturnValue") : -1.f,
+            rate.invoke() ? rate.get<float>("ReturnValue") : -1.f);
+    }
+    UObject* manager = FirstLive("BendCrowdManager");
+    int listed = -1, listedNear = 0;
+    float listedNearest = -1.f;
+    if (manager) {
+        Call closest(manager, "GetClosestIndividualHordeMembersPositions");
+        closest.set("fromThisPos", me);
+        if (closest.invoke() && closest.get<bool>("ReturnValue")) {
+            // The engine allocates the out array; it is left to leak, as this is a one-off debug call.
+            struct { FVector* data; int32_t count, capacity; } list = closest.get<decltype(list)>("listOfPos");
+            listed = list.count;
+            for (int32_t k = 0; list.data && k < list.count && k < 400; ++k) {
+                float d = Distance(list.data[k], me);
+                if (d < 8000.f) ++listedNear;
+                if (listedNearest < 0 || d < listedNearest) listedNearest = d;
+                if (k < 6)
+                    Log("horde-members: manager position %d offset %.0f %.0f (z %.0f), %.0f m", k,
+                        (list.data[k].x - me.x) / 100, (list.data[k].y - me.y) / 100, (list.data[k].z - me.z) / 100,
+                        d / 100);
+            }
+        } else {
+            listed = 0;
+        }
+    }
+    Log("horde-members: %d visible crowd members; manager lists %d horde member positions, %d within 80 m, nearest %.0f m",
+        visible, listed, listedNear, listedNearest / 100);
+    UObject* group = nullptr;
+    for (auto g : LiveOf("BendCrowdGenerator")) {
+        UObject* owner = PropOr<UObject*>(g, "Group", nullptr);
+        if (!IsLive(owner)) owner = ResolveWeak(PropOr<uint64_t>(g, "GroupPtr", 0));
+        if (IsLive(owner) && IntCall(owner, "GetNumMembers") > 0 &&
+            (!group || Distance(ActorLocation(g), me) < Distance(ActorLocation(group), me))) group = owner;
+    }
+    Call controllerOf(group, "GetController");
+    UObject* controller = group && controllerOf.invoke() ? controllerOf.get<UObject*>("ReturnValue") : nullptr;
+    uint16_t handle = 0xffff;
+    if (IsLive(controller)) {
+        Call any(controller, "GetAnyMember");
+        if (any.invoke()) handle = any.get<uint16_t>("ReturnValue");
+    }
+    Log("horde-members: group %s, members %d, alive %d, died %d; controller %s; any member handle %u",
+        IsLive(group) ? FullName(group).c_str() : "none", IsLive(group) ? IntCall(group, "GetNumMembers") : -1,
+        IsLive(group) ? IntCall(group, "GetNumMembersAlive") : -1, IsLive(group) ? IntCall(group, "GetNumMembersDied") : -1,
+        IsLive(controller) ? FullName(controller).c_str() : "none", handle);
+    summary = std::to_string(visible) + " visible crowd members, manager lists " + std::to_string(listed);
+    if (!promote) return true;
+    if (!manager || !IsLive(controller)) { summary += "; no manager or controller to promote with"; return false; }
+    Call promoteCall(manager, "RequestPromoteCrowdMember_Immediate");
+    promoteCall.set("CrowdMemberHandle", handle).set("ForcedPromotionTime", 30.f).set("ForcedPromotionMaxDist", 10000.f);
+    UObject* pawn = promoteCall.invoke() ? promoteCall.get<UObject*>("ReturnValue") : nullptr;
+    if (IsLive(pawn)) {
+        auto at = ActorLocation(pawn);
+        bool hidden = false;
+        GetBoolProp(pawn, "bHidden", hidden);
+        UObject* pawnController = PropOr<UObject*>(pawn, "Controller", nullptr);
+        Log("horde-members: promoted handle %u to %s at %.0f m offset %.0f %.0f, hidden %d, controller %s", handle,
+            FullName(pawn).c_str(), Distance(at, me) / 100, (at.x - me.x) / 100, (at.y - me.y) / 100, hidden,
+            IsLive(pawnController) ? Name(pawnController->cls).c_str() : "none");
+    } else {
+        Log("horde-members: promoting handle %u returned no pawn (call %s)", handle, promoteCall.ok() ? "ok" : "invalid");
+    }
+    summary += IsLive(pawn) ? "; promoted to " + Name(pawn->cls) : "; promotion returned no pawn";
+    return true;
+}
 } // namespace
 
-// wake-horde [info | generate N | manager N | activate | frenzy | scan | hibernate N]: the nearest non-global
+// wake-horde [info | generate N | manager N | activate | frenzy | scan | hibernate N | members | promote]: the nearest non-global
 // crowd group (horde groups first) with its generators and controller; generate asks its first generator for N
 // members 20 m ahead of the player that chase the player; manager asks the crowd manager for N members of the
 // group there; activate turns every generator on with a 300 m activation radius; frenzy sets the group's
@@ -5009,12 +5099,13 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, std::string& summary)
         if (words >> c) count = std::max(1, std::min(60, c));
     }
     if (mode != "info" && mode != "generate" && mode != "manager" && mode != "activate" && mode != "frenzy" &&
-        mode != "scan" && mode != "hibernate") {
-        summary = "mode must be info, generate, manager, activate, frenzy, scan or hibernate";
+        mode != "scan" && mode != "hibernate" && mode != "members" && mode != "promote") {
+        summary = "mode must be info, generate, manager, activate, frenzy, scan, hibernate, members or promote";
         return false;
     }
     auto me = ActorLocation(localPawn);
     if (mode == "scan") return HordeScan(me, summary);
+    if (mode == "members" || mode == "promote") return HordeMembers(me, mode == "promote", summary);
     if (mode == "hibernate") return WakeHibernating(localPawn, me, count, summary);
     UObject* group = nullptr;
     float best = 1e30f;
