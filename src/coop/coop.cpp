@@ -4153,8 +4153,9 @@ bool CrowdProbe() {
     if (!self.invoke()) return DebugError("crowd-probe: no player location");
     FVector me = self.get<FVector>("ReturnValue");
     auto actorClass = FindClass("Actor");
+    auto sceneClass = FindClass("SceneComponent");
     auto aiClass = FindClass("BendAIPawn");
-    struct Tally { int count = 0, nearby = 0; float nearest = 1e9f; };
+    struct Tally { int count = 0, nearby = 0, visibleNearby = 0; float nearest = 1e9f; };
     std::map<std::string, Tally> crowd;
     std::map<std::string, int> reasons;
     std::vector<std::string> samples;
@@ -4165,6 +4166,7 @@ bool CrowdProbe() {
         float dx = p.x - me.x, dy = p.y - me.y, dz = p.z - me.z;
         return std::sqrt(dx * dx + dy * dy + dz * dz) / 100.f;
     };
+    int meshSamples = 0;
     for (int32_t i = 0; i < ObjectCount(); ++i) {
         auto o = ObjectAt(i);
         if (!o || !IsLive(o) || !IsLive(o->cls) || IsDefaultOrArchetype(o)) continue;
@@ -4173,11 +4175,38 @@ bool CrowdProbe() {
         if (cls.find("Crowd") != std::string::npos) {
             auto& t = crowd[cls];
             ++t.count;
+            // Crowd members are shared-animation mesh components that all belong to one crowd actor, so a scene
+            // component is measured at its own location rather than its owner's.
+            bool isScene = !isActor && sceneClass && IsA(o, sceneClass);
             UObject* owner = isActor ? o : (IsLive(o->outer) && actorClass && IsA(o->outer, actorClass) ? o->outer : nullptr);
-            if (owner) {
-                float d = distanceTo(owner);
-                t.nearest = std::min(t.nearest, d);
-                if (d < 80) ++t.nearby;
+            float d = 1e9f;
+            FVector p{};
+            if (isScene) {
+                Call where(o, "K2_GetComponentLocation");
+                if (where.invoke()) {
+                    p = where.get<FVector>("ReturnValue");
+                    float dx = p.x - me.x, dy = p.y - me.y, dz = p.z - me.z;
+                    d = std::sqrt(dx * dx + dy * dy + dz * dz) / 100.f;
+                }
+            } else if (owner) {
+                d = distanceTo(owner);
+            }
+            t.nearest = std::min(t.nearest, d);
+            if (d < 80) {
+                ++t.nearby;
+                Call visible(o, "IsVisible");
+                bool shown = isScene && visible.invoke() && visible.get<bool>("ReturnValue");
+                if (shown) ++t.visibleNearby;
+                if (shown && cls.find("SkeletalMesh") != std::string::npos && meshSamples < 12) {
+                    ++meshSamples;
+                    auto asset = Prop(o, "SkeletalMesh");
+                    char line[260];
+                    std::snprintf(line, sizeof line, "%s %s of %s offset %.0f %.0f (z %.0f), %.0f m, mesh %s",
+                                  cls.c_str(), Name(o).c_str(), owner ? Name(owner).c_str() : "none",
+                                  (p.x - me.x) / 100, (p.y - me.y) / 100, (p.z - me.z) / 100, d,
+                                  IsLive(asset) ? Name(asset).c_str() : "none");
+                    samples.push_back(line);
+                }
             }
         }
         // Where hordes and their full pawns are, as move-by offsets (east, north metres).
@@ -4220,7 +4249,8 @@ bool CrowdProbe() {
         }
     }
     for (const auto& [cls, t] : crowd)
-        Log("crowd-probe: %s x%d, %d within 80 m, nearest %.0f m", cls.c_str(), t.count, t.nearby, t.nearest);
+        Log("crowd-probe: %s x%d, %d within 80 m (%d visible), nearest %.0f m", cls.c_str(), t.count, t.nearby,
+            t.visibleNearby, t.nearest);
     for (const auto& [what, n] : reasons) Log("crowd-probe: AI pawn %s x%d", what.c_str(), n);
     for (const auto& s : samples) Log("crowd-probe: near %s", s.c_str());
     Log("crowd-probe: %d crowd classes, %d AI pawn groups; the scan streams %d", static_cast<int>(crowd.size()),

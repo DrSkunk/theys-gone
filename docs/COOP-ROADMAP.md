@@ -123,7 +123,11 @@ with the host's missions.
    A later free-roam save woke a real world horde (Westfir), by day or night,
    through its Hibernate generator; the enemy scan streamed none of its members
    ([research log](REPLICATION-RESEARCH.md#a-real-world-horde-from-a-later-save-2026-11-08-one-pc-one-game)).
-   Next: the scan gap above, now testable with that horde.
+   Its members are visible `CrowdSkeletalMeshComponent`s on one shared
+   `BendCrowdSkeletalMeshActor_SwarmerB_C`, not AI pawns, so the scan cannot
+   see them
+   ([research log](REPLICATION-RESEARCH.md#what-a-woken-world-horde-is-made-of-2026-11-08-one-pc-one-game)).
+   Next: stream those components' positions to the guest.
    *Start:* `FinishEnemyScan` and `SharedEnemy` in `coop.cpp`,
    `src/coop/enemy.hpp` (`kEnemyMaxStreamed`, packets), `BendCrowdGroupHorde`
    and `HordeSwarmerPawn_C` in the reflection dump.

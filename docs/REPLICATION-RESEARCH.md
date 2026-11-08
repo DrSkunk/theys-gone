@@ -4330,3 +4330,38 @@ separate-PC behavior.
 - **Cleanup:** lab clones destroyed; the Deck save copy is kept outside the
   repo. Archives: `<archive>/wake-20261108-1521/` to
   `<archive>/wake-20261108-1559/`, and `<archive>/wake-20261108-1715/`.
+
+## What a woken world horde is made of (2026-11-08, one PC, one game)
+
+- **Question:** what are the woken Westfir horde's members, and why did
+  `crowd-probe` count no crowd meshes within 80 m?
+- **Build:** worktree `anim-mirror-probe` after `6414d14`. `crowd-probe`
+  measures crowd scene components at their own location
+  (`K2_GetComponentLocation`) instead of their owner actor's, counts visible
+  ones, and samples visible crowd skeletal meshes within 80 m with their
+  owner and mesh asset.
+- **Setup:** one lab instance, `[Research] PawnEnemies=1`, the Deck
+  `missionstart.sav` from the
+  [previous entry](#a-real-world-horde-from-a-later-save-2026-11-08-one-pc-one-game).
+  Steps: `wake-horde --arg scan`, `"hibernate 10"` by day, `scan` twice,
+  `crowd-probe` after each. Run `wake-20261108-1724`.
+- **Result:** PASS for identifying the members.
+- **Observed:**
+  - Before `hibernate`: no `CrowdSkeletalMeshComponent`. 13 s after it, the
+    group has 10 members and there are 10 `CrowdSkeletalMeshComponent`s,
+    all visible, 1 to 4 m from the player, through the two later probes.
+  - All 10 belong to one actor, `BendCrowdSkeletalMeshActor_SwarmerB_C_0`,
+    whose own location is 1380 m away; their meshes are `swarmer_horde_b`,
+    `_c`, `_f` and `_g`.
+  - The 988 `BendCrowdSharedAnimSkeletalMeshComponent`s stay invisible with
+    none within 80 m, so they are not the horde members here.
+  - The 8 pooled `HordeSwarmerPawn_C` stay hidden near the player; the scan
+    streams 0.
+- **Derived:** a woken horde's members are crowd mesh components on a
+  shared crowd actor, not AI pawns, so the enemy scan, which takes only
+  `BendAIPawn`s, cannot see them. The earlier probe's 0 within 80 m came from
+  measuring the owner actor.
+- **Unknown:** whether larger hordes use the same actor and component
+  pool; how a member's animation state and death can be read from its
+  component; whether members are ever promoted to the pooled pawns in combat.
+- **Cleanup:** lab clone destroyed. Archive: `<archive>/wake-20261108-1724/`.
