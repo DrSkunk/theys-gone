@@ -120,8 +120,8 @@ with the host's missions.
    ([research log](REPLICATION-RESEARCH.md#pawn-stand-ins-finding-a-stand-ins-weapons-without-an-object-scan-2026-11-08-one-pc-two-games)).
    The base save's horde could not be woken; it is too early in the story
    ([research log](REPLICATION-RESEARCH.md#waking-a-world-horde-2026-11-08-one-pc-one-game)).
-   A later free-roam save woke a real world horde (Westfir) at night through
-   its Hibernate generator; the enemy scan streamed none of its members
+   A later free-roam save woke a real world horde (Westfir), by day or night,
+   through its Hibernate generator; the enemy scan streamed none of its members
    ([research log](REPLICATION-RESEARCH.md#a-real-world-horde-from-a-later-save-2026-11-08-one-pc-one-game)).
    Next: the scan gap above, now testable with that horde.
    *Start:* `FinishEnemyScan` and `SharedEnemy` in `coop.cpp`,

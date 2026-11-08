@@ -4939,9 +4939,12 @@ bool HordeScan(const FVector& me, std::string& summary) {
         if (d > 100000.f) continue;
         UObject* group = PropOr<UObject*>(g, "Group", nullptr);
         if (!IsLive(group)) group = ResolveWeak(PropOr<uint64_t>(g, "GroupPtr", 0));
-        Log("horde-scan: generator %s (%s) at %.0f m: group %s, active %d, paused %d, activation radius %.0f m",
+        // The group loop above does not list the generators' Horde*_HordeGroup, so its count is logged here.
+        Log("horde-scan: generator %s (%s) at %.0f m: group %s (members %d), active %d, paused %d, "
+            "activation radius %.0f m",
             FullName(g).c_str(), Name(g->cls).c_str(), d / 100, IsLive(group) ? FullName(group).c_str() : "none",
-            BoolCall(g, "IsActive"), BoolCall(g, "IsPaused"), PropOr<float>(g, "ActivationRadius", -100.f) / 100);
+            IsLive(group) ? IntCall(group, "GetNumMembers") : -1, BoolCall(g, "IsActive"), BoolCall(g, "IsPaused"),
+            PropOr<float>(g, "ActivationRadius", -100.f) / 100);
     }
     summary = std::to_string(hordeMarkers) + " horde markers; nearest " +
               (nearest ? Name(nearest) + " at " + std::to_string(static_cast<int>(nearestDistance / 100)) + " m" : "none");

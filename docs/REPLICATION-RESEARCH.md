@@ -4274,14 +4274,17 @@ separate-PC behavior.
   mention a horde, and crowd groups and generators within 1 km with each
   generator's `Group`/`GroupPtr`) and `hibernate N` (unpause the nearest
   `Horde_Gen_Hibernate` generator, active ones first, and ask it for N
-  members 20 m ahead of the player). A queue-the-event mode
+  members 20 m ahead of the player). A rerun build also logs each
+  generator's group member count in `scan`. A queue-the-event mode
   (`SetNextAmbientEvent`) was tried and removed: there was no horde marker
   to queue.
 - **Setup:** one lab instance, `[Research] PawnEnemies=1`, the Steam Deck's
   `missionstart.sav` (day 823, 50 missions completed, not in a mission)
   copied read-only into the clone. Lab script steps: `move-by` toward the
   group, `time-shift` (+6 h each), the modes above, `crowd-probe` after
-  each step. Runs `wake-20261108-1521`, `-1524`, `-1532`, `-1553`, `-1559`.
+  each step. Runs `wake-20261108-1521`, `-1524`, `-1532`, `-1553`, `-1559`,
+  and a daytime rerun `-1715` (`hibernate 10` at 10.4 h, then `scan` about
+  every 13 s, two `time-shift`s, `scan` again).
 - **Save data (decoded with the sibling save editor):** the save has no horde
   on/off flag. Each horde has a `Horde<ID>_HordeGroup` record (POI state and
   `TotalDied`, 0 for every horde here) whose `DefendZone` names its sub-map,
@@ -4302,23 +4305,28 @@ separate-PC behavior.
     three are inactive; the Wapinitia Road and Metolius Lava Cave Hibernate
     generators are active and paused.
   - `hibernate 10` by day (10.3 h): the generator turns active and is paused
-    again immediately; 0 members. After two `time-shift`s (22.4 h) the group
-    reported 10 members before the second `hibernate 10`, and the
-    screenshots show a horde swarming the player at night until the session
-    ended about 50 s later.
+    again immediately, with 0 members right after the call. After two
+    `time-shift`s (22.4 h) the group reported 10 members before the second
+    `hibernate 10`, which added none, and the screenshots show a horde
+    swarming the player at night until the session ended about 50 s later.
+  - Daytime rerun (`-1715`): 0 members right after `hibernate 10` at 10.4 h,
+    10 members at the next `scan` 13 s later, still 10 through 16.4 h and
+    22.6 h, about 1 min 45 s in all. The screenshot 13 s after the call
+    shows the horde swarming the player in daylight.
   - `crowd-probe` during the horde: "the scan streams 0", 0 crowd meshes
     within 80 m, and the 8 pooled `HordeSwarmerPawn_C` hidden 1 to 3 m from
     the player. `frenzy` ran on the controller with no visible change.
 - **Derived:** a world horde is a sub-map with its own group and generator
-  boxes, not an ambient event. Whether night or the first `hibernate` call
-  filled the group is not separated: the members were counted only at the
-  second call. The visible horde is not taken by the enemy scan, and the
+  boxes, not an ambient event. `hibernate N` wakes it by day; night is not
+  needed, and the members arrive within 13 s of the call, not during it.
+  The visible horde is not taken by the enemy scan, and the
   probe's 80 m mesh count misses it, so the scan gap is real for world
   hordes.
 - **Unknown:** what the horde members are (crowd meshes, pooled pawns or
   both) and why the probe counts none nearby; whether the group fills at
-  night without `hibernate`; why Westfir's generators were inactive while
+  night without `hibernate`; why a second `hibernate 10` added no members;
+  why Westfir's generators were inactive while
   its neighbours' were paused.
 - **Cleanup:** lab clones destroyed; the Deck save copy is kept outside the
   repo. Archives: `<archive>/wake-20261108-1521/` to
-  `<archive>/wake-20261108-1559/`.
+  `<archive>/wake-20261108-1559/`, and `<archive>/wake-20261108-1715/`.
