@@ -4398,10 +4398,45 @@ separate-PC behavior.
 - **Derived:** the host can stream each member's position and facing from
   its component; the guest has to animate members itself (for example from
   their movement), because their animation is not readable through
-  reflection. Promotion is not a route to the guest: it gave no pawn here,
-  and only 8 horde pawns were pooled in every run, far fewer than a horde.
+  reflection. Promotion gave no pawn here, and only 8 horde pawns were
+  pooled in every run, far fewer than a horde, so it is not the main route
+  to the guest; why it returned none is not known (the handle does reach a
+  real member, see the next entry, and `SetCrowdPromotionMode` was not
+  tried).
 - **Unknown:** how a member's death shows on its component (hidden,
-  removed or reused); whether promotion needs a different handle or
-  combat; whether the crowd manager's position list covers another horde
+  removed or reused); what promotion needs (a promotion mode, combat or
+  a free pooled pawn); whether the crowd manager's position list covers another horde
   type.
 - **Cleanup:** lab clone destroyed. Archive: `<archive>/wake-20261108-1731/`.
+
+## Killing a woken horde member with fire (2026-11-08, one PC, one game)
+
+- **Question:** how does a horde member's death show, on its component and
+  in its group's counts?
+- **Build:** worktree `anim-mirror-probe` after `6f20c49`. New `wake-horde`
+  mode `burn`: the crowd manager's `AddStatusEffect` with
+  `MolotovFireStatusEffect_C` on the handle from the group controller's
+  `GetAnyMember`, 10 s, at 100 per second in the first run and
+  `max(1000, 2 × GetCrowdMemberMaxHealth)` in the second; `members` also
+  logs hidden member components within 80 m.
+- **Setup:** one lab instance, the Deck `missionstart.sav`, steps
+  `hibernate 10` by day, then `members`, `burn`, `members`, `members`,
+  `burn`, `members`, `crowd-probe` after each. Runs `wake-20261108-1738`
+  and `-1743`.
+- **Result:** FAIL: no member died.
+- **Observed:**
+  - `GetAnyMember` returns handle 32768 every time, and the burn lands on a
+    real member: the screenshots after the call show one, then several,
+    horde members on fire next to the player, still burning about 65 s
+    later, well past the 10 s duration.
+  - Member max health is 200; at 1000 per second the group still has 10
+    members, 10 alive and 0 died, and all 10 components stay visible, with
+    none hidden, through both runs.
+- **Derived:** the handle is valid for status effects, so 32768 is a member
+  handle and not an empty one. Fire from `AddStatusEffect` shows on the
+  member but did not kill it here; how a death shows is still unknown.
+- **Unknown:** why burning did no lethal damage (the effect's owner or
+  instigator, the player's god mode, or damage only from real hits); what
+  a member's death does to its component.
+- **Cleanup:** lab clones destroyed. Archives:
+  `<archive>/wake-20261108-1738/`, `<archive>/wake-20261108-1743/`.

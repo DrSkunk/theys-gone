@@ -130,8 +130,11 @@ with the host's missions.
    Each member's position and facing can be read; its animation cannot, and
    promotion to a full pawn returned none
    ([research log](REPLICATION-RESEARCH.md#reading-a-woken-hordes-members-2026-11-08-one-pc-one-game)).
-   Next: find how a member's death shows, then stream member positions and
-   facing to the guest, animated there from movement.
+   Fire from `AddStatusEffect` lands on a member but killed none
+   ([research log](REPLICATION-RESEARCH.md#killing-a-woken-horde-member-with-fire-2026-11-08-one-pc-one-game)).
+   Next: kill a member with real hits to see how its death shows, then
+   stream member positions and facing to the guest, animated there from
+   movement.
    *Start:* `FinishEnemyScan` and `SharedEnemy` in `coop.cpp`,
    `src/coop/enemy.hpp` (`kEnemyMaxStreamed`, packets), `BendCrowdGroupHorde`
    and `HordeSwarmerPawn_C` in the reflection dump.

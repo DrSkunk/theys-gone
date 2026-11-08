@@ -4992,17 +4992,25 @@ bool WakeHibernating(UObject* localPawn, const FVector& me, int count, std::stri
 }
 // members [promote]: the visible crowd members (CrowdSkeletalMeshComponents, which a woken horde is made of) with
 // their animation state, the crowd manager's own list of individual horde member positions, and the controller of
-// the nearest horde group with members; promote asks the crowd manager to turn one of its members into a full pawn.
-bool HordeMembers(const FVector& me, bool promote, std::string& summary) {
-    int visible = 0, logged = 0;
+// the nearest horde group with members; promote asks the crowd manager to turn one of its members into a full pawn,
+// and burn sets one of them on fire (AddStatusEffect with a fire status effect) to see how a member's death shows.
+bool HordeMembers(UObject* localPawn, const FVector& me, const std::string& action, std::string& summary) {
+    int visible = 0, hiddenNear = 0, total = 0, logged = 0;
     for (auto c : LiveOf("CrowdSkeletalMeshComponent")) {
+        ++total;
         Call shown(c, "IsVisible");
-        if (!shown.invoke() || !shown.get<bool>("ReturnValue")) continue;
-        ++visible;
+        bool isShown = shown.invoke() && shown.get<bool>("ReturnValue");
         Call where(c, "K2_GetComponentLocation"), turn(c, "K2_GetComponentRotation");
         FVector p = where.invoke() ? where.get<FVector>("ReturnValue") : FVector{};
         float yaw = turn.invoke() ? turn.get<FRotator>("ReturnValue").yaw : 0.f;
         float d = Distance(p, me);
+        if (!isShown) {
+            if (d < 8000.f && ++hiddenNear <= 12)
+                Log("horde-members: hidden %s at %.0f m offset %.0f %.0f (z %.0f)", Name(c).c_str(), d / 100,
+                    (p.x - me.x) / 100, (p.y - me.y) / 100, (p.z - me.z) / 100);
+            continue;
+        }
+        ++visible;
         if (d > 8000.f || logged >= 12) continue;
         ++logged;
         UObject* anim = PropOr<UObject*>(c, "AnimScriptInstance", nullptr);
@@ -5040,6 +5048,7 @@ bool HordeMembers(const FVector& me, bool promote, std::string& summary) {
             listed = 0;
         }
     }
+    Log("horde-members: %d crowd member components, %d hidden within 80 m", total, hiddenNear);
     Log("horde-members: %d visible crowd members; manager lists %d horde member positions, %d within 80 m, nearest %.0f m",
         visible, listed, listedNear, listedNearest / 100);
     UObject* group = nullptr;
@@ -5061,8 +5070,26 @@ bool HordeMembers(const FVector& me, bool promote, std::string& summary) {
         IsLive(group) ? IntCall(group, "GetNumMembersAlive") : -1, IsLive(group) ? IntCall(group, "GetNumMembersDied") : -1,
         IsLive(controller) ? FullName(controller).c_str() : "none", handle);
     summary = std::to_string(visible) + " visible crowd members, manager lists " + std::to_string(listed);
-    if (!promote) return true;
-    if (!manager || !IsLive(controller)) { summary += "; no manager or controller to promote with"; return false; }
+    if (action == "members") return true;
+    if (!manager || !IsLive(controller)) { summary += "; no manager or controller"; return false; }
+    if (action == "burn") {
+        UObject* effect = nullptr;
+        for (const char* name : {"MolotovFireStatusEffect_C", "NapalmFireStatusEffect_C", "FireBaseStatusEffect_C"})
+            if (!effect) effect = FindClass(name);
+        if (!effect) { summary += "; no fire status effect class loaded"; return false; }
+        Call maxHealthOf(controller, "GetCrowdMemberMaxHealth");
+        float maxHealth = maxHealthOf.invoke() ? maxHealthOf.get<float>("ReturnValue") : -1.f;
+        float rate = std::max(1000.f, maxHealth * 2);
+        Call burn(manager, "AddStatusEffect");
+        burn.set("CrowdMemberHandle", handle).set("Effect", effect).set("EffectOwner", localPawn)
+            .set("EffectInstigator", PropOr<UObject*>(localPawn, "Controller", nullptr))
+            .set("DamageRate", rate).set("Duration", 10.f);
+        bool called = burn.invoke();
+        Log("horde-members: burn handle %u with %s at %.0f per s (member max health %.0f): call %s", handle,
+            Name(effect).c_str(), rate, maxHealth, called ? "ok" : "failed");
+        summary += std::string("; burn ") + (called ? "called" : "failed");
+        return called;
+    }
     Call promoteCall(manager, "RequestPromoteCrowdMember_Immediate");
     promoteCall.set("CrowdMemberHandle", handle).set("ForcedPromotionTime", 30.f).set("ForcedPromotionMaxDist", 10000.f);
     UObject* pawn = promoteCall.invoke() ? promoteCall.get<UObject*>("ReturnValue") : nullptr;
@@ -5082,8 +5109,8 @@ bool HordeMembers(const FVector& me, bool promote, std::string& summary) {
 }
 } // namespace
 
-// wake-horde [info | generate N | manager N | activate | frenzy | scan | hibernate N | members | promote]: the nearest non-global
-// crowd group (horde groups first) with its generators and controller; generate asks its first generator for N
+// wake-horde [info | generate N | manager N | activate | frenzy | scan | hibernate N | members | promote | burn]:
+// the nearest non-global crowd group (horde groups first) with its generators and controller; generate asks its first generator for N
 // members 20 m ahead of the player that chase the player; manager asks the crowd manager for N members of the
 // group there; activate turns every generator on with a 300 m activation radius; frenzy sets the group's
 // controller frenzied. The nearest group can be a horde sub-map's empty Horde_Group blueprint while its
@@ -5099,13 +5126,14 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, std::string& summary)
         if (words >> c) count = std::max(1, std::min(60, c));
     }
     if (mode != "info" && mode != "generate" && mode != "manager" && mode != "activate" && mode != "frenzy" &&
-        mode != "scan" && mode != "hibernate" && mode != "members" && mode != "promote") {
-        summary = "mode must be info, generate, manager, activate, frenzy, scan, hibernate, members or promote";
+        mode != "scan" && mode != "hibernate" && mode != "members" && mode != "promote" &&
+        mode != "burn") {
+        summary = "mode must be info, generate, manager, activate, frenzy, scan, hibernate, members, promote or burn";
         return false;
     }
     auto me = ActorLocation(localPawn);
     if (mode == "scan") return HordeScan(me, summary);
-    if (mode == "members" || mode == "promote") return HordeMembers(me, mode == "promote", summary);
+    if (mode == "members" || mode == "promote" || mode == "burn") return HordeMembers(localPawn, me, mode, summary);
     if (mode == "hibernate") return WakeHibernating(localPawn, me, count, summary);
     UObject* group = nullptr;
     float best = 1e30f;
