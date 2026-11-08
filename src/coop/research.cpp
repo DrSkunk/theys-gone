@@ -4827,12 +4827,174 @@ std::vector<UObject*> ObjectList(UObject* o, const char* name) {
     result.assign(raw.data, raw.data + raw.count);
     return result;
 }
+
+bool BoolCall(UObject* o, const char* function) {
+    Call c(o, function);
+    return c.invoke() && c.get<bool>("ReturnValue");
+}
+
+bool BoolCallWith(UObject* o, const char* function, const char* param, UObject* value) {
+    Call c(o, function);
+    return c.set(param, value).invoke() && c.get<bool>("ReturnValue");
+}
+
+std::string NameProp(UObject* o, const char* name) {
+    int32_t index = 0;
+    return GetProp(o, name, index) ? NameString(index) : std::string();
+}
+
+std::string StrProp(UObject* o, const char* name) {
+    FStringRaw s{};
+    if (!GetProp(o, name, s) || !s.data || s.num <= 1 || s.num > 512 ||
+        !ReadableMemory(s.data, static_cast<size_t>(s.num) * sizeof(wchar_t))) return {};
+    std::string out;
+    for (int32_t i = 0; i + 1 < s.num; ++i) out += s.data[i] < 128 ? static_cast<char>(s.data[i]) : '?';
+    return out;
+}
+
+template <typename T> T PropOr(UObject* o, const char* name, T fallback) {
+    T value = fallback;
+    return GetProp(o, name, value) ? value : fallback;
+}
+
+UObject* FirstLive(const char* className) {
+    auto cls = FindClass(className);
+    for (int32_t i = 0; cls && i < ObjectCount(); ++i) {
+        auto o = ObjectAt(i);
+        if (o && IsLive(o) && !IsDefaultOrArchetype(o) && IsA(o, cls)) return o;
+    }
+    return nullptr;
+}
+
+std::vector<UObject*> LiveOf(const char* className) {
+    std::vector<UObject*> result;
+    auto cls = FindClass(className);
+    for (int32_t i = 0; cls && i < ObjectCount(); ++i) {
+        auto o = ObjectAt(i);
+        if (o && IsLive(o) && !IsDefaultOrArchetype(o) && IsA(o, cls)) result.push_back(o);
+    }
+    return result;
+}
+
+// scan: the ambient event manager with its running events, ambient event markers that mention a horde (none did
+// at Westfir: world hordes are their own AmbientHordes sub-maps, not ambient events), and the crowd groups and
+// generators within 1 km with each generator's owning group.
+bool HordeScan(const FVector& me, std::string& summary) {
+    UObject* events = FirstLive("BendAmbientEventManager");
+    if (events) {
+        Call next(events, "TimeUntilCheckingForNewEvent");
+        Call running(events, "GetRunningEvents");
+        struct { UObject** data; int32_t count, capacity; } list{};
+        if (running.invoke()) list = running.get<decltype(list)>("ReturnValue");
+        std::string names;
+        for (int32_t k = 0; list.data && k < list.count && k < 12; ++k)
+            if (IsLive(list.data[k])) names += " " + Name(list.data[k]) + "(" + StrProp(list.data[k], "EventName") + ")";
+        Log("horde-scan: ambient event manager %s: paused %d, mode %d, weight %.2f, next search in %.0f s, running %d:%s",
+            FullName(events).c_str(), BoolCall(events, "IsPaused"), PropOr<uint8_t>(events, "m_CurrentMode", 255),
+            PropOr<float>(events, "m_CurrentAmbientEventWeight", -1.f), next.invoke() ? next.get<float>("ReturnValue") : -1.f,
+            list.count, names.c_str());
+    } else {
+        Log("horde-scan: no BendAmbientEventManager");
+    }
+    UObject* nearest = nullptr;
+    float nearestDistance = 1e30f;
+    int markers = 0, hordeMarkers = 0;
+    for (auto m : LiveOf("BendAmbientEventMarker")) {
+        ++markers;
+        bool previouslyRunning = false;
+        GetBoolProp(m, "PreviouslyRunning", previouslyRunning);
+        std::string event = StrProp(m, "EventName"), umap = NameProp(m, "UMapFileName");
+        std::string text = event + " " + umap + " " + Name(m) + " " + Name(m->cls);
+        if (text.find("Horde") == std::string::npos && text.find("horde") == std::string::npos) continue;
+        ++hordeMarkers;
+        float d = Distance(ActorLocation(m), me);
+        if (d < nearestDistance) nearestDistance = d, nearest = m;
+        if (d > 300000.f) continue;
+        Log("horde-scan: marker %s (%s) event '%s' umap '%s' at %.0f m: available %d, conditions %d (mission %d, job %d), "
+            "not blocked %d, complete %d, running %d, loading %d, blacklisted %d, in range %d, class %d, choose result %d "
+            "fail %d tries %d, runs %d, previously running %d, near %.0f far %.0f remove %.0f m",
+            Name(m).c_str(), Name(m->cls).c_str(), event.c_str(), umap.c_str(), d / 100, BoolCall(m, "IsAvailable"),
+            BoolCall(m, "MeetsConditions"), BoolCall(m, "MeetsMissionConditions"), BoolCall(m, "MeetsJobConditions"),
+            BoolCall(m, "NotBlocked"), BoolCall(m, "IsComplete"),
+            events && BoolCallWith(events, "IsEventRunning", "AmbientEvent", m),
+            events && BoolCallWith(events, "IsEventLoading", "AmbientEvent", m),
+            events && BoolCallWith(events, "IsAmbientEventBlacklisted", "AmbientEventMarker", m),
+            events && BoolCallWith(events, "IsWithinDistanceParameters", "AmbientEvent", m),
+            PropOr<uint8_t>(m, "EventClass", 255), PropOr<uint8_t>(m, "ChooseEventResult", 255),
+            PropOr<uint8_t>(m, "ChooseEventFailReason", 255), PropOr<int32_t>(m, "ChooseEventNumTries", -1),
+            PropOr<int32_t>(m, "NumOfTimesRun", -1), previouslyRunning,
+            PropOr<float>(m, "NearDistance", -100.f) / 100, PropOr<float>(m, "FarDistance", -100.f) / 100,
+            PropOr<float>(m, "RemoveDistance", -100.f) / 100);
+    }
+    Log("horde-scan: %d ambient event markers, %d horde markers", markers, hordeMarkers);
+    for (auto g : LiveOf("BendCrowdGroup")) {
+        float d = Distance(ActorLocation(g), me);
+        if (d > 100000.f || Name(g->cls).find("Global") != std::string::npos) continue;
+        Log("horde-scan: group %s at %.0f m: members %d, alive %d, generators %d", FullName(g).c_str(), d / 100,
+            IntCall(g, "GetNumMembers"), IntCall(g, "GetNumMembersAlive"),
+            static_cast<int>(ObjectList(g, "Generators").size()));
+    }
+    for (auto g : LiveOf("BendCrowdGenerator")) {
+        float d = Distance(ActorLocation(g), me);
+        if (d > 100000.f) continue;
+        UObject* group = PropOr<UObject*>(g, "Group", nullptr);
+        if (!IsLive(group)) group = ResolveWeak(PropOr<uint64_t>(g, "GroupPtr", 0));
+        Log("horde-scan: generator %s (%s) at %.0f m: group %s, active %d, paused %d, activation radius %.0f m",
+            FullName(g).c_str(), Name(g->cls).c_str(), d / 100, IsLive(group) ? FullName(group).c_str() : "none",
+            BoolCall(g, "IsActive"), BoolCall(g, "IsPaused"), PropOr<float>(g, "ActivationRadius", -100.f) / 100);
+    }
+    summary = std::to_string(hordeMarkers) + " horde markers; nearest " +
+              (nearest ? Name(nearest) + " at " + std::to_string(static_cast<int>(nearestDistance / 100)) + " m" : "none");
+    return true;
+}
+
+// A horde sub-map holds Horde_Group and the Horde_Gen_Drink/Eat/Hibernate generator boxes; a sleeping horde's
+// Hibernate box is active and paused. hibernate N unpauses the nearest such box (active ones first) and asks it
+// for N members 20 m ahead of the player.
+bool WakeHibernating(UObject* localPawn, const FVector& me, int count, std::string& summary) {
+    UObject* best = nullptr;
+    float bestDistance = 1e30f;
+    bool bestActive = false;
+    for (auto g : LiveOf("BendCrowdGenerator")) {
+        if (Name(g).find("Hibernate") == std::string::npos) continue;
+        bool active = BoolCall(g, "IsActive");
+        float d = Distance(ActorLocation(g), me);
+        if ((active && !bestActive) || (active == bestActive && d < bestDistance))
+            best = g, bestDistance = d, bestActive = active;
+    }
+    if (!best) { summary = "no hibernate generator"; return false; }
+    UObject* group = PropOr<UObject*>(best, "Group", nullptr);
+    if (!IsLive(group)) group = ResolveWeak(PropOr<uint64_t>(best, "GroupPtr", 0));
+    auto members = [&] { return IsLive(group) ? IntCall(group, "GetNumMembers") : -1; };
+    Log("hibernate: %s at %.0f m: active %d, paused %d, group %s, members %d", FullName(best).c_str(),
+        bestDistance / 100, BoolCall(best, "IsActive"), BoolCall(best, "IsPaused"),
+        IsLive(group) ? FullName(group).c_str() : "none", members());
+    Call(best, "SetPaused").setBool("bPaused", false).invoke();
+    Call(best, "SetActive").setBool("bActive", true).invoke();
+    Call facing(localPawn, "K2_GetActorRotation");
+    float yaw = facing.invoke() ? facing.get<FRotator>("ReturnValue").yaw : 0.f;
+    float rad = yaw * 3.14159265f / 180.f;
+    int called = 0;
+    for (int k = 0; k < count; ++k) {
+        FVector at{me.x + std::cos(rad) * 2000.f + (k % 5) * 150.f, me.y + std::sin(rad) * 2000.f + (k / 5) * 150.f, me.z};
+        called += Call(best, "GenerateCrowdMember").set("Location", at).set("Rotation", FRotator{0, yaw + 180.f, 0})
+                      .setBool("bSpawnImmediately", true).set("SystemID", static_cast<int32_t>(0))
+                      .setBool("bForceChasePlayer", true).invoke() ? 1 : 0;
+    }
+    Log("hibernate: after unpause and %d generate calls: active %d, paused %d, members %d", called,
+        BoolCall(best, "IsActive"), BoolCall(best, "IsPaused"), members());
+    summary = "unpaused " + Name(best) + " at " + std::to_string(static_cast<int>(bestDistance / 100)) + " m, " +
+              std::to_string(called) + " generate calls, group members " + std::to_string(members());
+    return true;
+}
 } // namespace
 
-// wake-horde [info | generate N | manager N | activate | frenzy]: the nearest non-global crowd group (horde
-// groups first) with its generators and controller; generate asks its first generator for N members 20 m ahead of
-// the player that chase the player; manager asks the crowd manager for N members of the group there; activate
-// turns every generator on with a 300 m activation radius; frenzy sets the group's controller frenzied.
+// wake-horde [info | generate N | manager N | activate | frenzy | scan | hibernate N]: the nearest non-global
+// crowd group (horde groups first) with its generators and controller; generate asks its first generator for N
+// members 20 m ahead of the player that chase the player; manager asks the crowd manager for N members of the
+// group there; activate turns every generator on with a 300 m activation radius; frenzy sets the group's
+// controller frenzied. The nearest group can be a horde sub-map's empty Horde_Group blueprint while its
+// generators belong to the Horde*_HordeGroup next to it; scan and hibernate go through the generators instead.
 bool WakeHorde(UObject* localPawn, const std::string& arg, std::string& summary) {
     std::string mode = "info";
     int count = 10;
@@ -4843,11 +5005,14 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, std::string& summary)
         if (words >> m) mode = m;
         if (words >> c) count = std::max(1, std::min(60, c));
     }
-    if (mode != "info" && mode != "generate" && mode != "manager" && mode != "activate" && mode != "frenzy") {
-        summary = "mode must be info, generate, manager, activate or frenzy";
+    if (mode != "info" && mode != "generate" && mode != "manager" && mode != "activate" && mode != "frenzy" &&
+        mode != "scan" && mode != "hibernate") {
+        summary = "mode must be info, generate, manager, activate, frenzy, scan or hibernate";
         return false;
     }
     auto me = ActorLocation(localPawn);
+    if (mode == "scan") return HordeScan(me, summary);
+    if (mode == "hibernate") return WakeHibernating(localPawn, me, count, summary);
     UObject* group = nullptr;
     float best = 1e30f;
     for (const char* name : {"BendCrowdGroupHorde", "BendCrowdGroup"}) {
@@ -4865,6 +5030,8 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, std::string& summary)
     Call controllerOf(group, "GetController");
     UObject* controller = controllerOf.invoke() ? controllerOf.get<UObject*>("ReturnValue") : nullptr;
     auto generators = ObjectList(group, "Generators");
+    auto at = ActorLocation(group);
+    Log("wake-horde: group offset %.0f %.0f m (move-by units)", (at.x - me.x) / 100, (at.y - me.y) / 100);
     Log("wake-horde: group %s at %.0f m: members %d, alive %d, ever spawned %d, died %d; controller %s; %d generators",
         FullName(group).c_str(), best / 100, IntCall(group, "GetNumMembers"), IntCall(group, "GetNumMembersAlive"),
         IntCall(group, "GetNumMembersEverSpawned"), IntCall(group, "GetNumMembersDied"),

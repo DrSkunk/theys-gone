@@ -4263,3 +4263,62 @@ separate-PC behavior.
 - **Cleanup:** lab clones destroyed. The Deck save copy is kept outside the
   repo for the next attempt. Archives: `<archive>/wake-20261108-1315/` to
   `<archive>/wake-20261108-1354/`, `<archive>/crowd-20261108-1339/`.
+
+## A real world horde from a later save (2026-11-08, one PC, one game)
+
+- **Question:** with a later-game save outside a mission, can a world horde be
+  woken next to the player, and does the enemy scan take its members?
+- **Build:** worktree `anim-mirror-probe` after `2243520`. `wake-horde` info
+  also logs the group's offset in `move-by` units; new modes `scan` (the
+  ambient event manager and its running events, ambient event markers that
+  mention a horde, and crowd groups and generators within 1 km with each
+  generator's `Group`/`GroupPtr`) and `hibernate N` (unpause the nearest
+  `Horde_Gen_Hibernate` generator, active ones first, and ask it for N
+  members 20 m ahead of the player). A queue-the-event mode
+  (`SetNextAmbientEvent`) was tried and removed: there was no horde marker
+  to queue.
+- **Setup:** one lab instance, `[Research] PawnEnemies=1`, the Steam Deck's
+  `missionstart.sav` (day 823, 50 missions completed, not in a mission)
+  copied read-only into the clone. Lab script steps: `move-by` toward the
+  group, `time-shift` (+6 h each), the modes above, `crowd-probe` after
+  each step. Runs `wake-20261108-1521`, `-1524`, `-1532`, `-1553`, `-1559`.
+- **Save data (decoded with the sibling save editor):** the save has no horde
+  on/off flag. Each horde has a `Horde<ID>_HordeGroup` record (POI state and
+  `TotalDied`, 0 for every horde here) whose `DefendZone` names its sub-map,
+  for example `LostLake/AmbientHordes/11-13_HordeLL296_Westfir` (world cell
+  row 11, column 13), and a `Horde<ID>_<Place>_JobScript` record with
+  `JobUnlockedTime` 0. The save holds no time of day and no horde position
+  finer than the cell. The Deck's in-mission save (`ALL2`) loaded no group.
+- **Result:** PASS for waking a horde; FAIL for the enemy scan taking it.
+- **Observed:**
+  - The save starts 294 m from the Westfir sub-map. Its `Horde_Group`
+    (`BendCrowdGroupBP_C`) stays at 0 members and 0 generators by day
+    (9.9 h), at night (22.2 h) and 32 m away; `activate` and `generate` have
+    nothing to act on. This is the group `wake-horde` picks as nearest.
+  - `scan`: 19 to 40 ambient event markers nearby, none of them a horde. The
+    sub-map holds `Horde_Gen_Drink`, `Horde_Gen_Eat` and `Horde_Gen_Hibernate`
+    (`BendCrowdGeneratorBox_C`, 120 m activation radius), whose `GroupPtr` is
+    `HordeLL296_HordeGroup` (`BendCrowdGroup`), not `Horde_Group`. Westfir's
+    three are inactive; the Wapinitia Road and Metolius Lava Cave Hibernate
+    generators are active and paused.
+  - `hibernate 10` by day (10.3 h): the generator turns active and is paused
+    again immediately; 0 members. After two `time-shift`s (22.4 h) the group
+    reported 10 members before the second `hibernate 10`, and the
+    screenshots show a horde swarming the player at night until the session
+    ended about 50 s later.
+  - `crowd-probe` during the horde: "the scan streams 0", 0 crowd meshes
+    within 80 m, and the 8 pooled `HordeSwarmerPawn_C` hidden 1 to 3 m from
+    the player. `frenzy` ran on the controller with no visible change.
+- **Derived:** a world horde is a sub-map with its own group and generator
+  boxes, not an ambient event. Whether night or the first `hibernate` call
+  filled the group is not separated: the members were counted only at the
+  second call. The visible horde is not taken by the enemy scan, and the
+  probe's 80 m mesh count misses it, so the scan gap is real for world
+  hordes.
+- **Unknown:** what the horde members are (crowd meshes, pooled pawns or
+  both) and why the probe counts none nearby; whether the group fills at
+  night without `hibernate`; why Westfir's generators were inactive while
+  its neighbours' were paused.
+- **Cleanup:** lab clones destroyed; the Deck save copy is kept outside the
+  repo. Archives: `<archive>/wake-20261108-1521/` to
+  `<archive>/wake-20261108-1559/`.
