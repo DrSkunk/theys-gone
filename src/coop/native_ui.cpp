@@ -175,15 +175,13 @@ bool Navigate(Page& page, const session::Row& row) {
         if (page == Page::Root) return true;
         page = Page::Root;
         return false;
-    case Action::BrowseFriends: page = Page::Friends; break;
+    case Action::BrowseJoin: page = Page::Join; break;
     case Action::BrowsePublic: page = Page::Public; break;
-    case Action::BrowseLan: page = Page::Lan; break;
     case Action::OpenSettings: page = Page::Settings; break;
     case Action::Teleport:
         page = Page::Root;
         g_commands.push_back({row.action, row.index});
         return true; // close the menu; the teleport runs once gameplay resumes
-    case Action::HostSteam:
     case Action::HostLan:
     case Action::JoinFriend:
     case Action::JoinPublic:
@@ -1201,6 +1199,12 @@ bool ProbeRuntimeUi() {
     return true;
 }
 
+bool StartFromTitle() {
+    if (!IsLive(g_main.widget) || !MainPageActive()) return false;
+    MainClose(true);
+    return ContinueTitle();
+}
+
 bool ContinueTitle() {
     if (IsLive(g_main.widget) && MainPageActive()) {
         auto names = MainNames();
@@ -1265,7 +1269,7 @@ void Update(double now, const session::View& view, const session::EventLog& log)
     g_mainClass.Get(now);
     g_pauseClass.Get(now);
     g_hudClass.Get(now);
-    auto lines = log.Last(4);
+    auto lines = log.Last(1);
     MainUpdate(view, lines);
     PauseUpdate(view, lines);
     bool showLog = view.inGame && !MenuOpen() && now < g_hudLogUntil;

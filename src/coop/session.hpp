@@ -58,7 +58,7 @@ inline const char* VisibilityName(Visibility v) {
     switch (v) {
     case Visibility::Private: return "INVITE ONLY";
     case Visibility::Public: return "PUBLIC";
-    default: return "FRIENDS ONLY";
+    default: return "FRIENDS";
     }
 }
 inline Visibility NextVisibility(Visibility v) {
@@ -83,10 +83,12 @@ inline bool ParseVisibility(std::string value, Visibility& out) {
 }
 
 // ---- Native CO-OP menu ------------------------------------------------------------------------------
+// Drop-in model: with Steam, a player in gameplay always hosts their own lobby, and the visibility decides
+// who can join. The menu offers INVITE and JOIN instead of separate host/join paths per transport.
 
 enum class Kind : uint8_t { None, Steam, LanHost, LanJoin };
 
-enum class Page : uint8_t { Root, Friends, Public, Lan, Settings };
+enum class Page : uint8_t { Root, Join, Public, Settings };
 
 constexpr int kPaletteCount = 7;
 
@@ -96,11 +98,9 @@ inline const char* PaletteName(int index) {
 }
 
 enum class Action : uint8_t {
-    HostSteam,
-    HostLan,
-    BrowseFriends,
+    HostLan,    // only without Steam; with Steam the player hosts automatically
+    BrowseJoin, // JOIN GAME: friends' Steam lobbies and LAN hosts in one list
     BrowsePublic,
-    BrowseLan,
     JoinFriend,
     JoinPublic,
     JoinLan,
@@ -141,8 +141,11 @@ struct View {
     bool inGame = false;        // pause menu (gameplay) rather than the title menu
     bool steamAvailable = false;
     Kind kind = Kind::None;
-    bool host = true;           // this player owns the session
-    bool busy = false;          // a Steam lobby request is in flight
+    bool host = true;           // this player owns the session (false while joining someone)
+    bool busy = false;          // a Steam lobby create or join is in flight
+    bool searching = false;     // a public lobby search is in flight
+    bool canHost = true;        // false while the guest save sandbox is active (until restart)
+    bool startReady = true;     // guest: the host's save is installed (or the host shares no save)
     Visibility visibility = Visibility::Friends;
     bool connected = false;
     std::string partner;
@@ -153,9 +156,75 @@ struct View {
     std::string notice; // save transfer, friendly fire or error status, shown under the page status
 };
 
+// Whether to open this player's own Steam lobby now. Hosting starts with gameplay, never on the title
+// menu, and not while playing on a borrowed (sandboxed) host save.
+struct AutoHostState {
+    bool steamAvailable = false;
+    bool autoLan = false;   // Transport=udp hosts or joins over LAN at launch instead
+    bool inGameplay = false;
+    bool idle = false;      // no session, lobby, join or Steam request in flight
+    bool sandboxed = false; // the guest save sandbox is active
+};
+inline bool ShouldAutoHost(const AutoHostState& s) {
+    return s.steamAvailable && !s.autoLan && s.inGameplay && s.idle && !s.sandboxed;
+}
+
+// ---- Guest session end -----------------------------------------------------------------------------
+// A guest leaves the session as soon as it is over, so it never waits on a host that is gone. On a borrowed
+// (sandboxed) host save the guest then returns to the main menu, since nothing it does there is kept.
+
+enum class GuestEnd : uint8_t { None, Left, HostEnded, HostGone, Unreachable };
+
+constexpr double kHostGoneSeconds = 15;        // connected host silent this long: it is gone
+constexpr double kHostUnreachableSeconds = 20; // joined, but the host never answered
+constexpr double kReturnToTitleSeconds = 10;
+
+struct GuestLink {
+    bool guest = false;
+    bool everConnected = false;
+    double sinceJoin = 0;
+    double sincePacket = 0;
+    bool hostEnded = false;   // goodbye packet, or the Steam lobby lost its host
+    bool waitForHost = false; // Transport=udp: keep waiting for the configured host; only a goodbye ends it
+};
+
+inline GuestEnd CheckGuestLink(const GuestLink& l) {
+    if (!l.guest) return GuestEnd::None;
+    if (l.hostEnded) return GuestEnd::HostEnded;
+    if (l.waitForHost) return GuestEnd::None;
+    if (l.everConnected) return l.sincePacket >= kHostGoneSeconds ? GuestEnd::HostGone : GuestEnd::None;
+    return l.sinceJoin >= kHostUnreachableSeconds ? GuestEnd::Unreachable : GuestEnd::None;
+}
+
+// One notification that says what happened and what happens next.
+inline std::string GuestEndText(GuestEnd end, const std::string& host, bool sandboxed, bool inGame) {
+    std::string name = host.empty() ? "the host" : host;
+    std::string text;
+    switch (end) {
+    case GuestEnd::Left: text = "You left " + name + "'s session."; break;
+    case GuestEnd::HostEnded: text = (host.empty() ? "The host" : host) + " ended the session."; break;
+    case GuestEnd::HostGone: text = (host.empty() ? "The host" : host) + " stopped responding; the session has ended."; break;
+    case GuestEnd::Unreachable: text = "Couldn't reach " + name + "."; break;
+    default: return {};
+    }
+    if (!sandboxed) return text;
+    if (inGame)
+        return text + " Nothing you do on this copy of their save is kept. Returning to the main menu in " +
+               std::to_string(static_cast<int>(kReturnToTitleSeconds)) + " s; restart the game to play your own save.";
+    return text + " Restart the game to play your own save.";
+}
+
+// JOIN GAME lists a friend's lobby only when that friend owns it and it has a free slot, from the lobby
+// data its owner publishes ("owner" SteamID64, "full" 0/1). Missing data (not fetched yet, older builds)
+// keeps the friend listed.
+inline bool ListFriendLobby(uint64_t friendId, const std::string& owner, const std::string& full) {
+    if (!owner.empty() && owner != std::to_string(friendId)) return false;
+    return full != "1";
+}
+
 // Main menu rows 0-8 have native mouse targets; the pause list has ten entries.
 constexpr size_t kMaxRows = 9;
-constexpr size_t kMaxListEntries = kMaxRows - 2; // leaves room for REFRESH and BACK
+constexpr size_t kMaxListEntries = kMaxRows - 2; // leaves room for one action row and BACK
 
 // Cuts UTF-8 text to at most maxBytes without splitting a character.
 inline std::string TruncateUtf8(const std::string& text, size_t maxBytes) {
@@ -182,7 +251,7 @@ inline std::vector<Row> BuildRows(Page page, const View& v) {
         rows.push_back({"CAP: " + onOff(s.cap), Action::ToggleCap});
         rows.push_back({"ALLOW A PASSENGER: " + onOff(s.passengers), Action::TogglePassengers});
         // Friendly fire is per session and needs both players, so it is offered only while playing together.
-        if (v.inGame && v.kind != Kind::None)
+        if (v.inGame && v.connected)
             rows.push_back({s.friendlyFire        ? "FRIENDLY FIRE: ON - LETHAL" :
                             s.friendlyFireArmed   ? "FRIENDLY FIRE: PRESS AGAIN TO ENABLE" :
                                                     "FRIENDLY FIRE: OFF",
@@ -190,83 +259,77 @@ inline std::vector<Row> BuildRows(Page page, const View& v) {
         rows.push_back({"BACK", Action::Back});
         return rows;
     }
-    if (v.kind != Kind::None) {
-        if (!v.inGame) rows.push_back({v.host ? "START GAME" : "START GAME (JOIN HOST)", Action::Start});
-        if (v.kind == Kind::Steam && !v.busy) {
-            rows.push_back({"INVITE FRIENDS", Action::Invite});
-            if (v.host)
-                rows.push_back({std::string("VISIBILITY: ") + VisibilityName(v.visibility), Action::CycleVisibility});
-        }
-        rows.push_back({v.host ? "CLOSE SESSION" : "LEAVE SESSION", Action::Leave});
-        if (v.inGame && v.connected) rows.push_back({"TELEPORT TO PARTNER", Action::Teleport});
-        rows.push_back({"PLAYER SETTINGS", Action::OpenSettings});
+    if (page == Page::Join) {
+        // Steam friends first, then LAN hosts; FIND PUBLIC GAMES keeps its row even when the list is full.
+        size_t limit = kMaxListEntries - (v.steamAvailable ? 1 : 0);
+        for (size_t i = 0; i < v.friends.size() && rows.size() < limit; ++i)
+            rows.push_back({Upper(v.friends[i]), Action::JoinFriend, i});
+        for (size_t i = 0; i < v.lanHosts.size() && rows.size() < limit; ++i)
+            rows.push_back({Upper(v.lanHosts[i]), Action::JoinLan, i});
+        if (v.steamAvailable) rows.push_back({"FIND PUBLIC GAMES", Action::BrowsePublic});
         rows.push_back({"BACK", Action::Back});
         return rows;
     }
-    auto list = [&](const std::vector<std::string>& names, Action join) {
-        for (size_t i = 0; i < names.size() && i < kMaxListEntries; ++i) rows.push_back({Upper(names[i]), join, i});
+    if (page == Page::Public) {
+        for (size_t i = 0; i < v.publicLobbies.size() && i < kMaxListEntries; ++i)
+            rows.push_back({Upper(v.publicLobbies[i]), Action::JoinPublic, i});
         rows.push_back({"REFRESH", Action::Refresh});
         rows.push_back({"BACK", Action::Back});
-    };
-    switch (page) {
-    case Page::Friends: list(v.friends, Action::JoinFriend); break;
-    case Page::Public: list(v.publicLobbies, Action::JoinPublic); break;
-    case Page::Lan: list(v.lanHosts, Action::JoinLan); break;
-    default:
-        if (v.steamAvailable) {
-            rows.push_back({"HOST ONLINE GAME", Action::HostSteam});
-            rows.push_back({"JOIN A FRIEND", Action::BrowseFriends});
-            rows.push_back({"FIND PUBLIC GAMES", Action::BrowsePublic});
-        }
-        rows.push_back({"HOST LAN GAME", Action::HostLan});
-        rows.push_back({"JOIN LAN GAME", Action::BrowseLan});
-        rows.push_back({"PLAYER SETTINGS", Action::OpenSettings});
-        rows.push_back({"BACK", Action::Back});
-        break;
+        return rows;
     }
+    bool session = v.kind != Kind::None;
+    bool steamHost = v.kind == Kind::Steam && v.host;
+    bool guest = session && !v.host;
+    if (!v.inGame && session && (v.host || v.startReady)) rows.push_back({"START GAME", Action::Start});
+    if (steamHost && !v.busy && !v.connected) rows.push_back({"INVITE FRIEND", Action::Invite});
+    if (v.inGame && v.connected) rows.push_back({"TELEPORT TO PARTNER", Action::Teleport});
+    if (!v.connected && !guest) rows.push_back({"JOIN GAME", Action::BrowseJoin});
+    if (!session && !v.steamAvailable) rows.push_back({"HOST LAN GAME", Action::HostLan});
+    if (v.steamAvailable && v.canHost && (!session || steamHost))
+        rows.push_back({std::string("WHO CAN JOIN: ") + VisibilityName(v.visibility), Action::CycleVisibility});
+    // An empty Steam lobby is the player's own drop-in session; it has nothing to end.
+    if (guest || (session && v.connected) || v.kind == Kind::LanHost)
+        rows.push_back({v.host ? "END SESSION" : "LEAVE SESSION", Action::Leave});
+    rows.push_back({"PLAYER SETTINGS", Action::OpenSettings});
+    rows.push_back({"BACK", Action::Back});
     return rows;
 }
 
-inline const char* PageTitle(Page page, const View& v) {
-    if (page == Page::Settings) return "PLAYER SETTINGS";
-    if (v.kind == Kind::Steam) return "CO-OP LOBBY";
-    if (v.kind != Kind::None) return "LAN LOBBY";
+inline const char* PageTitle(Page page, const View&) {
     switch (page) {
-    case Page::Friends: return "JOIN A FRIEND";
+    case Page::Settings: return "PLAYER SETTINGS";
+    case Page::Join: return "JOIN GAME";
     case Page::Public: return "PUBLIC GAMES";
-    case Page::Lan: return "LAN GAMES";
     default: return "CO-OP";
     }
 }
 
-// One status line followed by the newest log entries, for the menu status text.
-inline std::string StatusText(Page page, const View& v, const std::vector<std::string>& log) {
-    std::string status;
-    if (page == Page::Settings) {
-        status = "Saved automatically. Your partner sees your colors.";
-        if (!v.notice.empty()) status += "\n" + v.notice;
-        for (const auto& line : log) status += "\n" + line;
-        return status;
+// The page's one-line state, then the notice and the newest log entries, for the menu status text.
+inline std::string SessionStatus(Page page, const View& v) {
+    switch (page) {
+    case Page::Settings: return "Saved automatically. Your partner sees your colors.";
+    case Page::Join:
+        return v.friends.empty() && v.lanHosts.empty() ? "No games found. Ask a friend to invite you." : "Choose a game to join";
+    case Page::Public: return v.searching ? "Searching..." : v.publicLobbies.empty() ? "No public games found" : "Public co-op games";
+    default: break;
     }
+    if (v.connected) return "Playing with " + v.partner;
     switch (v.kind) {
     case Kind::Steam:
-        status = v.busy ? "Steam lobby: working..." :
-                 std::string("Steam lobby (") + VisibilityName(v.visibility) + ") - " +
-                     (v.connected ? "playing with " + v.partner : v.host ? "waiting for a player" : "waiting for the host");
-        break;
-    case Kind::LanHost:
-        status = v.connected ? "LAN host - playing with " + v.partner : "LAN host - waiting for a player";
-        break;
-    case Kind::LanJoin:
-        status = v.connected ? "LAN - playing with " + v.partner : "LAN - connecting to the host...";
-        break;
-    default:
-        if (page == Page::Friends) status = v.friends.empty() ? "No friends are hosting a co-op lobby" : "Friends hosting a co-op lobby";
-        else if (page == Page::Public) status = v.busy ? "Searching..." : v.publicLobbies.empty() ? "No public games found" : "Public co-op games";
-        else if (page == Page::Lan) status = v.lanHosts.empty() ? "Looking for LAN games..." : "LAN games";
-        else status = v.steamAvailable ? "Play together over Steam or the local network" : "Steam unavailable - LAN only";
-        break;
+        if (!v.host) return v.busy ? "Joining..." : "Connecting to the host...";
+        return v.busy ? "Starting your session..." : "Hosting - waiting for a friend";
+    case Kind::LanHost: return "Hosting on LAN - waiting for a friend";
+    case Kind::LanJoin: return "Connecting to the host...";
+    default: break;
     }
+    if (!v.steamAvailable) return "Steam unavailable - LAN only";
+    if (!v.canHost) return "Restart the game to play your own save";
+    if (!v.inGame) return "Load your game to host, or join a friend";
+    return "Starting your session...";
+}
+
+inline std::string StatusText(Page page, const View& v, const std::vector<std::string>& log) {
+    std::string status = SessionStatus(page, v);
     if (!v.notice.empty()) status += "\n" + v.notice;
     for (const auto& line : log) status += "\n" + line;
     return status;

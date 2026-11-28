@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <deque>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace coop {
@@ -41,6 +42,8 @@ public:
     bool Searching() const { return listCall_ != 0; }
     // Player-facing session events ("X is connecting", ...) since the last call.
     std::vector<std::string> TakeEvents();
+    // True once after the host of the lobby this player joined left it (the session is over).
+    bool TakeHostEnded() { return std::exchange(hostEnded_, false); }
 
     bool Available() const { return ready_; }
     bool InLobby() const { return lobby_ != 0; }
@@ -74,6 +77,7 @@ private:
     uint64_t listCall_ = 0;
     double listSince_ = 0;
     bool announced_ = false;
+    bool hostEnded_ = false;
     std::deque<std::vector<char>> inbox_;
     uint16_t lastForeignVersion_ = 0;
     uint32_t lastSendResult_ = 1;

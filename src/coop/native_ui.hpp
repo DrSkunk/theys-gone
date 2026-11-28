@@ -18,6 +18,8 @@ void Configure(bool trace);
 bool ProbeRuntimeUi();
 // Invoke the game's Continue action only when the title menu visibly offers it as the first row.
 bool ContinueTitle();
+// Closes an open title CO-OP menu and continues the latest save, as START GAME does.
+bool StartFromTitle();
 // Before the original ProcessEvent; true swallows the event (the game never sees it).
 bool BeforeEvent(ue::UObject* obj, ue::UObject* fn, void* parms);
 // After the original ProcessEvent.

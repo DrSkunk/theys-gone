@@ -223,7 +223,7 @@ never read from disk.
 | `PlayerName` | empty | Empty uses the Steam persona name, or Deacon without Steam; up to 15 UTF-8 bytes |
 | `Transport` | `menu` | `udp` hosts or joins LAN automatically at startup using `PeerHost`/`PeerPort` |
 | `Port`, `PeerHost`, `PeerPort` | `27777`, empty, `27777` | LAN only. Never expose the port to the Internet |
-| `Visibility` | `friends` | `private`, `friends` or `public`; saved when changed in CO-OP |
+| `Visibility` | `friends` | Who can join this player's drop-in Steam lobby: `private` (invite only), `friends` or `public`; saved when changed in CO-OP |
 | `SteamApp` | `daysgone` | `spacewar` runs lobbies under app 480; both players must match |
 | `SteamPumpCallbacks` | `0` | Try `1` only if overlay invites never arrive |
 | `AnimIdle`, `AnimWalk`, `AnimRun`, `AnimSprint` | built in | Partner avatar animations by speed |
@@ -231,7 +231,7 @@ never read from disk.
 | `DebugTools`, `DebugFailSaveGuard` | `0` | See [debug tools](#debug-tools) |
 | `Discovery`, `MissionDiscovery`, `MenuDiscovery` | `0` | Read-only reverse-engineering logs |
 
-"Host decides" options travel in the host's state packets (protocol v13
+"Host decides" options travel in the host's state packets (protocol v14
 flags `kHostSave`, `kObjectiveSync`, `kFreeRoam`); a guest ignores its own
 values for them. `[Research]` keys are listed under the native-replication
 experiments below.
@@ -339,7 +339,7 @@ The experimental `net-*` path reads these `[Research]` options from
 | `WalkTarget=remote` | host | `net-walk` drives the remote guest's pawn |
 | `WalkConsume=1` | any | `net-walk` consumes the movement input itself after each step |
 
-`[Research] PawnEnemies=1` (both sides, read at startup, needs protocol v13 on
+`[Research] PawnEnemies=1` (both sides, read at startup, needs protocol v14 on
 both) is not part of the `net-*` path. It shows the owner's enemies as pawn
 stand-ins: a pawn of the enemy's own class without AI or collision, fed the
 movement, AI move request and anim state (`DMMO`, 15 Hz) and the one-shot,

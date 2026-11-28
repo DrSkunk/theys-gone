@@ -1133,45 +1133,164 @@ void TestSession() {
     assert(ParseVisibility("invite", v) && v == Visibility::Private);
     assert(!ParseVisibility("everyone", v) && v == Visibility::Private);
 
+    // Drop-in CO-OP menu. Title, no Steam: LAN only.
+    auto actions = [](const std::vector<Row>& rows) {
+        std::vector<Action> out;
+        for (const auto& row : rows) out.push_back(row.action);
+        return out;
+    };
+    using A = Action;
     View view;
-    auto root = BuildRows(Page::Root, view);
-    assert(root.size() == 4 && root[0].action == Action::HostLan && root[2].action == Action::OpenSettings &&
-           root[3].action == Action::Back);
+    assert(actions(BuildRows(Page::Root, view)) ==
+           (std::vector<A>{A::BrowseJoin, A::HostLan, A::OpenSettings, A::Back}));
+    // Title with Steam: join or set who can join; hosting starts with gameplay.
     view.steamAvailable = true;
-    root = BuildRows(Page::Root, view);
-    assert(root.size() == 7 && root[0].action == Action::HostSteam && root[1].action == Action::BrowseFriends &&
-           root[2].action == Action::BrowsePublic);
-    for (int i = 0; i < 12; ++i) view.friends.push_back("friend" + std::to_string(i));
-    auto friends = BuildRows(Page::Friends, view);
-    assert(friends.size() == kMaxRows);
-    assert(friends[0].label == "FRIEND0" && friends[6].index == 6 && friends[6].action == Action::JoinFriend);
-    assert(friends[7].action == Action::Refresh && friends[8].action == Action::Back);
-    assert(BuildRows(Page::Public, view).size() == 2);
-    assert(Upper("d\xc3\xa9" "acon") == "D\xc3\xa9" "ACON");
-
-    view.kind = Kind::Steam;
-    view.host = true;
-    view.visibility = Visibility::Public;
-    auto lobby = BuildRows(Page::Root, view);
-    assert(lobby.size() == 6 && lobby[0].action == Action::Start && lobby[1].action == Action::Invite);
-    assert(lobby[4].action == Action::OpenSettings);
-    assert(lobby[2].label == "VISIBILITY: PUBLIC" && lobby[3].label == "CLOSE SESSION");
+    auto root = BuildRows(Page::Root, view);
+    assert(actions(root) == (std::vector<A>{A::BrowseJoin, A::CycleVisibility, A::OpenSettings, A::Back}));
+    assert(root[1].label == "WHO CAN JOIN: FRIENDS");
+    assert(SessionStatus(Page::Root, view) == "Load your game to host, or join a friend");
+    // In gameplay before the own lobby exists.
     view.inGame = true;
-    assert(BuildRows(Page::Root, view).size() == 5);
-    view.connected = true;
-    auto playing = BuildRows(Page::Root, view);
-    assert(playing.size() == 6 && playing[3].action == Action::Teleport && playing[4].action == Action::OpenSettings);
-    view.connected = false;
-    view.host = false;
-    auto guest = BuildRows(Page::Root, view);
-    assert(guest.size() == 4 && guest[0].action == Action::Invite && guest[1].label == "LEAVE SESSION");
+    assert(SessionStatus(Page::Root, view) == "Starting your session...");
+    // After playing on a host's save: no hosting until restart, on the title menu as well.
+    view.canHost = false;
+    assert(SessionStatus(Page::Root, view) == "Restart the game to play your own save");
+    assert(actions(BuildRows(Page::Root, view)) == (std::vector<A>{A::BrowseJoin, A::OpenSettings, A::Back}));
+    view.inGame = false;
+    assert(SessionStatus(Page::Root, view) == "Restart the game to play your own save");
+    view.inGame = true;
+    view.canHost = true;
+    // Own lobby, nobody joined: invite, join someone else, or change who can join. Nothing to end.
+    view.kind = Kind::Steam;
+    view.visibility = Visibility::Friends;
+    root = BuildRows(Page::Root, view);
+    assert(actions(root) ==
+           (std::vector<A>{A::Invite, A::BrowseJoin, A::CycleVisibility, A::OpenSettings, A::Back}));
+    assert(root[2].label == "WHO CAN JOIN: FRIENDS");
+    assert(SessionStatus(Page::Root, view) == "Hosting - waiting for a friend");
     view.busy = true;
-    assert(BuildRows(Page::Root, view).size() == 3);
+    assert(actions(BuildRows(Page::Root, view)) ==
+           (std::vector<A>{A::BrowseJoin, A::CycleVisibility, A::OpenSettings, A::Back}));
+    view.busy = false;
+    // A public search is not a lobby request: INVITE stays.
+    view.searching = true;
+    assert(BuildRows(Page::Root, view)[0].action == A::Invite);
+    assert(SessionStatus(Page::Root, view) == "Hosting - waiting for a friend");
+    view.searching = false;
+    // A partner joined.
+    view.connected = true;
+    view.partner = "Boozer";
+    root = BuildRows(Page::Root, view);
+    assert(actions(root) ==
+           (std::vector<A>{A::Teleport, A::CycleVisibility, A::Leave, A::OpenSettings, A::Back}));
+    assert(root[2].label == "END SESSION");
+    assert(SessionStatus(Page::Root, view) == "Playing with Boozer");
+    // Back on the title menu with the lobby: START GAME continues the save.
+    view.inGame = false;
+    assert(BuildRows(Page::Root, view)[0].action == A::Start);
+    // Guest in someone's game.
+    view.inGame = true;
+    view.host = false;
+    root = BuildRows(Page::Root, view);
+    assert(actions(root) == (std::vector<A>{A::Teleport, A::Leave, A::OpenSettings, A::Back}));
+    assert(root[1].label == "LEAVE SESSION");
+    view.connected = false;
+    view.busy = true;
+    assert(SessionStatus(Page::Root, view) == "Joining...");
+    assert(actions(BuildRows(Page::Root, view)) == (std::vector<A>{A::Leave, A::OpenSettings, A::Back}));
+    // Guest on the title menu: START GAME only once the host's save is ready (fallback for the automatic start).
+    view.inGame = false;
+    view.busy = false;
+    view.startReady = false;
+    assert(actions(BuildRows(Page::Root, view)) == (std::vector<A>{A::Leave, A::OpenSettings, A::Back}));
+    view.startReady = true;
+    assert(actions(BuildRows(Page::Root, view)) == (std::vector<A>{A::Start, A::Leave, A::OpenSettings, A::Back}));
+    assert(SessionStatus(Page::Root, view) == "Connecting to the host...");
+    // LAN.
     view = {};
+    view.kind = Kind::LanHost;
+    view.inGame = true;
+    assert(actions(BuildRows(Page::Root, view)) ==
+           (std::vector<A>{A::BrowseJoin, A::Leave, A::OpenSettings, A::Back}));
+    assert(SessionStatus(Page::Root, view) == "Hosting on LAN - waiting for a friend");
     view.kind = Kind::LanJoin;
     view.host = false;
-    auto lan = BuildRows(Page::Root, view);
-    assert(lan.size() == 4 && lan[0].label == "START GAME (JOIN HOST)" && lan[1].action == Action::Leave);
+    assert(actions(BuildRows(Page::Root, view)) == (std::vector<A>{A::Leave, A::OpenSettings, A::Back}));
+
+    // JOIN GAME lists Steam friends, then LAN hosts, with FIND PUBLIC GAMES kept on a full list.
+    View join;
+    join.steamAvailable = true;
+    assert(actions(BuildRows(Page::Join, join)) == (std::vector<A>{A::BrowsePublic, A::Back}));
+    assert(SessionStatus(Page::Join, join) == "No games found. Ask a friend to invite you.");
+    join.friends = {"boozer"};
+    join.lanHosts = {"Deck (192.168.1.5)"};
+    auto list = BuildRows(Page::Join, join);
+    assert(list.size() == 4 && list[0].label == "BOOZER" && list[0].action == A::JoinFriend &&
+           list[1].label == "DECK (192.168.1.5)" && list[1].action == A::JoinLan && list[1].index == 0);
+    for (int i = 0; i < 12; ++i) join.friends.push_back("friend" + std::to_string(i));
+    list = BuildRows(Page::Join, join);
+    assert(list.size() == kMaxListEntries + 1 && list[5].action == A::JoinFriend &&
+           list[6].action == A::BrowsePublic && list[7].action == A::Back);
+    join.steamAvailable = false;
+    join.friends.clear();
+    assert(actions(BuildRows(Page::Join, join)) == (std::vector<A>{A::JoinLan, A::Back}));
+    View pub;
+    pub.searching = true;
+    assert(SessionStatus(Page::Public, pub) == "Searching...");
+    pub.searching = false;
+    pub.busy = true; // a lobby request does not mean searching
+    assert(SessionStatus(Page::Public, pub) == "No public games found");
+    pub.publicLobbies = {"a", "b"};
+    assert(actions(BuildRows(Page::Public, pub)) == (std::vector<A>{A::JoinPublic, A::JoinPublic, A::Refresh, A::Back}));
+    assert(Upper("d\xc3\xa9" "acon") == "D\xc3\xa9" "ACON");
+
+    // Guest session end: goodbye or lost Steam host at once, a silent host after 15 s, an unanswered join after 20 s.
+    GuestLink link{true, true, 100, 1, false, false};
+    assert(CheckGuestLink(link) == GuestEnd::None);
+    link.sincePacket = kHostGoneSeconds;
+    assert(CheckGuestLink(link) == GuestEnd::HostGone);
+    link.hostEnded = true;
+    assert(CheckGuestLink(link) == GuestEnd::HostEnded);
+    link = {true, false, kHostUnreachableSeconds - 1, 1e9, false, false};
+    assert(CheckGuestLink(link) == GuestEnd::None);
+    link.sinceJoin = kHostUnreachableSeconds;
+    assert(CheckGuestLink(link) == GuestEnd::Unreachable);
+    link.waitForHost = true; // Transport=udp keeps waiting; only a goodbye ends it
+    assert(CheckGuestLink(link) == GuestEnd::None);
+    link.hostEnded = true;
+    assert(CheckGuestLink(link) == GuestEnd::HostEnded);
+    link.guest = false;
+    assert(CheckGuestLink(link) == GuestEnd::None);
+    assert(GuestEndText(GuestEnd::HostEnded, "Boozer", false, true) == "Boozer ended the session.");
+    assert(GuestEndText(GuestEnd::HostEnded, "Boozer", true, true) ==
+           "Boozer ended the session. Nothing you do on this copy of their save is kept. Returning to the main menu "
+           "in 10 s; restart the game to play your own save.");
+    assert(GuestEndText(GuestEnd::Left, "", true, false) ==
+           "You left the host's session. Restart the game to play your own save.");
+    assert(GuestEndText(GuestEnd::HostGone, "", false, true) == "The host stopped responding; the session has ended.");
+    assert(GuestEndText(GuestEnd::Unreachable, "Boozer", false, false) == "Couldn't reach Boozer.");
+    assert(GuestEndText(GuestEnd::None, "Boozer", true, true).empty());
+
+    // Friend lobbies: only the friend's own lobby with a free slot; unknown data keeps the friend listed.
+    assert(ListFriendLobby(7, "", ""));
+    assert(ListFriendLobby(7, "7", "0"));
+    assert(!ListFriendLobby(7, "8", "0"));  // the friend is a guest in someone else's lobby
+    assert(!ListFriendLobby(7, "7", "1"));  // already playing with someone
+    assert(!ListFriendLobby(7, "", "1"));
+
+    // Hosting is automatic only in gameplay, with Steam, outside any session and not on a borrowed save.
+    AutoHostState host{true, false, true, true, false};
+    assert(ShouldAutoHost(host));
+    for (auto change : {&AutoHostState::steamAvailable, &AutoHostState::inGameplay, &AutoHostState::idle}) {
+        auto off = host;
+        off.*change = false;
+        assert(!ShouldAutoHost(off));
+    }
+    for (auto change : {&AutoHostState::autoLan, &AutoHostState::sandboxed}) {
+        auto on = host;
+        on.*change = true;
+        assert(!ShouldAutoHost(on));
+    }
 
     // PLAYER SETTINGS: values live in the labels; friendly fire only while playing together.
     View player;
@@ -1183,14 +1302,16 @@ void TestSession() {
     assert(settings[5].action == Action::Back);
     assert(std::string(PageTitle(Page::Settings, player)) == "PLAYER SETTINGS");
     player.inGame = true;
-    player.kind = Kind::LanHost;
+    player.kind = Kind::Steam; // own lobby, nobody joined: no friendly fire row
+    assert(BuildRows(Page::Settings, player).size() == 6);
+    player.connected = true;
     player.settings.friendlyFireArmed = true;
     settings = BuildRows(Page::Settings, player);
     assert(settings.size() == 7 && settings[5].label == "FRIENDLY FIRE: PRESS AGAIN TO ENABLE");
     player.settings.friendlyFire = true;
     assert(BuildRows(Page::Settings, player)[5].label == "FRIENDLY FIRE: ON - LETHAL");
     assert(std::string(PaletteName(6)) == "Violet" && std::string(PaletteName(7)) == "Invalid");
-    for (const auto& page : {Page::Root, Page::Friends, Page::Public, Page::Lan, Page::Settings}) {
+    for (const auto& page : {Page::Root, Page::Join, Page::Public, Page::Settings}) {
         View full;
         full.steamAvailable = true;
         for (int i = 0; i < 30; ++i) {
@@ -1203,18 +1324,15 @@ void TestSession() {
 
     View status;
     status.kind = Kind::LanHost;
-    assert(std::string(PageTitle(Page::Root, status)) == "LAN LOBBY");
+    assert(std::string(PageTitle(Page::Root, status)) == "CO-OP");
     for (auto visibility : {Visibility::Private, Visibility::Friends, Visibility::Public}) {
         Visibility parsed;
         assert(ParseVisibility(VisibilityKey(visibility), parsed) && parsed == visibility);
     }
-    assert(StatusText(Page::Root, status, {"A connected", "A disconnected"}) ==
-           "LAN host - waiting for a player\nA connected\nA disconnected");
-    status.kind = Kind::Steam;
-    status.connected = true;
-    status.partner = "Boozer";
-    assert(StatusText(Page::Root, status, {}) == "Steam lobby (FRIENDS ONLY) - playing with Boozer");
-    assert(std::string(PageTitle(Page::Lan, View{})) == "LAN GAMES");
+    status.notice = "Receiving host save 40%";
+    assert(StatusText(Page::Root, status, {"Boozer disconnected"}) ==
+           "Hosting on LAN - waiting for a friend\nReceiving host save 40%\nBoozer disconnected");
+    assert(std::string(PageTitle(Page::Join, View{})) == "JOIN GAME");
 
     assert(TruncateUtf8("abc", 5) == "abc");
     assert(TruncateUtf8("ab\xc3\xa9", 3) == "ab");
@@ -1600,6 +1718,16 @@ int main() {
     assert(coop::DecodeState(data, sizeof packet, decoded) && (decoded.flags & coop::kHostSave));
     packet.flags |= coop::kPawnEnemies;
     assert(coop::DecodeState(data, sizeof packet, decoded) && (decoded.flags & coop::kPawnEnemies));
+    // A goodbye sets extra.kLeaving with no other flag; with any flag, or an unknown extra bit, it is malformed.
+    packet.extra = coop::kLeaving;
+    assert(!coop::DecodeState(data, sizeof packet, decoded));
+    auto savedFlags = packet.flags;
+    packet.flags = 0;
+    assert(coop::DecodeState(data, sizeof packet, decoded) && decoded.extra == coop::kLeaving);
+    packet.extra = 1 << 1;
+    assert(!coop::DecodeState(data, sizeof packet, decoded));
+    packet.extra = 0;
+    packet.flags = savedFlags;
     // The guest follows the host's session options; objective sync only rides on a shared host save.
     using coop::HostOptionFlags, coop::HostOptions;
     assert(HostOptionFlags({true, true, false}) == (coop::kHostSave | coop::kObjectiveSync));

@@ -60,6 +60,12 @@ void UdpPeer::Browse() {
     hasPeer_ = false;
 }
 
+void UdpPeer::Poll(double) {
+    if (hasPeer_ || (mode_ != Mode::Idle && mode_ != Mode::Browse)) return;
+    StatePacket ignored;
+    while (Receive(ignored)) {}
+}
+
 void UdpPeer::DropPartner() {
     if (mode_ == Mode::Listen) hasPeer_ = false;
 }

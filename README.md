@@ -103,15 +103,44 @@ The release also includes a `.sha256` checksum file.
 
 ## Set up a session
 
-Open **CO-OP** in the game's title menu or pause menu. These are native game
-widgets. You can host before loading a save or
-open a session while already playing. Sessions currently hold **two players**.
+Co-op is drop-in: once you load your game, you are hosting, and **WHO CAN
+JOIN** decides who may join you. Sessions hold **two players**. **CO-OP** is in
+the game's title menu and pause menu, drawn with the game's own widgets:
+
+| Row | What it does |
+|---|---|
+| **INVITE FRIEND** | Opens Steam's invite dialog for your game |
+| **JOIN GAME** | Lists friends' games and LAN hosts; also **FIND PUBLIC GAMES** |
+| **WHO CAN JOIN** | **FRIENDS** (default), **INVITE ONLY** or **PUBLIC**; saved to `TheysGone.ini` |
+| **TELEPORT TO PARTNER** | While playing together |
+| **LEAVE SESSION** / **END SESSION** | Guest leaves, or host ends it for both |
+| **PLAYER SETTINGS** | Colors, cap, passenger and friendly fire; see below |
+
+To play together:
+
+1. **Host:** load your game. Steam friends can now join you; to choose who
+   joins, set **WHO CAN JOIN** to **INVITE ONLY** and use pause →
+   **CO-OP → INVITE FRIEND** or the Steam overlay.
+2. **Guest:** accept the Steam invite, or choose **CO-OP → JOIN GAME** and pick
+   the host, from the title menu or while playing. On the title menu the game
+   starts onto the host's save as soon as it arrives; if it does not,
+   **START GAME** does the same.
+
+Joining someone closes your own session. While you play on a host's save,
+your own session does not reopen until you restart the game (see the save
+sandbox below).
+
+When a session ends, the guest gets one message saying why: the host ended
+it, the host stopped responding (15 s without traffic), the host could not be
+reached (20 s after joining), or the guest left. A guest on the host's save
+then returns to the main menu after 10 s, because nothing done on that copy is
+kept. Restart the game to play your own save again.
 
 ### LAN
 
-Choose **HOST LAN GAME**. On the other PC choose **JOIN LAN GAME**, then select
-the host from the local-network list. Use **CLOSE SESSION** / **LEAVE SESSION**
-to disconnect without restarting the game.
+With Steam running, LAN players use the same steps: Steam routes local traffic
+directly. Without Steam, choose **HOST LAN GAME** on one PC; the other PC
+finds it under **JOIN GAME**.
 
 For automatic LAN hosting/joining instead of choosing in the menu, create a
 text file named `TheysGone.ini` next to `TheysGone.asi` (or edit it if
@@ -176,9 +205,7 @@ This is the host's choice; the joining player follows it automatically:
 With the sandbox active, guest progress is disposable, including after the
 host leaves, until the guest restarts the game. To play on separate saves
 instead, the host sets `HostSave=0` in its `TheysGone.ini`. A cached snapshot
-can lag a recent host save, so check progress after a transfer. When a
-session ends, the game reminds the guest that the sandbox stays active until
-restart.
+can lag a recent host save, so check progress after a transfer.
 
 In one-PC tests, fast travel left the guest behind. Teleport can help regroup,
 but once placed a guest in a ceiling; have the partner stand on open ground
@@ -204,16 +231,15 @@ PlayerName=
 Visibility=friends
 ```
 
-1. **Host:** choose **CO-OP → HOST ONLINE GAME**, then **INVITE FRIENDS** to
-   open Steam's invite dialog. **VISIBILITY** cycles between invite-only,
-   friends-only, and public; it can also be changed from the pause menu.
-2. **Guest:** accept the Steam invite, choose **JOIN A FRIEND**, or use
-   **FIND PUBLIC GAMES** for public mod lobbies.
-3. At the title menu, **START GAME** invokes the game's normal Continue action
-   on this PC. It does not remotely start the other player's game.
-4. Steam persona names are used by default. Connection events appear in the
-   lobby log and as native HUD notifications during gameplay. This is an
-   event log, not typed text chat.
+- Each player in gameplay owns a two-slot Steam lobby that Steam friends can
+  join, unless **WHO CAN JOIN** or `Visibility` says otherwise. An invite-only
+  lobby is hidden from the JOIN GAME list; accepting a Steam invite has not
+  been verified in a two-PC test yet.
+- **START GAME** on the title menu invokes the game's normal Continue action
+  on this PC. It does not remotely start the other player's game.
+- Steam persona names are used by default. Joins, departures and errors
+  appear as one line in the CO-OP menu and as native HUD notifications during
+  gameplay.
 
 #### Spacewar (optional, untested)
 
@@ -281,7 +307,7 @@ select it (Enter, A or click) to cycle to the next one:
   Sand, Charcoal or Violet. Your partner sees your colors.
 - **CAP**: ON/OFF.
 - **ALLOW A PASSENGER**: ON/OFF, whether your partner may ride on your bike.
-- **FRIENDLY FIRE** (pause menu, only during a session): select once to see
+- **FRIENDLY FIRE** (pause menu, only while a partner is connected): select once to see
   *PRESS AGAIN TO ENABLE*, again for *ON - LETHAL*; one press turns it off.
 
 Changes are saved automatically to `TheysGone.ini` next to the .asi, which is
@@ -332,7 +358,7 @@ names, account IDs, IP addresses and local paths before sharing it. A healthy
 start looks like this:
 
 ```text
-Theys Gone … starting (protocol v13)
+Theys Gone … starting (protocol v14)
 ProcessEvent hook installed
 GNames via pointer at rva 0x…, … names
 network: UDP port 27777 open

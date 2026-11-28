@@ -48,7 +48,7 @@ class SaveTransferTest(unittest.TestCase):
 
 class ProtocolTest(unittest.TestCase):
     def test_wire_size_matches_plugin(self):
-        self.assertEqual(fake_peer.SIZE, 145)
+        self.assertEqual(fake_peer.SIZE, 146)
 
     def test_menu_pause_and_protocol_version(self):
         header = Path(__file__).parents[1] / 'src/coop/protocol.hpp'

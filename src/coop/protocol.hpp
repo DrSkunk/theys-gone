@@ -7,7 +7,7 @@
 namespace coop {
 
 constexpr uint32_t kMagic = 0x4F434744; // "DGCO"
-constexpr uint16_t kProtocolVersion = 13;
+constexpr uint16_t kProtocolVersion = 14;
 
 enum StateFlags : uint16_t {
     kHasPawn = 1 << 0,
@@ -28,6 +28,11 @@ enum StateFlags : uint16_t {
     kFreeRoam = 1 << 14,      // distant players simulate the enemies around them
     // Both: this machine runs [Research] PawnEnemies (enemies as pawn stand-ins); used only when both set it.
     kPawnEnemies = 1 << 15,
+};
+
+// StatePacket.extra (v14): flags beyond the full 16-bit field.
+enum ExtraFlags : uint8_t {
+    kLeaving = 1 << 0, // goodbye: the sender is ending or leaving the session; flags must be 0 and nothing else applies
 };
 
 struct SessionOptions {
@@ -92,9 +97,10 @@ struct StatePacket {
     uint8_t worldWeather;
     uint8_t worldTransitionRate;
     uint8_t storyMission; // MissionID of the story mission the sender's game runs (0 = none)
+    uint8_t extra;        // ExtraFlags
 };
 #pragma pack(pop)
-static_assert(sizeof(StatePacket) == 145, "wire format");
+static_assert(sizeof(StatePacket) == 146, "wire format");
 
 inline bool DecodeState(const char* data, int len, StatePacket& out) {
     if (len != static_cast<int>(sizeof(StatePacket))) return false;
@@ -103,6 +109,8 @@ inline bool DecodeState(const char* data, int len, StatePacket& out) {
         (out.flags & ~(kHasPawn | kInVehicle | kHasBike | kPassenger | kFriendlyFire |
                        kAcceptPassengers | kAlive | kSyncBikes | kWorldState | kSyncEnemies | kSeparated | kMenuPause |
                        kHostSave | kObjectiveSync | kFreeRoam | kPawnEnemies))) return false;
+    if (out.extra & ~kLeaving) return false;
+    if ((out.extra & kLeaving) && out.flags != 0) return false;
     const float values[] = {out.pos[0], out.pos[1], out.pos[2], out.yaw, out.pitch,
                             out.vel[0], out.vel[1], out.vel[2], out.bikePos[0], out.bikePos[1], out.bikePos[2],
                             out.bikeRotation[0], out.bikeRotation[1], out.bikeRotation[2], out.damage, out.health,

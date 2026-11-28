@@ -17,7 +17,7 @@ import struct
 import time
 
 MAGIC = 0x4F434744
-VERSION = 13
+VERSION = 14
 HAS_PAWN = 1
 WORLD_STATE = 1 << 8
 SYNC_ENEMIES = 1 << 9
@@ -26,6 +26,7 @@ HOST_SAVE = 1 << 12  # host session options; a real guest follows them
 OBJECTIVE_SYNC = 1 << 13
 FREE_ROAM = 1 << 14
 PAWN_ENEMIES = 1 << 15  # [Research] PawnEnemies on the sender
+LEAVING = 1  # StatePacket.extra: goodbye; the sender ends or leaves the session
 STORY_MAGIC = 0x54534D44
 STORY_VERSION = 3
 STORY_FORMAT = '<IHBBIIIIHHI'
@@ -35,9 +36,9 @@ OBJECTIVE_PROGRESS_VERSION = 1
 OBJECTIVE_PROGRESS_FORMAT = '<IHBBII48s48s'
 OBJECTIVE_PROGRESS_SIZE = struct.calcsize(OBJECTIVE_PROGRESS_FORMAT)
 BASE_FORMAT = '<IHHII3fff3f16s'
-FORMAT = BASE_FORMAT + '6I7f4BIfBBIffBBB'
+FORMAT = BASE_FORMAT + '6I7f4BIfBBIffBBBB'
 SIZE = struct.calcsize(FORMAT)
-assert SIZE == 145
+assert SIZE == 146
 POSE_MAGIC = 0x534F5044
 ENEMY_INFO_MAGIC = 0x4E454D44
 ENEMY_INFO_VERSION = 2
@@ -333,13 +334,13 @@ def encode(seq, time_ms, pos, yaw, pitch, vel, name, flags=HAS_PAWN, *,
            damage=0.0, bike_pos=(0.0, 0.0, 0.0), bike_rotation=(0.0, 0.0, 0.0),
            jacket=0, trousers=0, cap_color=0, cap=1, attack_kind=0, health=100.0,
            actions=0, weapon_type=0, shot_sequence=0, world_time_of_day=0.0,
-           world_relative_time=0.0, world_weather=0, world_transition_rate=0, story_mission=0):
+           world_relative_time=0.0, world_weather=0, world_transition_rate=0, story_mission=0, extra=0):
     return struct.pack(FORMAT, MAGIC, VERSION, flags, seq & 0xFFFFFFFF, time_ms & 0xFFFFFFFF,
                        *pos, yaw, pitch, *vel, name.encode()[:15],
                        session, target_session, consent, target_consent, attack_id, attack_ack,
                        damage, *bike_pos, *bike_rotation, jacket, trousers, cap_color, cap, attack_kind, health,
                        actions, weapon_type, shot_sequence & 0xFFFFFFFF, world_time_of_day,
-                       world_relative_time, world_weather, world_transition_rate, story_mission)
+                       world_relative_time, world_weather, world_transition_rate, story_mission, extra)
 
 
 def decode(data):
@@ -350,8 +351,8 @@ def decode(data):
     session, target_session, consent, target_consent, attack_id, attack_ack = values[14:20]
     damage, bx, by, bz, bp, byaw, br = values[20:27]
     jacket, trousers, cap_color, cap, attack_kind, health, actions, weapon_type, shot_sequence = values[27:36]
-    world_time_of_day, world_relative_time, world_weather, world_transition_rate, story_mission = values[36:]
-    if magic != MAGIC or version != VERSION or flags & ~0xFFFF:
+    world_time_of_day, world_relative_time, world_weather, world_transition_rate, story_mission, extra = values[36:]
+    if magic != MAGIC or version != VERSION or flags & ~0xFFFF or extra & ~LEAVING or (extra & LEAVING and flags):
         return None
     if any(not math.isfinite(v) or abs(v) > 1e8 for v in (x, y, z, yaw, pitch, vx, vy, vz, damage,
                                                         bx, by, bz, bp, byaw, br, health,
@@ -381,7 +382,7 @@ def decode(data):
             'actions': actions, 'weapon_type': weapon_type, 'shot_sequence': shot_sequence,
             'world_time_of_day': world_time_of_day, 'world_relative_time': world_relative_time,
             'world_weather': world_weather, 'world_transition_rate': world_transition_rate,
-            'story_mission': story_mission}
+            'story_mission': story_mission, 'extra': extra}
 
 
 def circle_state(anchor, t, radius, speed):

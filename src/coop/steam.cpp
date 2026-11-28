@@ -327,7 +327,7 @@ void SteamPeer::Poll(double now) {
     if (pending_ != Pending::None && !pendingSince_) pendingSince_ = now;
     if (pending_ != Pending::None && now - pendingSince_ > 20) {
         Log("steam: %s timed out", pending_ == Pending::Create ? "creating the lobby" : "joining the lobby");
-        Announce(pending_ == Pending::Create ? "Creating the lobby timed out" : "Joining the lobby timed out");
+        if (pending_ == Pending::Join) Announce("Joining timed out");
         // Steam can still finish the call later; keep watching it so a late lobby gets left.
         if (pendingCall_ && staleCalls_.size() < 8) staleCalls_.push_back({pendingCall_, pending_});
         pending_ = Pending::None;
@@ -363,10 +363,7 @@ void SteamPeer::HandleEvents() {
             pending_ = Pending::None;
             pendingCall_ = 0;
             if (e.c == kResultOK && e.a) Entered(e.a, true);
-            else {
-                Log("steam: creating the lobby failed (result %u)", e.c);
-                Announce("Could not create a Steam lobby");
-            }
+            else Log("steam: creating the lobby failed (result %u)", e.c);
             break;
         case kLobbyEnter:
             if (pending_ != Pending::Join || e.a != pendingLobby_) {
@@ -417,10 +414,7 @@ void SteamPeer::PollCall() {
         bool ok = VCall<bool>(api.utils, slot::kGetAPICallResult, call, static_cast<void*>(&result),
                               static_cast<int>(sizeof result), kLobbyCreated, &failed);
         if (ok && !failed && result.result == kResultOK && result.lobby) Entered(result.lobby, true);
-        else {
-            Log("steam: creating the lobby failed (result %u, io failure %d)", result.result, failed);
-            Announce("Could not create a Steam lobby");
-        }
+        else Log("steam: creating the lobby failed (result %u, io failure %d)", result.result, failed);
     } else if (kind == Pending::Join) {
         LobbyEnter result{};
         bool ok = VCall<bool>(api.utils, slot::kGetAPICallResult, call, static_cast<void*>(&result),
@@ -489,7 +483,6 @@ void SteamPeer::Host(session::Visibility visibility) {
     uint64_t call = VCall<uint64_t>(api.matchmaking, slot::kCreateLobby, session::SteamLobbyType(visibility), 2);
     if (!call) {
         Log("steam: Steam refused to create a lobby");
-        Announce("Steam refused to create a lobby");
         return;
     }
     pendingCall_ = call;
@@ -510,7 +503,6 @@ void SteamPeer::SetVisibility(session::Visibility visibility) {
         if (!VCall<bool>(api.matchmaking, slot::kSetLobbyData, lobby_, "visibility", session::VisibilityKey(visibility)))
             Announce("Visibility changed, but Steam could not update the lobby description");
         Log("steam: lobby visibility is now %s", session::VisibilityName(visibility));
-        Announce(std::string("Lobby is now ") + session::VisibilityName(visibility));
     } else {
         Log("steam: Steam refused to change the lobby visibility");
         Announce("Could not change lobby visibility");
@@ -599,7 +591,6 @@ void SteamPeer::Leave() {
     ClosePartnerSession();
     VCall<void>(api.matchmaking, slot::kLeaveLobby, lobby_);
     Log("steam: left lobby %llu", static_cast<unsigned long long>(lobby_));
-    Announce("Left the Steam lobby");
     lobby_ = owner_ = 0;
     members_.clear();
     inbox_.clear();
@@ -622,12 +613,13 @@ void SteamPeer::Entered(uint64_t lobby, bool created) {
         std::string name = name_.empty() ? PersonaName() : name_;
         VCall<bool>(api.matchmaking, slot::kSetLobbyData, lobby, "tgg", version.c_str());
         VCall<bool>(api.matchmaking, slot::kSetLobbyData, lobby, "name", name.c_str());
+        VCall<bool>(api.matchmaking, slot::kSetLobbyData, lobby, "owner", std::to_string(self_).c_str());
+        VCall<bool>(api.matchmaking, slot::kSetLobbyData, lobby, "full", "0");
         if (!VCall<bool>(api.matchmaking, slot::kSetLobbyData, lobby, "visibility", session::VisibilityKey(visibility_)))
-            Announce("Steam could not publish the lobby visibility description");
+            Log("steam: could not publish the lobby visibility description");
         VCall<bool>(api.matchmaking, slot::kSetLobbyJoinable, lobby, true);
         Log("steam: hosting %s lobby %llu; invite a friend from the co-op menu or the Steam overlay",
             session::VisibilityName(visibility_), static_cast<unsigned long long>(lobby));
-        Announce(std::string("Hosting a Steam lobby (") + session::VisibilityName(visibility_) + ")");
     } else {
         const char* value = VCall<const char*>(api.matchmaking, slot::kGetLobbyData, lobby, "tgg");
         if (!value || version != value) {
@@ -637,8 +629,8 @@ void SteamPeer::Entered(uint64_t lobby, bool created) {
             Leave();
             return;
         }
-        Log("steam: joined lobby %llu", static_cast<unsigned long long>(lobby));
-        Announce("Joined " + FriendName(VCallSteamId(api.matchmaking, slot::kGetLobbyOwner, lobby)) + "'s lobby");
+        Log("steam: joined %s's lobby %llu", FriendName(VCallSteamId(api.matchmaking, slot::kGetLobbyOwner, lobby)).c_str(),
+            static_cast<unsigned long long>(lobby));
     }
     nextMembers_ = 0;
     RefreshMembers();
@@ -648,7 +640,7 @@ void SteamPeer::RefreshMembers() {
     int count = VCall<int>(api.matchmaking, slot::kGetNumLobbyMembers, lobby_);
     if (count <= 0) {
         Log("steam: no longer in lobby %llu", static_cast<unsigned long long>(lobby_));
-        Announce("The lobby closed");
+        if (owner_ && owner_ != self_) hostEnded_ = true;
         ClosePartnerSession();
         lobby_ = owner_ = 0;
         members_.clear();
@@ -657,7 +649,8 @@ void SteamPeer::RefreshMembers() {
     }
     uint64_t owner = VCallSteamId(api.matchmaking, slot::kGetLobbyOwner, lobby_);
     if (owner_ && owner != owner_) {
-        Announce("The host left; the session has ended");
+        Log("steam: the host left lobby %llu; the session has ended", static_cast<unsigned long long>(lobby_));
+        hostEnded_ = true;
         Leave();
         return;
     }
@@ -670,12 +663,13 @@ void SteamPeer::RefreshMembers() {
     std::vector<uint64_t> previous;
     previous.swap(members_);
     for (int i = 0; i < count && i < 16; ++i) members_.push_back(VCallSteamId(api.matchmaking, slot::kGetLobbyMemberByIndex, lobby_, i));
+    // Arrivals and departures reach the player as "X connected" / "X disconnected" from the game traffic.
     if (announced_) {
         for (uint64_t member : members_)
             if (member && member != self_ && std::find(previous.begin(), previous.end(), member) == previous.end())
-                Announce(FriendName(member) + " is connecting");
+                Log("steam: %s entered the lobby", FriendName(member).c_str());
         for (uint64_t member : previous)
-            if (member && member != self_ && !IsMember(member)) Announce(FriendName(member) + " left the lobby");
+            if (member && member != self_ && !IsMember(member)) Log("steam: %s left the lobby", FriendName(member).c_str());
     }
     announced_ = true;
     uint64_t next = 0;
@@ -686,6 +680,7 @@ void SteamPeer::RefreshMembers() {
         }
     }
     if (next == partner_) return;
+    if (owner_ == self_) VCall<bool>(api.matchmaking, slot::kSetLobbyData, lobby_, "full", next ? "1" : "0");
     if (partner_) Log("steam: %s left the lobby", FriendName(partner_).c_str());
     ClosePartnerSession();
     partner_ = next;
@@ -769,6 +764,11 @@ void SteamPeer::RefreshFriends(double now) {
         FriendGameInfo info{};
         if (!user || !VCall<bool>(api.friends, slot::kGetFriendGamePlayed, user, &info)) continue;
         if (GameAppId(info.gameId) != app || !info.lobby || info.lobby == lobby_) continue;
+        // Lobby data arrives asynchronously; this refresh reads what the previous request fetched.
+        VCall<bool>(api.matchmaking, slot::kRequestLobbyData, info.lobby);
+        const char* owner = VCall<const char*>(api.matchmaking, slot::kGetLobbyData, info.lobby, "owner");
+        const char* full = VCall<const char*>(api.matchmaking, slot::kGetLobbyData, info.lobby, "full");
+        if (!session::ListFriendLobby(user, owner ? owner : "", full ? full : "")) continue;
         friends_.push_back({user, info.lobby, FriendName(user)});
     }
 }

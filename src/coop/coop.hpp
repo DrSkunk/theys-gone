@@ -14,7 +14,7 @@ struct Config {
     uint32_t port = 27777;
     std::string peerHost;
     uint32_t peerPort = 27777;
-    std::string lobbyVisibility = "friends"; // initial Steam lobby visibility: private, friends or public
+    std::string lobbyVisibility = "friends"; // who can join this player's Steam lobby: private (invite only), friends or public
     std::string playerName;        // empty: the Steam persona name (or "Deacon" without Steam)
     bool discovery = false;
     bool missionDiscovery = false; // log runtime mission/save UFunction signatures; read-only

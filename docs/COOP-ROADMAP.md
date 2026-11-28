@@ -3,7 +3,7 @@
 The goal is for a second player to join the host's save and help with the
 host's missions. Story progress stays on the host's save; this is not a fully
 shared campaign or a thin client. This is the current status for the repository's
-protocol v13 code. The [research log](REPLICATION-RESEARCH.md) contains the
+protocol v14 code. The [research log](REPLICATION-RESEARCH.md) contains the
 evidence; its older plans are not the current roadmap.
 
 **Evidence matters:** two games on one PC are a paired lab test, not a
@@ -18,7 +18,7 @@ QA levels are defined in
 
 | Area | QA level | Evidence and limits |
 |---|---|---|
-| Sessions and players | two-PC | Two-PC UDP tests covered avatars and animation, held items, motorcycles, passenger riding, appearance, friendly fire, time and weather. On 2026-11-06 a no-INI two-PC Steam run covered JOIN A FRIEND, host-save transfer (7.5 MB in about 36 s, with Steam send-limit failures), avatars, PLAYER SETTINGS with a gamepad, teleport and passenger riding; the riding has known defects (item 4). Internet/NAT behavior and native Windows also remain unverified. |
+| Sessions and players | two-PC | Two-PC UDP tests covered avatars and animation, held items, motorcycles, passenger riding, appearance, friendly fire, time and weather. On 2026-11-06 a no-INI two-PC Steam run covered JOIN A FRIEND, host-save transfer (7.5 MB in about 36 s, with Steam send-limit failures), avatars, PLAYER SETTINGS with a gamepad, teleport and passenger riding; the riding has known defects (item 4). Internet/NAT behavior and native Windows also remain unverified. The drop-in CO-OP menu (automatic friends lobby in gameplay, merged JOIN GAME list, automatic guest start on the title menu) replaced that menu afterwards, and a guest now leaves a session that has ended (protocol v14 goodbye, 15 s host silence, 20 s unanswered join) and returns from a borrowed host save to the main menu through `ClientReturnToMainMenu`. Both have unit tests only; the return to the main menu has not run in the game. |
 | Host saves and story | two-PC (save transfer; catch-up of a debug-driven job start and completion) | Two PCs transferred and loaded a host save with the guest sandbox active. Forced divergence, an objective autosave, and one job's start/completion exercised catch-up. Full campaign progression and joining mid-mission need more testing. A running host story mission defers catch-up until a later host save. |
 | Enemies and free roam | two-PC (debug-spawned) | **Broken for natural enemies:** in the 2026-11-06 two-PC Steam run the host streamed no enemies at all while a swarm attacked; the guest had despawned its own AI and took damage from enemies it could not see (item 2). Earlier two-PC tests covered host-owned enemies, guest damage and split/regroup ownership using debug-spawned enemies. `FreeRoam=1` is opt-in and decided by the host. The v9 guest-side host proxy has **not** been proven to make naturally spawned guest-owned enemies attack and damage the host after regrouping. |
 | Mission policy | paired-lab | In a one-PC paired `OBR` test, a riding guest was let off and could not re-board while the story reserved the seat. In `AON1`, 9 of 13 Rippers targeted the stand-in before the stealth rule and 0 after. More missions and natural combat remain open. |
@@ -68,7 +68,7 @@ with the host's missions.
    test, and a lab run records both the forced-failure and normal paths.
    *Status:* both paths passed a one-PC lab run on 2026-11-06, and the
    "sandbox stays until restart" notice on leaving passed a second run that
-   day (research log). Remaining: at the title screen the block shows only in the CO-OP lobby log
+   day (research log). Remaining: at the title screen the block shows only in the CO-OP menu status
    and status, because the HUD notice is unavailable there; show it in the
    title menu itself.
 2. **Show every host enemy on the guest.** The 16-enemy cap is not

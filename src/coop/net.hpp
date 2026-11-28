@@ -48,6 +48,8 @@ public:
     bool Receive(StatePacket& out, const std::function<void(const char*, int)>& other = {}) override;
     bool HasPeer() const override { return hasPeer_; }
     std::string PeerText() const override;
+    // Without a LAN session, drains the socket so LAN hosts stay listed while Steam carries the session.
+    void Poll(double now) override;
     // Broadcasts a LAN discovery beacon to each listed port.
     void Broadcast(const void* data, int size, std::initializer_list<uint16_t> ports);
     // Called for each LAN discovery beacon with its payload and the sender IPv4 (network byte order).

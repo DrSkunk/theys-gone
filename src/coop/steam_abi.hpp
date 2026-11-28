@@ -34,7 +34,7 @@ constexpr int kRequestLobbyList = 4, kAddRequestLobbyListStringFilter = 5, kAddR
               kAddRequestLobbyListDistanceFilter = 9, kAddRequestLobbyListResultCountFilter = 10,
               kGetLobbyByIndex = 12, kSetLobbyType = 33;
 constexpr int kCreateLobby = 13, kJoinLobby = 14, kLeaveLobby = 15, kGetNumLobbyMembers = 17,
-              kGetLobbyMemberByIndex = 18, kGetLobbyData = 19, kSetLobbyData = 20, kSetLobbyJoinable = 34,
+              kGetLobbyMemberByIndex = 18, kGetLobbyData = 19, kSetLobbyData = 20, kRequestLobbyData = 28, kSetLobbyJoinable = 34,
               kGetLobbyOwner = 35;
 constexpr int kGetPersonaName = 0;
 constexpr int kGetFriendCount = 2, kGetFriendByIndex = 3, kGetFriendPersonaName = 6, kGetFriendGamePlayed = 7,

@@ -273,9 +273,9 @@ Steamworks SDK code is bundled or linked:
   If the original owner leaves, the session ends instead of adopting Steam's
   replacement owner. In LAN mode, the player who chose Host is the host.
 
-### 4.2 State packet (protocol v13)
+### 4.2 State packet (protocol v14)
 
-[`protocol.hpp`](../src/coop/protocol.hpp) defines a fixed 145-byte
+[`protocol.hpp`](../src/coop/protocol.hpp) defines a fixed 146-byte
 little-endian packet, sent at 30 Hz:
 
 | Field | Type | Notes |
@@ -293,6 +293,7 @@ little-endian packet, sent at 30 Hz:
 | actions, weaponType, shotSequence | u8, u8, u32 | aiming/crouch/reload, weapon category, shots |
 | worldTimeOfDay, worldRelativeTime, worldWeather, worldTransitionRate | f32, f32, u8, u8 | host world state |
 | storyMission | u8 | `MissionID` of the story mission the sender's game runs, 0 for none |
+| extra | u8 | Leaving (goodbye: set with no other flags, sent three times when the sender ends or leaves the session) |
 
 Decoding rejects a packet with the wrong size, magic, version or flags, or
 with non-finite or out-of-range values. Each frame processes at most 64

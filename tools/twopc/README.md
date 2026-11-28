@@ -37,10 +37,11 @@ $T status both                          # game closed? which ASI and INI?
 $T prep both "$LABEL" package/TheysGone.asi
 $T launch both
 $T keys both enter sleep:12000          # splash, then wait for the title menu
-$T keys both down down down down down enter   # title menu -> CO-OP
+$T keys host enter                      # CONTINUE: hosting starts with gameplay
+$T keys guest down down down down down enter   # title menu -> CO-OP
+$T keys guest enter                     # JOIN GAME
 $T shot both /tmp/coop.png              # writes /tmp/coop-host.png and /tmp/coop-guest.png
-$T keys host enter                      # HOST ONLINE GAME
-$T keys guest down enter                # JOIN A FRIEND
+$T keys guest enter                     # the host's row (friends lobby by default)
 $T log guest 'save transfer|session event'
 # ... the scenario ...
 $T keys both esc sleep:2500 down down down down down down down enter sleep:2000 enter  # QUIT TO DESKTOP

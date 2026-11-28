@@ -97,7 +97,8 @@ uint64_t g_notified = 0;
 double g_notifyRetryAt = 0;
 double g_tickNow = 0;
 
-// Steam: the lobby owner hosts. LAN: the player who chose HOST LAN GAME (or has no PeerHost) hosts.
+// Steam: the lobby owner hosts (every player in gameplay owns one until joining someone). LAN: the player who
+// chose HOST LAN GAME (or has no PeerHost) hosts.
 bool IsHost() {
     switch (g_kind) {
     case session::Kind::Steam: return g_steam.IsOwner();
@@ -274,6 +275,7 @@ MotionBuffer g_motion;
 FrameClock g_frameClock;
 std::string g_remoteName;
 double g_lastRecv = -100;
+bool g_hostSaidBye = false; // the host sent a goodbye packet
 bool g_separated = false; // host only: free roam handed the distant guest its own region's enemies
 double g_lastStatus = -100;
 double g_lastSpawnAttempt = -100;
@@ -1483,6 +1485,15 @@ void ReceiveRemote(double now) {
     StatePacket p;
     auto other = [now](const char* data, int len) { ReceivePose(data, len, now); };
     for (int budget = 0; budget < 64 && g_net->Receive(p, other); ++budget) {
+        if (p.extra & kLeaving) {
+            // A goodbye from the current partner ends the link now instead of after the timeout.
+            if (g_peer.session && p.session == g_peer.session && now - g_lastRecv <= kPeerTimeout) {
+                Log("peer %s is leaving the session", p.name);
+                g_lastRecv = -100;
+                if (IsGuest()) g_hostSaidBye = true;
+            }
+            continue;
+        }
         bool reconnect = now - g_lastRecv > kPeerTimeout || p.session != g_peer.session;
         if (!reconnect && !NewerSequence(p.seq, g_lastRemoteSeq)) continue;
         if (reconnect) {
@@ -5736,12 +5747,30 @@ void ResetPartner() {
     if (!++g_consent) ++g_consent;
 }
 
-void LeaveSession(bool announce) {
+// Tells a connected partner that this player is ending or leaving the session (protocol v14 kLeaving).
+void SendGoodbye() {
+    if (!PartnerConnected(g_tickNow)) return;
+    StatePacket p{};
+    p.magic = kMagic;
+    p.version = kProtocolVersion;
+    p.extra = kLeaving;
+    p.session = g_session;
+    p.targetSession = g_peer.session;
+    p.consent = g_consent;
+    std::snprintf(p.name, sizeof p.name, "%s", session::TruncateUtf8(LocalName(), sizeof p.name - 1).c_str());
+    for (int i = 0; i < 3; ++i) {
+        p.seq = ++g_seq;
+        g_net->Send(p);
+    }
+    Log("network: sent goodbye to the partner");
+}
+
+void LeaveSession() {
     if (g_kind == session::Kind::None && !g_steam.InLobby()) return;
+    SendGoodbye();
     std::string partner = std::move(g_announcedPartner);
     g_announcedPartner.clear();
     if (g_steam.InLobby()) g_steam.Leave();
-    else if (announce && g_kind != session::Kind::Steam) g_events.Add("Left the LAN session");
     if (!partner.empty()) g_events.Add(partner + " disconnected");
     g_udp.SetIdle();
     g_kind = session::Kind::None;
@@ -5751,7 +5780,7 @@ void LeaveSession(bool announce) {
 
 void HostSteamSession() {
     if (!g_steam.Available() || g_steam.Busy()) return;
-    LeaveSession(true);
+    LeaveSession();
     g_steam.Host(g_steam.Visibility());
     g_kind = session::Kind::Steam;
     g_net = &g_steam;
@@ -5759,7 +5788,7 @@ void HostSteamSession() {
 
 void JoinSteamSession(uint64_t lobby) {
     if (!g_steam.Available() || g_steam.Busy() || !lobby) return;
-    LeaveSession(true);
+    LeaveSession();
     g_steam.Join(lobby);
     g_kind = session::Kind::Steam;
     g_net = &g_steam;
@@ -5770,20 +5799,20 @@ void HostLanSession() {
         g_events.Add("LAN unavailable: UDP port " + std::to_string(g_cfg.port) + " is in use");
         return;
     }
-    LeaveSession(true);
+    LeaveSession();
     g_udp.Listen();
     g_kind = session::Kind::LanHost;
     g_net = &g_udp;
-    g_events.Add("Hosting a LAN game on port " + std::to_string(g_udp.Port()));
+    Log("network: hosting a LAN game on UDP %u", g_udp.Port());
 }
 
 void JoinLanSession(const session::LanHost& host) {
     if (!g_udpOpen) return;
-    LeaveSession(true);
+    LeaveSession();
     g_udp.Connect(host.address, host.port);
     g_kind = session::Kind::LanJoin;
     g_net = &g_udp;
-    g_events.Add("Connecting to " + host.name + "...");
+    Log("network: joining LAN host %s", host.name.c_str());
 }
 
 // Follows Steam when it enters or loses a lobby on its own (overlay invites, +connect_lobby, kicks).
@@ -5799,6 +5828,102 @@ void SyncSessionKind() {
         g_kind = session::Kind::None;
         g_net = &g_udp;
         ResetPartner();
+    }
+}
+
+std::string g_guestHost;       // the host's name, kept for the message when the session ends
+double g_returnToTitleAt = -1;
+
+// Ends this guest's session with one message saying what happened and what comes next. On a borrowed
+// (sandboxed) host save nothing the guest does is kept, so gameplay returns to the main menu shortly after.
+void EndGuestSession(session::GuestEnd end, double now) {
+    bool keep = g_cfg.autoLan && end != session::GuestEnd::Left; // Transport=udp keeps waiting for its host
+    g_announcedPartner.clear(); // this message replaces "X disconnected"
+    if (!keep) LeaveSession();
+    bool sandboxed = SaveGuardActive(), inGame = IsLive(g_pawn);
+    static const char* const kNames[] = {"none", "left", "host ended", "host gone", "host unreachable"};
+    Log("session: guest session ended (%s, host %s, sandbox %d, in game %d)", kNames[static_cast<int>(end)],
+        g_guestHost.empty() ? "?" : g_guestHost.c_str(), sandboxed, inGame);
+    g_events.Add(session::GuestEndText(end, g_guestHost, sandboxed, inGame));
+    g_returnToTitleAt = sandboxed && inGame ? now + session::kReturnToTitleSeconds : -1;
+}
+
+void UpdateGuestLink(double now) {
+    static bool wasGuest = false, everConnected = false;
+    static double joinedAt = 0;
+    bool ended = g_steam.TakeHostEnded();
+    ended = std::exchange(g_hostSaidBye, false) || ended;
+    bool guest = IsGuest();
+    if (guest && !wasGuest) {
+        joinedAt = now;
+        everConnected = false;
+        g_guestHost.clear();
+    }
+    if (guest && PartnerConnected(now)) {
+        everConnected = true;
+        g_guestHost = PartnerName();
+    }
+    // A Steam lobby that lost its host has already been left, so the previous tick's role counts.
+    auto end = session::CheckGuestLink({guest || (wasGuest && ended), everConnected, now - joinedAt, now - g_lastRecv,
+                                        ended, g_cfg.autoLan});
+    wasGuest = guest;
+    if (end == session::GuestEnd::None) return;
+    wasGuest = false;
+    EndGuestSession(end, now);
+}
+
+// Leaves gameplay on a borrowed host save through the engine's own return to the main menu (the game's
+// default map). Cancelled when the player reconnects, joins someone else or already left gameplay.
+void UpdateReturnToTitle(double now) {
+    if (g_returnToTitleAt < 0) return;
+    if (PartnerConnected(now) || (!g_cfg.autoLan && IsGuest()) || !IsLive(g_pawn) || !IsLive(g_controller)) {
+        g_returnToTitleAt = -1;
+        Log("session: return to the main menu cancelled");
+        return;
+    }
+    if (now < g_returnToTitleAt) return;
+    g_returnToTitleAt = -1;
+    Call back(g_controller, "ClientReturnToMainMenu");
+    if (back.ok() && back.invoke()) {
+        Log("session: returning to the main menu (PlayerController.ClientReturnToMainMenu)");
+        return;
+    }
+    Log("session: ClientReturnToMainMenu is unavailable; the guest stays in the world");
+    ui::Notify("CO-OP", "Quit to the main menu from the pause menu, then restart the game to play your own save.");
+}
+
+// Drop-in hosting: once in gameplay, a player outside any session opens their own Steam lobby, and its
+// visibility decides who can join. Failures are logged and retried quietly.
+void AutoHost(double now) {
+    static double nextAttempt = 0;
+    bool idle = g_kind == session::Kind::None && !g_steam.InLobby() && !g_steam.Joining() && !g_steam.Busy();
+    if (!session::ShouldAutoHost({g_steam.Available(), g_cfg.autoLan, IsLive(g_pawn), idle, SaveGuardActive()}) ||
+        now < nextAttempt)
+        return;
+    nextAttempt = now + 30;
+    Log("network: opening this player's %s Steam lobby", session::VisibilityName(g_steam.Visibility()));
+    HostSteamSession();
+}
+
+// A guest who joined on the title menu continues onto the host's save as soon as it is installed, as
+// START GAME would. Once per installed save, so returning to the title later never starts the game again.
+void AutoStartGuest(double now) {
+    static bool done = false;
+    static int attempts = 0;
+    static double nextAttempt = 0;
+    if (!SaveGuardPinned()) {
+        done = false;
+        attempts = 0;
+        return;
+    }
+    if (done || !IsGuest() || IsLive(g_pawn) || g_saveLoading || now < nextAttempt) return;
+    nextAttempt = now + 2;
+    if (ui::StartFromTitle()) {
+        done = true;
+        Log("save transfer: host save installed; continuing onto it from the title menu");
+    } else if (++attempts >= 10) {
+        done = true;
+        Log("save transfer: could not continue from the title menu automatically; START GAME loads the host save");
     }
 }
 
@@ -5828,8 +5953,11 @@ session::View SessionView(double now) {
     view.inGame = g_pawn != nullptr;
     view.steamAvailable = g_steam.Available();
     view.kind = g_kind;
-    view.host = IsHost();
-    view.busy = g_steam.Busy() || g_steam.Searching();
+    view.host = IsHost() && !g_steam.Joining();
+    view.busy = g_steam.Busy();
+    view.searching = g_steam.Searching();
+    view.canHost = !SaveGuardActive();
+    view.startReady = !IsGuest() || (HostOptionsKnown() && (!Options().hostSave || SaveGuardPinned()));
     view.visibility = g_steam.Visibility();
     view.connected = PartnerConnected(now);
     view.partner = PartnerName();
@@ -5881,14 +6009,12 @@ void RunMenuCommand(const ui::Command& command) {
         g_friendlyFireArmed = false;
         ChangeSettings();
         break;
-    case Action::HostSteam: HostSteamSession(); break;
     case Action::HostLan: HostLanSession(); break;
-    case Action::BrowseFriends: break;
-    case Action::BrowsePublic: g_steam.RequestPublic(); break;
-    case Action::BrowseLan:
+    case Action::BrowseJoin:
         g_lan.Clear();
         if (g_kind == session::Kind::None) g_udp.Browse();
         break;
+    case Action::BrowsePublic: g_steam.RequestPublic(); break;
     case Action::JoinFriend:
         if (command.index < g_steam.Friends().size()) JoinSteamSession(g_steam.Friends()[command.index].lobby);
         break;
@@ -5908,10 +6034,12 @@ void RunMenuCommand(const ui::Command& command) {
             g_events.Add("Could not save lobby visibility to the INI");
         break;
     }
-    case Action::Leave: LeaveSession(true); break;
+    case Action::Leave:
+        if (IsGuest()) EndGuestSession(session::GuestEnd::Left, g_tickNow);
+        else LeaveSession();
+        break;
     case Action::Refresh:
         if (ui::CurrentPage() == session::Page::Public) g_steam.RequestPublic();
-        if (ui::CurrentPage() == session::Page::Lan) g_lan.Clear();
         break;
     default: break;
     }
@@ -5929,30 +6057,31 @@ void UpdateGuestSaveProtection() {
     if (hostSave && !SaveGuardActive() && !g_cfg.debugFailSaveGuard) SaveGuardEnable();
     if (savepolicy::GuestMustLeaveUnprotected(hostSave, guest, SaveGuardActive())) {
         Log("save guard: sandbox unavailable; leaving the session so your real saves are not written");
-        LeaveSession(false);
+        LeaveSession();
         g_events.Add("Join blocked: save sandbox failed");
         ui::Notify("Theys Gone", "Join blocked: the save sandbox failed, so your saves would not be protected. "
                                  "See TheysGone.log, or ask the host to set HostSave=0 for separate saves.");
         wasGuest = false;
         return;
     }
-    if (wasGuest && !guest && SaveGuardActive()) {
-        Log("save guard: left the session; the sandbox stays active until restart");
-        // An event, not a direct notification: leaving from the pause menu would hide it until it expired.
-        g_events.Add("Saves stay in the co-op sandbox until you restart");
-    }
+    // EndGuestSession tells the player; this only records it.
+    if (wasGuest && !guest && SaveGuardActive()) Log("save guard: left the session; the sandbox stays active until restart");
     wasGuest = guest;
 }
 
 void UpdateSession(double now) {
     for (auto& text : g_steam.TakeEvents()) g_events.Add(std::move(text));
+    UpdateGuestLink(now);
+    UpdateReturnToTitle(now);
     SyncSessionKind();
     g_lan.Prune(now);
     SendBeacon(now);
     auto page = ui::CurrentPage();
-    if (page == session::Page::Friends) g_steam.RefreshFriends(now);
-    if (g_kind == session::Kind::None && g_udp.GetMode() == UdpPeer::Mode::Browse && page != session::Page::Lan)
+    if (page == session::Page::Join) g_steam.RefreshFriends(now);
+    if (g_kind == session::Kind::None && g_udp.GetMode() == UdpPeer::Mode::Browse && page != session::Page::Join)
         g_udp.SetIdle();
+    AutoHost(now);
+    AutoStartGuest(now);
     ui::Update(now, SessionView(now), g_events);
     for (const auto& command : ui::TakeCommands()) RunMenuCommand(command);
     // Session events also appear as native HUD notifications during gameplay.
