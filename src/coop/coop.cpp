@@ -2708,7 +2708,7 @@ void UpdateDebugTools(double now) {
             wchar_t arg[128]{};
             GetPrivateProfileStringW(L"Debug", L"Arg", L"", arg, 128, path.c_str());
             success = command == DebugCommand::spawnHorde ? research::SpawnHorde(g_pawn, Narrow(std::wstring(arg)), summary)
-                                                          : research::WakeHorde(g_pawn, Narrow(std::wstring(arg)), summary);
+                                                          : research::WakeHorde(g_pawn, Narrow(std::wstring(arg)), now, summary);
         }
         Log("research: %s: %s", text.c_str(), summary.c_str());
         if (!success) DebugError(summary.c_str());
@@ -5116,6 +5116,7 @@ struct PartnerProxy {
     UObject* pawn = nullptr;
     UObject* controller = nullptr;
     float health = 0, maxHealth = 0;
+    double nextUnstreamedDamageLog = 0;
     uint32_t sequence = 0;
     double nextSpawn = 0, nextReport = 0, settleAt = 0, nextAggro = 0;
     struct Resend { PartnerStrikePacket packet; double at; };
@@ -5482,6 +5483,17 @@ void SendPartnerStrike(float damage, double now) {
     g_proxy.resend.push_back({packet, now + 0.1});
 }
 
+bool StreamedEnemyTargetsProxy(UObject* attacker, double now) {
+    if (!IsLive(g_proxy.pawn)) return false;
+    for (const auto& source : g_enemySources) {
+        if ((attacker && source.pawn != attacker) || source.friendly || now - source.lastInfo > 2.0 ||
+            !IsLive(source.pawn) || !Alive(source.pawn)) continue;
+        Call target(Prop(source.pawn, "Controller"), "GetCurrentTargetPawn");
+        if (target.invoke() && target.get<UObject*>("ReturnValue") == g_proxy.pawn) return true;
+    }
+    return false;
+}
+
 void UpdatePartnerProxy(double now) {
     for (auto it = g_proxy.resend.begin(); it != g_proxy.resend.end();) {
         if (now < it->at) { ++it; continue; }
@@ -5533,8 +5545,13 @@ void UpdatePartnerProxy(double now) {
         } else if (health < g_proxy.health - 0.01f) {
             float damage = g_proxy.health - health;
             if (damage <= kProxyMaxStrike) {
-                SendPartnerStrike(damage, now);
-                Log("enemies: partner stand-in took %.1f; forwarded to the owner", damage);
+                if (StreamedEnemyTargetsProxy(nullptr, now)) {
+                    SendPartnerStrike(damage, now);
+                    Log("enemies: partner stand-in took %.1f; forwarded to the owner", damage);
+                } else if (now >= g_proxy.nextUnstreamedDamageLog) {
+                    g_proxy.nextUnstreamedDamageLog = now + 1.0;
+                    Log("enemies: partner stand-in took %.1f; not forwarded (no streamed enemy targeting it)", damage);
+                }
             } else Log("enemies: partner stand-in health jumped by %.1f; not forwarded", damage);
             WriteFloatProp(g_proxy.pawn, "Health", g_proxy.health);
         }
@@ -5643,6 +5660,8 @@ void OnEnemySwing(UObject* notify, UObject* fn, void* parms) {
     if (!target.invoke()) return;
     auto victim = target.get<UObject*>("ReturnValue");
     if (victim != g_proxy.pawn || !IsLive(g_proxy.pawn)) return;
+    double now = Now();
+    if (!StreamedEnemyTargetsProxy(pawn, now)) return;
     Call a(pawn, "K2_GetActorLocation"), b(g_proxy.pawn, "K2_GetActorLocation");
     if (!a.invoke() || !b.invoke()) return;
     FVector p = a.get<FVector>("ReturnValue"), q = b.get<FVector>("ReturnValue");
@@ -5657,7 +5676,7 @@ void OnEnemySwing(UObject* notify, UObject* fn, void* parms) {
         return;
     }
     float damage = SwingDamage(pawn);
-    SendPartnerStrike(damage, Now());
+    SendPartnerStrike(damage, now);
     Log("enemies: %s swung at the partner from %.0f cm; forwarded %.0f", Name(pawn).c_str(), distance, damage);
 }
 
@@ -7732,6 +7751,7 @@ void Tick(bool hudFrame) {
     if (g_cfg.debugTools) {
         research::MissionWatchTick(now);
         research::AnimMirrorTick();
+        research::HordeTransformProbeTick(now);
     }
     UpdateDamageScope(now);
     if (g_pawn && now - g_lastScan < kTickInterval && now >= g_localSettledAt) FindLocalBike(g_pawn);

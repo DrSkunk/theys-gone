@@ -137,9 +137,47 @@ with the host's missions.
    ([research log](REPLICATION-RESEARCH.md#reading-a-woken-hordes-members-2026-11-08-one-pc-one-game)).
    Fire from `AddStatusEffect` lands on a member but killed none
    ([research log](REPLICATION-RESEARCH.md#killing-a-woken-horde-member-with-fire-2026-11-08-one-pc-one-game)).
-   Next: kill a member with real hits to see how its death shows, then
-   stream member positions and facing to the guest, animated there from
-   movement.
+   The paired `horde` lab probes (2026-11-29) confirmed the gap at both
+   60 and 120 members: the host showed the crowd and the guest showed 0.
+   The guest independently generated and rendered 120 local crowd members,
+   so a native guest-side representation is feasible; host state is not yet
+   applied. The 120-member run also found that the crowd manager's position
+   query returned 0 while the group's controller reported 120 alive
+   ([research log](REPLICATION-RESEARCH.md#natural-horde-replication-probe-2026-11-29-one-pc-two-games-lan)
+   and
+   [100+ member follow-up](REPLICATION-RESEARCH.md#natural-horde-replication-at-100-members-2026-11-29-one-pc-two-games-lan)).
+   A follow-up exposed a related safety gap: four stand-in hits from
+   horde pawns arrived before the host's incremental scan streamed those
+   pawns, killing the guest while it saw no horde members. The guard now
+   requires a fresh streamed enemy targeting the stand-in before forwarding
+   sampled damage. In the paired regression, three pre-stream samples were
+   withheld and no such hit reached the guest; later damage followed the
+   horde AI replicas. This verifies the observed timing case, not every
+   concurrent-attacker case. In run `horde-20261129T172005`, five pre-stream
+   stand-in hits were blocked; five horde AI replicas preceded 52 partner-hit
+   events, with no hit before the first replica. In the later
+   `horde-20261129T174423` run, that ordering held, but the guard-specific
+   sample was SKIP because no pre-stream hit occurred.
+   Guest-local generation reached 120, but a component transform set
+   reverted near its original position (2413 cm from target after two
+   seconds). The 120-member crowd still did not replicate
+   ([damage and transform follow-up](REPLICATION-RESEARCH.md#guarded-damage-and-crowd-transform-follow-up-2026-11-29-one-pc-two-games-lan)).
+   Reflection found `GetCrowdMemberHandle`, `GetCrowdMemberTransform`,
+   `GetCrowdMemberLocation` and `IsCrowdMemberAlive` in
+   `BendCrowdFunctionLibrary`, but no setter there. A new read-only
+   body-index probe found 121 handle results for a group of 120, with body 0
+   matching the controller's member handle. It mapped indices 0-119 to
+   handles 32768-32887; sampled handles 32768-32779 and 32884-32887 were
+   within 0-20 cm of visible components. Body index 120 returned the invalid
+   `32767` sentinel
+   ([handle results](REPLICATION-RESEARCH.md#crowd-member-handle-mapping-2026-11-29-one-pc-two-games-lan)).
+   A four-second frame-driven component override made 71 successful setter
+   calls but still left the moved member 2937 cm from its target during the
+   override and 3147 cm away afterward. This does not establish that native
+   movement resumed, since the override never held the position.
+   *Next:* inspect manager-owned member state for a persistent native update
+   path; verify lifecycle and 100+ member performance. Continue checking
+   damage attribution and two-PC behavior.
    *Start:* `FinishEnemyScan` and `SharedEnemy` in `coop.cpp`,
    `src/coop/enemy.hpp` (`kEnemyMaxStreamed`, packets), `BendCrowdGroupHorde`
    and `HordeSwarmerPawn_C` in the reflection dump.

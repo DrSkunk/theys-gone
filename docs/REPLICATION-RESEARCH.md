@@ -26,7 +26,7 @@ Sections are not in chronological order. Index by date:
 | 2026-10-31 | Weapon-wheel and pause timing; Shared menu pause; Co-op review scenarios |
 | 2026-11-01 | Native host load and fast travel; Death, sleep and travel follow-up |
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
-| 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left |
+| 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -4820,3 +4820,290 @@ separate-PC behavior.
 - **Regression runs:** `coop-20261129T140939` PASS (51 of 51; the pack split 5 on the stand-in and 3 on the host).
 - **Cleanup:** lab clones destroyed after each run. Archives:
   `<archive>/standin-20261129T*/`.
+
+## Natural horde replication probe (2026-11-29, one PC, two games, LAN)
+
+- **Question:** does the guest see the host's natural crowd horde, and can
+  the guest create native crowd components for a future mirror?
+- **Build:** protocol v15, ASI SHA-256
+  `d3647cb6c5fa2a127da0472edaf66ea9a3133841b179eca78be62ee8b7a55310`.
+  The `horde` lab scenario used the later free-roam save and the Westfir
+  Hibernate generator; one call is capped at 60 members.
+- **Result:** FAIL for host-to-guest replication; PASS for guest-local
+  generation and save safety.
+- **Observed:**
+  - Both games reached gameplay, loaded the host's save, rendered the
+    partner, and matched story signature `435582d4` (70 entries).
+  - The host generated 60 visible `CrowdSkeletalMeshComponent`s. Before
+    the local-generation probe, the guest had 0; the screenshot shows the
+    host's crowd but no crowd on the guest.
+  - The guest then unpaused its local Hibernate generator and generated
+    60 visible crowd components. Its screenshot shows the native crowd
+    meshes beside the guest. The generator was paused again while the
+    components remained visible.
+  - The ordinary enemy stream separately reported 8 replicas; these did
+    not make the host's 60 crowd components appear on the guest.
+  - Both debug sessions ended with god mode disabled. The guest's own saves
+    and the base save copy were unchanged.
+- **Derived:** local native crowd generation works in the host-save guest
+  world, so the gap is transport and remote-state application rather than
+  the guest's inability to render these meshes. This does not yet prove
+  that component transforms can be driven remotely or that the crowd
+  animation will follow them.
+- **Unknown:** stable member identity through component reuse, remote
+  transform/mesh updates, member death/removal, performance at 100+ members,
+  and Steam/two-PC behavior.
+- **Next:** mirror member identity, mesh variant, position and facing onto
+  guest-local crowd components; then verify lifecycle, 100+ members, and
+  send rate/frame time. Real-hit death behavior remains open.
+- **Cleanup:** the disposable host and guest clones were destroyed after
+  the run. Archive: `<archive>/horde-20261129T160550/`.
+
+## Natural horde replication at 100+ members (2026-11-29, one PC, two games, LAN)
+
+- **Question:** can two generator calls produce a 100+ horde, and does it
+  appear on the guest without generating a separate local crowd?
+- **Build:** protocol v15, ASI SHA-256
+  `d3647cb6c5fa2a127da0472edaf66ea9a3133841b179eca78be62ee8b7a55310`.
+  The `horde` scenario used the later free-roam save and the Westfir
+  Hibernate generator; each call requested 60 members.
+- **Result:** FAIL for host-to-guest replication; PASS for guest-local
+  generation and save safety.
+- **Observed:**
+  - Both games joined the host save, rendered each other, and matched story
+    signature `435582d4` (70 entries).
+  - The host had 120 visible crowd components; the guest had 0 before its
+    local-generation probe.
+  - The guest independently generated 120 visible crowd components using
+    the same local Hibernate generator.
+  - The host group controller reported 120 members alive, but
+    `GetClosestIndividualHordeMembersPositions` returned 0 positions.
+  - Both games' debug sessions ended with god mode disabled. The guest's own
+    saves and the base save copy were unchanged.
+- **Derived:** local native crowd generation scales past 100 members in this
+  paired test, but no host member state reaches the guest. The zero-length
+  manager query cannot be used as the member-state source for replication.
+- **Unknown:** whether guest-local crowd component transforms can be driven
+  and persist, stable member identity through component reuse, remote mesh
+  updates, member death/removal, frame cost, and Steam/two-PC behavior.
+- **Next:** probe guest-local transform control, then decide how to map
+  stable host members to guest-local components before implementing network
+  mirroring.
+- **Cleanup:** disposable host and guest clones were destroyed; both save
+  safety checks passed. Archive: `<archive>/horde-20261129T161715/`.
+
+## Damage before horde pawns enter the enemy stream (2026-11-29, one PC, two games, LAN)
+
+- **Question:** can an enemy damage the guest through its host-side stand-in
+  before that enemy is represented on the guest?
+- **Build:** protocol v15, ASI SHA-256
+  `e4bf0464043af1aeafb43982a47e0a4cb687bcbe3c7ff17abc949ff0c673d250`.
+  This was the `horde` scenario's transform-probe build.
+- **Result:** FAIL; the guest was killed before the local transform probe
+  could run.
+- **Observed:**
+  - The host generated 120 crowd members; the guest had 0 visible crowd
+    components. The host had two streamed enemies, neither targeting the
+    partner stand-in.
+  - Before the enemy scan discovered the horde's full pawns, the host
+    forwarded four stand-in health reductions (4.6, 38.6, 58.5 and 85.0).
+    Guest health went from 169.0 to -17.8 in under a second.
+  - Several seconds later the host scan logged `HordeSwarmerPawn_C` and
+    began streaming seven local AI pawns. The guest's debug session could
+    not start while dead, so the transform probe did not run.
+  - Both save-safety checks passed.
+- **Derived:** `UpdatePartnerProxy` forwarded sampled health loss without
+  checking that a recently streamed enemy was targeting the stand-in. The
+  incremental enemy scan let horde attackers reach the guest before their
+  replicas were selected. The follow-up guard now forwards sampled damage
+  only when a fresh enemy source is targeting the partner stand-in; the
+  paired regression is pending.
+- **Unknown:** whether the transform setter persists once the guest remains
+  alive, and whether the guard preserves damage from enemies already visible
+  on the guest.
+- **Next:** rerun the `horde` scenario to verify that unseen horde attacks
+  are withheld and that the guest-local transform probe completes.
+- **Cleanup:** disposable host and guest clones were destroyed; the guest's
+  own saves and the base save copy were unchanged. Archive:
+  `<archive>/horde-20261129T162830/`.
+
+## Guarded damage and crowd transform follow-up (2026-11-29, one PC, two games, LAN)
+
+- **Question:** does the stand-in guard withhold damage before horde AI
+  replicas reach the guest, and can a guest-local crowd component keep a
+  remotely set transform?
+- **Build:** protocol v15, ASI SHA-256
+  `e90c3b4a91a7e41f7c3783846bb4d2b86fa7f946eb7866fbf1ec2b9cd56246d6`.
+  The `horde` scenario used the later free-roam save and the Westfir
+  Hibernate generator; each call requested 60 members.
+- **Result:** PASS for the observed pre-stream damage guard and guest-local
+  generation; FAIL for host-to-guest crowd replication and transform
+  persistence.
+- **Observed:**
+  - Both games reached gameplay, joined the host save, rendered the partner,
+    and matched story signature `435582d4` (70 entries).
+  - The host generated 120 visible crowd components; the guest saw 0.
+    The guest independently generated 120 local components.
+  - Before horde AI replicas appeared on the guest, the lab scored three
+    stand-in damage samples as blocked. No incoming partner hit was logged
+    before the first horde replica. Later hit events followed horde AI
+    replica creation; guest god mode kept health at 169.
+  - The guest's `K2_SetWorldLocationAndRotation` call reported success and
+    its immediate readback matched the requested 30 m offset. Two seconds
+    later, the same component was 2717 cm from the target, near its original
+    position. The setter therefore did not persist under the active crowd
+    system.
+  - Both debug sessions ended with god mode disabled. The guest's own saves
+    and the base save copy were unchanged.
+- **Derived:** the guard withheld damage in the reproduced interval where
+  no fresh streamed enemy targeted the stand-in. This is a paired test of
+  that timing case, not proof that aggregated stand-in health loss can
+  always be attributed safely when several attackers overlap. A native
+  guest-side crowd can render 120 components, but directly setting an
+  individual component transform is not an authoritative or persistent
+  movement path.
+- **Unknown:** which crowd-group/member state the manager uses to update
+  component transforms; stable member identity through reuse; remote mesh,
+  position, facing and lifecycle updates; frame cost; and Steam/two-PC
+  behavior.
+- **Next:** inspect `BendCrowdGroup`, its controller and the component
+  update path for manager-owned per-member state; test a persistent native
+  update before designing packet mirroring. Keep damage-source attribution
+  and real-hit death behavior under test.
+- **Cleanup:** disposable host and guest clones were destroyed. Archive:
+  `<archive>/horde-20261129T165333/`.
+
+## Runtime reflection for crowd member handles (2026-11-29, one PC, guest)
+
+- **Question:** which reflected manager-owned APIs and state can identify a
+  crowd member for a persistent guest-side update?
+- **Build:** protocol v15, ASI SHA-256
+  `e90c3b4a91a7e41f7c3783846bb4d2b86fa7f946eb7866fbf1ec2b9cd56246d6`.
+  The paired `horde` run used the later free-roam save and the Westfir
+  Hibernate generator; each game requested 60 members.
+- **Result:** FAIL for host-to-guest crowd replication and transform
+  persistence; inconclusive for pre-stream damage guarding; reflection
+  identified native member-handle getters for a follow-up probe.
+- **Observed:**
+  - Both games joined the host save and matched story signature `435582d4`
+    (70 entries). The host showed 120 crowd components; the guest showed 0
+    before independently generating 120 local components.
+  - Five horde AI replicas appeared on the guest before 81 partner-hit events.
+    The guard-specific check was SKIP in this run because no pre-stream
+    damage sample reproduced. This does not add a second passing guard test.
+  - The guest-local component transform setter returned success, but the
+    component was 2908 cm from the requested position two seconds later.
+  - Reflection identifies `BendCrowdManager` as a `CrowdManagerActor`
+    subclass. Its parent exposes `CrowdGroupArray`, `m_actorArray`,
+    `FullFledgedPawnManager`, `GenerateCrowdMember` and
+    `RequestPromoteCrowdMember_Immediate`, among other group operations.
+    `BendCrowdFunctionLibrary` exposes `GetCrowdMemberHandle(BodyIndex)`,
+    `GetCrowdMemberTransform(Handle)`, `GetCrowdMemberLocation(Handle)` and
+    `IsCrowdMemberAlive(Handle)`. No member-transform setter appears in that
+    reflected library.
+  - Both debug sessions ended with god mode disabled; the guest's own saves
+    and the base save copy were unchanged.
+- **Derived:** the direct component transform setter did not persist under
+  the active crowd system. Handle getters provide a new read-only path to
+  compare body indices, alive handles and returned transforms with visible
+  components; reflection alone does not prove which state is authoritative
+  or mutable.
+- **Unknown:** runtime handle coverage and stability, the relationship between
+  handles and visible components, whether manager state is writable through
+  another engine path, lifecycle replication, frame cost and two-PC behavior.
+- **Next:** `wake-horde members` now probes body-index handles and logs each
+  unique handle's alive state and transform. Compare those results with the
+  component list before attempting any write or network representation.
+- **Cleanup:** disposable host and guest clones were destroyed. Archive:
+  `<archive>/horde-20261129T170501/`; the guest reflection dump is
+  `guest-reflection.txt`.
+
+## Crowd member handle mapping (2026-11-29, one PC, two games, LAN)
+
+- **Question:** do `BendCrowdFunctionLibrary` handles identify the visible
+  local crowd members, and does the API preserve the full group count?
+- **Build:** protocol v15, ASI SHA-256
+  `5cbc6a2fde48d6435305b93c9bf1d32b257cf0d7112d967cb917145c52931464`.
+  The `horde` scenario used the later free-roam save and the Westfir
+  Hibernate generator; each game requested 60 members.
+- **Result:** FAIL for host-to-guest crowd replication and transform
+  persistence; PASS for the observed pre-stream damage guard and save safety;
+  PASS for reading live member handles and transforms.
+- **Observed:**
+  - Both games joined the host save and matched story signature `435582d4`
+    (70 entries). The host showed 120 crowd components; the guest showed 0
+    before independently generating 120 local components.
+  - `GetClosestIndividualHordeMembersPositions` still returned 0 while the
+    guest's crowd group reported 120 alive members.
+  - Scanning body indices 0-255 returned 121 unique handles and transforms.
+    Body indices 0-119 mapped to handles 32768-32887; body 0's handle
+    matched the controller's `GetAnyMember` result (32768). Sampled indices
+    0-11 and 116-119 were within 0-20 cm of a visible component.
+  - Body index 120 returned handle 32767 at world origin. The prior probe's
+    `IsCrowdMemberAlive` call accepted it, so the next probe filters this
+    sentinel explicitly rather than trusting that predicate alone.
+  - Five horde AI replicas appeared before 52 partner-hit events. Five
+    pre-stream stand-in damage samples were blocked and no partner hit
+    arrived before the first replica.
+  - The component setter returned success, but the moved component was
+    2413 cm from its target after two seconds.
+  - Debug sessions ended with god mode disabled; the guest's own saves and
+    the base save copy were unchanged.
+- **Derived:** valid body indices expose the same member transforms used by
+  visible components in the sampled entries; body 0 is tied to the group's
+  controller handle. The apparent 121st entry is a sentinel, not an
+  additional live group member. The damage guard passed another sampled
+  pre-stream interval, but cannot attribute aggregated health loss when
+  several attackers overlap.
+- **Unknown:** which returned handles correspond to which visible components,
+  why the API returns one more live handle than the group count, whether any
+  exposed native state can be updated persistently, lifecycle replication,
+  frame cost and two-PC behavior.
+- **Next:** identify a persistent native update path in manager-owned state
+  before designing crowd packets; the repeated component-transform probe is
+  documented below.
+- **Cleanup:** disposable host and guest clones were destroyed. Archive:
+  `<archive>/horde-20261129T172005/`.
+
+## Repeated crowd component transform probe (2026-11-29, one PC, two games, LAN)
+
+- **Question:** can repeated per-frame component-transform writes hold a
+  guest-local horde member in place, and does its native movement resume once
+  the override expires?
+- **Build:** protocol v15, ASI SHA-256
+  `5d450b4c492b83c017234463a5484c690db5c45411fb6c2f2d32533c5116bbb2`.
+  The `horde` scenario used the later free-roam save and the Westfir Hibernate
+  generator; each game requested 60 members.
+- **Result:** FAIL for host-to-guest crowd replication and the frame-driven
+  transform override; PASS for guest-local generation, story agreement and
+  save safety. The native-movement-after-expiry check is inconclusive.
+- **Observed:**
+  - Both games reached gameplay, joined the host save, rendered the partner,
+    and matched story signature `435582d4` (70 entries). The host showed 120
+    crowd components; the guest showed 0.
+  - The guest independently generated 120 crowd components. Its group
+    reported 120 alive members, while the crowd-manager position query
+    returned 0. The body-index probe again mapped indices 0-119 to handles
+    32768-32887 and rejected the `32767` sentinel.
+  - `K2_SetWorldLocationAndRotation` reported success and its immediate
+    readback matched the requested 30 m offset. The four-second probe made 71
+    frame writes with no call failures, but after two seconds the component
+    was 2937 cm from the target. At expiry it was 3147 cm away. Repeated
+    writes therefore did not hold the visual component.
+  - Five horde AI replicas preceded 52 partner-hit events, with no partner
+    hit before the first replica. No pre-stream stand-in hit occurred, so the
+    damage-guard-specific check was SKIP rather than another pass.
+  - Both debug sessions ended with god mode disabled; the guest's own saves
+    and the base save copy were unchanged.
+- **Derived:** repeated successful component setter calls are not a
+  persistent crowd-member update path. Because the component was already far
+  from the target during the override, the observed 210 cm displacement
+  afterward does not show that native movement resumed.
+- **Unknown:** which manager-owned state drives the component update;
+  persistent member movement, lifecycle replication, frame cost and
+  Steam/two-PC behavior.
+- **Next:** inspect `BendCrowdGroup`, its controller and the component update
+  path for manager-owned per-member state before designing packet mirroring.
+  Continue testing damage-source attribution and real-hit behavior.
+- **Cleanup:** disposable host and guest clones were destroyed. Archive:
+  `<archive>/horde-20261129T174423/`.

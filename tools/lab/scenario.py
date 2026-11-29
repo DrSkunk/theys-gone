@@ -1041,7 +1041,155 @@ def scenario_standin(lab: Lab, checks: Checks) -> None:
         checks.check("host debug session ends and saving is restored", ok, text)
 
 
+def crowd_member_count(log: str) -> int:
+    counts = re.findall(r"horde-members: (\d+) visible crowd members; manager lists \d+", log)
+    return int(counts[-1]) if counts else 0
+
+
+def crowd_transform_readback(
+    log: str,
+) -> tuple[str, tuple[float, float, float], tuple[float, float, float]] | None:
+    matches = re.findall(
+        r"horde-transform-probe: (\S+) target (-?\d+) (-?\d+) (-?\d+), "
+        r"observed (-?\d+) (-?\d+) (-?\d+)",
+        log,
+    )
+    if not matches:
+        return None
+    component, *coordinates = matches[-1]
+    target = tuple(map(float, coordinates[:3]))
+    observed = tuple(map(float, coordinates[3:]))
+    return component, target, observed
+
+
+def crowd_transform_displacement(
+    before: tuple[str, tuple[float, float, float], tuple[float, float, float]] | None,
+    after: tuple[str, tuple[float, float, float], tuple[float, float, float]] | None,
+) -> float | None:
+    if before is None or after is None or before[0] != after[0]:
+        return None
+    return math.dist(before[2], after[2])
+
+
+def scenario_horde(lab: Lab, checks: Checks) -> None:
+    """Wake a natural horde on the host and verify its members are represented on the guest."""
+    if not start_host(lab, checks, save=LATE_SAVE) or not start_guest(lab, checks):
+        return
+    if not check_joined(lab, checks, "host", "guest", "horde"):
+        return
+    ok, text = lab.debug("host", "begin")
+    if not checks.check("host opens a debug session", ok, text):
+        return
+    guest_debug = False
+    try:
+        guest_open, guest_text = lab.debug("guest", "begin")
+        if not checks.check("guest opens a debug session", guest_open, guest_text):
+            return
+        guest_debug = True
+        guest_god, guest_text = lab.debug("guest", "god-on")
+        if not checks.check("guest enables god mode for the horde probe", guest_god, guest_text):
+            return
+        ok, text = lab.debug("host", "god-on")
+        if not checks.check("host enables god mode for the horde probe", ok, text):
+            return
+        host_mark = len(lab.log_text("host"))
+        guest_mark = len(lab.log_text("guest"))
+        first_ok, first_text = lab.debug("host", "wake-horde", "hibernate 60")
+        time.sleep(3)
+        second_ok, second_text = lab.debug("host", "wake-horde", "hibernate 60")
+        time.sleep(3)
+        lab.debug("host", "wake-horde", "members")
+        host_count = crowd_member_count(lab.log_text("host")[host_mark:])
+        checks.check("host wakes a 100+ natural horde", first_ok and second_ok and host_count >= 100,
+                     f"{host_count} visible nearby crowd members; each generator call is capped at 60")
+
+        guest_members_mark = len(lab.log_text("guest"))
+        lab.debug("guest", "wake-horde", "members")
+        guest_count = crowd_member_count(lab.log_text("guest")[guest_members_mark:])
+        checks.check("guest receives the host's natural horde", host_count >= 100 and guest_count >= 100,
+                     f"host {host_count}, guest {guest_count}")
+        lab.shot("host", "horde")
+        lab.shot("guest", "horde")
+        time.sleep(2)
+
+        if guest_count < 100:
+            guest_local_mark = len(lab.log_text("guest"))
+            lab.debug("guest", "wake-horde", "hibernate 60")
+            time.sleep(3)
+            lab.debug("guest", "wake-horde", "hibernate 60")
+            time.sleep(3)
+            lab.debug("guest", "wake-horde", "members")
+            guest_count = crowd_member_count(lab.log_text("guest")[guest_local_mark:])
+            checks.check("guest can generate a local 100+ natural horde", guest_count >= 100,
+                         f"{guest_count} visible nearby crowd members; each generator call is capped at 60")
+            lab.shot("guest", "horde-local")
+            if guest_count >= 100:
+                transform_mark = len(lab.log_text("guest"))
+                moved, text = lab.debug("guest", "wake-horde", "move")
+                checks.check("guest can move a local crowd member", moved, text)
+                if moved:
+                    time.sleep(2)
+                    read, text = lab.debug("guest", "wake-horde", "members")
+                    checks.check("guest can read local crowd state after moving", read, text)
+                    result = crowd_transform_readback(lab.log_text("guest")[transform_mark:])
+                    error = math.dist(result[1], result[2]) if result else None
+                    held = error is not None and error < 250
+                    detail = (f"{result[0]} position error {error:.0f} cm" if result
+                              else "no transform readback")
+                    checks.check("guest frame override holds the moved crowd member", held, detail)
+                    if held:
+                        time.sleep(3)
+                        expired_mark = len(lab.log_text("guest"))
+                        read, text = lab.debug("guest", "wake-horde", "members")
+                        checks.check("guest reads crowd state after the override expires", read, text)
+                        after = crowd_transform_readback(lab.log_text("guest")[expired_mark:])
+                        displacement = crowd_transform_displacement(result, after)
+                        resumed = displacement is not None and displacement > 250
+                        detail = (f"{result[0]} moved {displacement:.0f} cm after the override expired"
+                                  if displacement is not None else "no matching component readback")
+                        checks.check("native crowd movement resumes after the override", resumed, detail)
+                    else:
+                        checks.skip("native crowd movement resumes after the override",
+                                    "frame override did not hold the moved component")
+                    lab.shot("guest", "horde-transform")
+        host_probe_log = lab.log_text("host")[host_mark:]
+        guest_probe_log = lab.log_text("guest")[guest_mark:]
+        blocked_hits = re.findall(
+            r"partner stand-in took [\d.]+; not forwarded \(no streamed enemy targeting it\)", host_probe_log
+        )
+        guest_lines = guest_probe_log.splitlines()
+        replica_lines = [i for i, line in enumerate(guest_lines)
+                         if "enemies: replica " in line and "swarmer_horde_" in line]
+        hit_lines = [i for i, line in enumerate(guest_lines) if "enemies: partner enemy hit you for " in line]
+        first_replica = min(replica_lines, default=len(guest_lines))
+        pre_stream_hits = [i for i in hit_lines if i < first_replica]
+        if hit_lines and replica_lines:
+            checks.check("enemy replicas arrive before forwarded damage", not pre_stream_hits,
+                         f"{len(replica_lines)} horde replica(s), {len(hit_lines)} hit(s), "
+                         f"{len(pre_stream_hits)} hit(s) before the first replica")
+        elif hit_lines:
+            checks.check("enemy replicas arrive before forwarded damage", False,
+                         f"{len(hit_lines)} hit(s), no horde replicas")
+        else:
+            checks.skip("enemy replicas arrive before forwarded damage", "no partner damage was observed")
+        if blocked_hits:
+            checks.check("unstreamed enemy hits do not damage the guest", not pre_stream_hits,
+                         f"{len(blocked_hits)} stand-in hit(s) blocked; "
+                         f"{len(pre_stream_hits)} hit(s) reached the guest before any horde replica")
+        else:
+            checks.skip("unstreamed enemy damage guard", "no stand-in hit occurred before enemy streaming")
+    finally:
+        lab.debug("host", "god-off")
+        ok, text = lab.debug("host", "end", timeout=40)
+        checks.check("host debug session ends and saving is restored", ok, text)
+        if guest_debug:
+            lab.debug("guest", "god-off")
+            ok, text = lab.debug("guest", "end", timeout=40)
+            checks.check("guest debug session ends and saving is restored", ok, text)
+
+
 SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
+    "horde": scenario_horde,
     "standin": scenario_standin,
     "pair": scenario_pair,
     "story": scenario_story,

@@ -5030,19 +5030,31 @@ bool WakeHibernating(UObject* localPawn, const FVector& me, int count, std::stri
               std::to_string(called) + " generate calls, group members " + std::to_string(members());
     return true;
 }
-// members [promote]: the visible crowd members (CrowdSkeletalMeshComponents, which a woken horde is made of) with
-// their animation state, the crowd manager's own list of individual horde member positions, and the controller of
-// the nearest horde group with members; promote asks the crowd manager to turn one of its members into a full pawn,
-// and burn sets one of them on fire (AddStatusEffect with a fire status effect) to see how a member's death shows.
-bool HordeMembers(UObject* localPawn, const FVector& me, const std::string& action, std::string& summary) {
+// members [move|promote]: the visible crowd members (CrowdSkeletalMeshComponents, which a woken horde is made of) with
+// their animation state, the crowd manager's position list, the group's controller and member-handle transforms;
+// move offsets one component 30 m east and reapplies it for 4 s, promote asks the manager to make a member a full pawn.
+constexpr uint16_t kInvalidCrowdMemberHandle = 0x7fff;
+UObject* g_hordeTransformProbe = nullptr;
+FVector g_hordeTransformTarget{};
+FRotator g_hordeTransformRotation{};
+double g_hordeTransformUntil = 0;
+int g_hordeTransformWrites = 0, g_hordeTransformWriteFailures = 0;
+
+bool HordeMembers(UObject* localPawn, const FVector& me, const std::string& action, double now,
+                  std::string& summary) {
     int visible = 0, hiddenNear = 0, total = 0, logged = 0;
+    std::vector<FVector> visibleLocations;
+    UObject* transformProbe = nullptr;
+    FVector transformProbeAt{};
+    FRotator transformProbeRotation{};
     for (auto c : LiveOf("CrowdSkeletalMeshComponent")) {
         ++total;
         Call shown(c, "IsVisible");
         bool isShown = shown.invoke() && shown.get<bool>("ReturnValue");
         Call where(c, "K2_GetComponentLocation"), turn(c, "K2_GetComponentRotation");
         FVector p = where.invoke() ? where.get<FVector>("ReturnValue") : FVector{};
-        float yaw = turn.invoke() ? turn.get<FRotator>("ReturnValue").yaw : 0.f;
+        FRotator rotation = turn.invoke() ? turn.get<FRotator>("ReturnValue") : FRotator{};
+        float yaw = rotation.yaw;
         float d = Distance(p, me);
         if (!isShown) {
             if (d < 8000.f && ++hiddenNear <= 12)
@@ -5051,6 +5063,12 @@ bool HordeMembers(UObject* localPawn, const FVector& me, const std::string& acti
             continue;
         }
         ++visible;
+        if (d <= 8000.f) visibleLocations.push_back(p);
+        if (action == "move" && !transformProbe && d <= 8000.f) {
+            transformProbe = c;
+            transformProbeAt = p;
+            transformProbeRotation = rotation;
+        }
         if (d > 8000.f || logged >= 12) continue;
         ++logged;
         UObject* anim = PropOr<UObject*>(c, "AnimScriptInstance", nullptr);
@@ -5064,6 +5082,39 @@ bool HordeMembers(UObject* localPawn, const FVector& me, const std::string& acti
             PropOr<uint8_t>(c, "AnimationMode", 255), IsLive(anim) ? Name(anim->cls).c_str() : "none",
             IsLive(asset) ? Name(asset).c_str() : "none", position.invoke() ? position.get<float>("ReturnValue") : -1.f,
             rate.invoke() ? rate.get<float>("ReturnValue") : -1.f);
+    }
+    if (action == "move") {
+        if (!transformProbe) { summary = "no visible crowd member within 80 m"; return false; }
+        g_hordeTransformTarget = {transformProbeAt.x + 3000.f, transformProbeAt.y, transformProbeAt.z};
+        g_hordeTransformRotation = transformProbeRotation;
+        g_hordeTransformProbe = transformProbe;
+        bool moved = Call(transformProbe, "K2_SetWorldLocationAndRotation")
+                         .set("NewLocation", g_hordeTransformTarget).set("NewRotation", g_hordeTransformRotation)
+                         .setBool("bSweep", false).setBool("bTeleport", true).invoke();
+        Call readback(transformProbe, "K2_GetComponentLocation");
+        FVector at = readback.invoke() ? readback.get<FVector>("ReturnValue") : FVector{};
+        Log("horde-transform-probe: set %s target %.0f %.0f %.0f, immediate %.0f %.0f %.0f, call %s",
+            Name(transformProbe).c_str(), g_hordeTransformTarget.x, g_hordeTransformTarget.y,
+            g_hordeTransformTarget.z,
+            at.x, at.y, at.z, moved ? "ok" : "failed");
+        g_hordeTransformUntil = moved ? now + 4.0 : 0;
+        g_hordeTransformWrites = 0;
+        g_hordeTransformWriteFailures = 0;
+        summary = moved ? "moved " + Name(transformProbe) + " 30 m east; repeating for 4 s"
+                        : "component location call failed";
+        return moved;
+    }
+    if (IsLive(g_hordeTransformProbe)) {
+        Call readback(g_hordeTransformProbe, "K2_GetComponentLocation");
+        if (readback.invoke()) {
+            FVector at = readback.get<FVector>("ReturnValue");
+            Log("horde-transform-probe: %s target %.0f %.0f %.0f, observed %.0f %.0f %.0f",
+                Name(g_hordeTransformProbe).c_str(), g_hordeTransformTarget.x, g_hordeTransformTarget.y,
+                g_hordeTransformTarget.z, at.x, at.y, at.z);
+        }
+    } else {
+        g_hordeTransformProbe = nullptr;
+        g_hordeTransformUntil = 0;
     }
     UObject* manager = FirstLive("BendCrowdManager");
     int listed = -1, listedNear = 0;
@@ -5100,7 +5151,7 @@ bool HordeMembers(UObject* localPawn, const FVector& me, const std::string& acti
     }
     Call controllerOf(group, "GetController");
     UObject* controller = group && controllerOf.invoke() ? controllerOf.get<UObject*>("ReturnValue") : nullptr;
-    uint16_t handle = 0xffff;
+    uint16_t handle = kInvalidCrowdMemberHandle;
     if (IsLive(controller)) {
         Call any(controller, "GetAnyMember");
         if (any.invoke()) handle = any.get<uint16_t>("ReturnValue");
@@ -5109,6 +5160,37 @@ bool HordeMembers(UObject* localPawn, const FVector& me, const std::string& acti
         IsLive(group) ? FullName(group).c_str() : "none", IsLive(group) ? IntCall(group, "GetNumMembers") : -1,
         IsLive(group) ? IntCall(group, "GetNumMembersAlive") : -1, IsLive(group) ? IntCall(group, "GetNumMembersDied") : -1,
         IsLive(controller) ? FullName(controller).c_str() : "none", handle);
+    if (action == "members" && IsLive(controller)) {
+        UObject* crowdFunctions = FindDefaultObject("BendCrowdFunctionLibrary");
+        int liveHandles = 0, transforms = 0;
+        std::vector<uint16_t> seenHandles;
+        for (int bodyIndex = 0; IsLive(crowdFunctions) && bodyIndex < 256; ++bodyIndex) {
+            Call getHandle(crowdFunctions, "GetCrowdMemberHandle");
+            if (!getHandle.set("BodyIndex", bodyIndex).invoke()) break;
+            uint16_t member = getHandle.get<uint16_t>("ReturnValue");
+            if (member == kInvalidCrowdMemberHandle) {
+                Log("horde-members: crowd API body %d returned invalid sentinel %u", bodyIndex, member);
+                continue;
+            }
+            Call isAlive(crowdFunctions, "IsCrowdMemberAlive");
+            if (!isAlive.set("Handle", member).invoke() || !isAlive.get<bool>("ReturnValue")) continue;
+            if (std::find(seenHandles.begin(), seenHandles.end(), member) != seenHandles.end()) continue;
+            seenHandles.push_back(member);
+            ++liveHandles;
+            Call getTransform(crowdFunctions, "GetCrowdMemberTransform");
+            if (!getTransform.set("Handle", member).invoke()) continue;
+            FVector location = getTransform.get<FTransform>("ReturnValue").translation;
+            float nearestComponent = visibleLocations.empty() ? -1.f : 1e30f;
+            for (const FVector& component : visibleLocations)
+                nearestComponent = std::min(nearestComponent, Distance(location, component));
+            ++transforms;
+            if (transforms <= 12 || bodyIndex >= 116)
+                Log("horde-members: crowd API body %d handle %u at %.0f %.0f %.0f, nearest visible component %.0f cm",
+                    bodyIndex, member, location.x, location.y, location.z, nearestComponent);
+        }
+        Log("horde-members: crowd API found %d live handles and %d transforms via %s",
+            liveHandles, transforms, IsLive(crowdFunctions) ? "BendCrowdFunctionLibrary" : "no library");
+    }
     summary = std::to_string(visible) + " visible crowd members, manager lists " + std::to_string(listed);
     if (action == "members") return true;
     if (!manager || !IsLive(controller)) { summary += "; no manager or controller"; return false; }
@@ -5147,15 +5229,47 @@ bool HordeMembers(UObject* localPawn, const FVector& me, const std::string& acti
     summary += IsLive(pawn) ? "; promoted to " + Name(pawn->cls) : "; promotion returned no pawn";
     return true;
 }
+
 } // namespace
 
-// wake-horde [info | generate N | manager N | activate | frenzy | scan | hibernate N | members | promote | burn]:
+void HordeTransformProbeTick(double now) {
+    if (g_hordeTransformUntil <= 0) return;
+    if (!IsLive(g_hordeTransformProbe)) {
+        Log("horde-transform-probe: component is no longer live; stopped after %d writes",
+            g_hordeTransformWrites);
+        g_hordeTransformProbe = nullptr;
+        g_hordeTransformUntil = 0;
+        return;
+    }
+    if (now < g_hordeTransformUntil) {
+        bool wrote = Call(g_hordeTransformProbe, "K2_SetWorldLocationAndRotation")
+                         .set("NewLocation", g_hordeTransformTarget).set("NewRotation", g_hordeTransformRotation)
+                         .setBool("bSweep", false).setBool("bTeleport", true).invoke();
+        ++g_hordeTransformWrites;
+        if (!wrote) ++g_hordeTransformWriteFailures;
+        return;
+    }
+    Call readback(g_hordeTransformProbe, "K2_GetComponentLocation");
+    if (!readback.invoke()) {
+        Log("horde-transform-probe: stopped after %d frame writes (%d failures); final readback failed",
+            g_hordeTransformWrites, g_hordeTransformWriteFailures);
+    } else {
+        FVector at = readback.get<FVector>("ReturnValue");
+        Log("horde-transform-probe: stopped after %d frame writes (%d failures); target %.0f %.0f %.0f, "
+            "observed %.0f %.0f %.0f",
+            g_hordeTransformWrites, g_hordeTransformWriteFailures, g_hordeTransformTarget.x,
+            g_hordeTransformTarget.y, g_hordeTransformTarget.z, at.x, at.y, at.z);
+    }
+    g_hordeTransformUntil = 0;
+}
+
+// wake-horde [info | generate N | manager N | activate | frenzy | scan | hibernate N | members | move | promote | burn]:
 // the nearest non-global crowd group (horde groups first) with its generators and controller; generate asks its first generator for N
 // members 20 m ahead of the player that chase the player; manager asks the crowd manager for N members of the
 // group there; activate turns every generator on with a 300 m activation radius; frenzy sets the group's
 // controller frenzied. The nearest group can be a horde sub-map's empty Horde_Group blueprint while its
 // generators belong to the Horde*_HordeGroup next to it; scan and hibernate go through the generators instead.
-bool WakeHorde(UObject* localPawn, const std::string& arg, std::string& summary) {
+bool WakeHorde(UObject* localPawn, const std::string& arg, double now, std::string& summary) {
     std::string mode = "info";
     int count = 10;
     {
@@ -5166,14 +5280,15 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, std::string& summary)
         if (words >> c) count = std::max(1, std::min(60, c));
     }
     if (mode != "info" && mode != "generate" && mode != "manager" && mode != "activate" && mode != "frenzy" &&
-        mode != "scan" && mode != "hibernate" && mode != "members" && mode != "promote" &&
+        mode != "scan" && mode != "hibernate" && mode != "members" && mode != "move" && mode != "promote" &&
         mode != "burn") {
-        summary = "mode must be info, generate, manager, activate, frenzy, scan, hibernate, members, promote or burn";
+        summary = "mode must be info, generate, manager, activate, frenzy, scan, hibernate, members, move, promote or burn";
         return false;
     }
     auto me = ActorLocation(localPawn);
     if (mode == "scan") return HordeScan(me, summary);
-    if (mode == "members" || mode == "promote" || mode == "burn") return HordeMembers(localPawn, me, mode, summary);
+    if (mode == "members" || mode == "move" || mode == "promote" || mode == "burn")
+        return HordeMembers(localPawn, me, mode, now, summary);
     if (mode == "hibernate") return WakeHibernating(localPawn, me, count, summary);
     UObject* group = nullptr;
     float best = 1e30f;

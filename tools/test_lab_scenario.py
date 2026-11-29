@@ -20,6 +20,29 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(checks.verdict(), "FAIL")
 
 
+class CrowdTransformTests(unittest.TestCase):
+    def test_reads_target_and_observed_component_position(self):
+        log = (
+            "horde-transform-probe: CrowdSkeletalMeshComponent_0 target 100 200 300, "
+            "observed 110 220 330"
+        )
+        self.assertEqual(
+            scenario.crowd_transform_readback(log),
+            ("CrowdSkeletalMeshComponent_0", (100.0, 200.0, 300.0), (110.0, 220.0, 330.0)),
+        )
+
+    def test_resumed_movement_requires_same_component_and_position_change(self):
+        before = ("CrowdSkeletalMeshComponent_0", (0.0, 0.0, 0.0), (2937.0, 0.0, 0.0))
+        unchanged = ("CrowdSkeletalMeshComponent_0", (0.0, 0.0, 0.0), (2937.0, 0.0, 0.0))
+        moved = ("CrowdSkeletalMeshComponent_0", (0.0, 0.0, 0.0), (3147.0, 0.0, 0.0))
+        different_component = ("CrowdSkeletalMeshComponent_1", (0.0, 0.0, 0.0), (3147.0, 0.0, 0.0))
+
+        self.assertEqual(scenario.crowd_transform_displacement(before, unchanged), 0.0)
+        self.assertEqual(scenario.crowd_transform_displacement(before, moved), 210.0)
+        self.assertIsNone(scenario.crowd_transform_displacement(before, different_component))
+        self.assertIsNone(scenario.crowd_transform_displacement(before, None))
+
+
 class SaveTreeTests(unittest.TestCase):
     def test_reports_changed_added_and_removed_files(self):
         before = {"a": "1", "b": "2", "c": "3"}
