@@ -43,7 +43,7 @@ body:
     attributes:
       label: Was the guest's save guard active?
       description: >-
-        Yes if the guest's log has "save guard: guest save sandbox active until restart"
+        Yes if the guest's log has "save guard: guest save sandbox active"
         and it did not show "Join blocked: the save sandbox failed".
       options: ["Yes", "No", "Unknown"]
   - type: textarea

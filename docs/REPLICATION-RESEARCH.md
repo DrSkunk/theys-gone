@@ -26,6 +26,7 @@ Sections are not in chronological order. Index by date:
 | 2026-10-31 | Weapon-wheel and pause timing; Shared menu pause; Co-op review scenarios |
 | 2026-11-01 | Native host load and fast travel; Death, sleep and travel follow-up |
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
+| 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -4440,3 +4441,290 @@ separate-PC behavior.
   a member's death does to its component.
 - **Cleanup:** lab clones destroyed. Archives:
   `<archive>/wake-20261108-1738/`, `<archive>/wake-20261108-1743/`.
+
+## Scripted drop-in, drop-out and rejoin (2026-11-29, one PC, two games, LAN)
+
+- **Question:** can a guest join, leave, play its own save, rejoin from
+  gameplay and crash out without a restart, while neither game's real saves
+  change?
+- **Build:** working tree after `262cd6d`, protocol v14. Lab scenario
+  `dropinout` (`tools/lab/scenario.py`), started with `labctl.py run`.
+- **Setup:** two lab clones of the same base copy on the Linux lab PC, UDP
+  over loopback, both on the base save (story `fa97ef49`, 0 of 203). The
+  second game runs in the second Steam home, logged into the same account.
+  Each check reads `snapshot` JSON from both games; real save hashes are
+  checked around the session.
+- **Result:** FAIL, FAIL, PASS, PASS, then a PASS rerun, with a fix after
+  each failure:
+
+| Run | Result | Cause or change |
+|---|---|---|
+| `dropinout-20261129T003931` | FAIL | The rejoin never requested the host's save: the guest's transfer state survived the sandbox release. Fix: reset the transfer state when the sandbox releases. The own-saves check also ran while the guest was still in the session; it now runs after the release. |
+| `dropinout-20261129T005828` | FAIL | After the guest crashed the host kept a live, hidden avatar of it. Fix: the disconnect path (goodbye and 5 s timeout) forgets the partner's avatar, bike and replicas. |
+| `dropinout-20261129T011245` | PASS (26 of 26) | But the log showed weak spots: the rejoin checks passed before the host save had loaded, auto-continue gave up before the title menu appeared, and load verification read a fresh-game hash before the pawn existed and reloaded a second time. Fixes: the settled check also needs the save no longer pinned; auto-continue counts only while the title menu shows; verification retries until the pawn exists (60 s). |
+| `dropinout-20261129T013113` | PASS (26 of 26, 564 s) | Auto-continue pressed Continue itself; the first verification matched. |
+| `dropinout-20261129T035941` | PASS (26 of 26) | Rerun with story datagram v4 (see the distance section below): join and rejoin signatures matched (`0cb9fb73`). |
+
+- **Observed** (last run):
+  - Join from the title: save request to the host's avatar about 2 min, most
+    of it the game's own load (7.7 MB snapshot installed in 26 s).
+  - Leave: the host logged the goodbye at once and removed the avatar. The
+    guest returned through `BendGameMode.GoToMainMenu` in 10 s
+    (`ClientReturnToMainMenu` hung in earlier runs), and the sandbox released
+    on the title menu 55 s later; Continue then loaded the guest's own save.
+  - Rejoin from gameplay: save request to standing beside the host in 32 s,
+    an in-place reload with no title menu.
+  - Crash (the guest game killed 9 s after the rejoined guest reached the
+    host): the host logged the disconnect after the timeout and kept
+    playing without the avatar.
+  - Both games' real save hashes and the base copy were unchanged.
+- **Derived:** the save folder follows the Steam user ID read at Steam
+  init. The lab's second game has no Steam user and reads
+  `Saved\SaveGames`, which is why its own saves were missing after the
+  release until `lab.sh` seeded that folder too. Real players each have
+  their own Steam user, so they use their own folder.
+- **Unknown:** Steam lobbies, two PCs, more than two players, a rejoin while
+  the host is in a mission, and a crash in other states (in a mission,
+  on the bike, mid-reload).
+- **Cleanup:** lab clones destroyed after each run. Archives:
+  `<archive>/dropinout-20261129T*/`.
+
+## A guest starting the host's next mission (2026-11-29, one PC, two games, LAN)
+
+- **Question:** when a guest joins a host who stands in a story mission's
+  start trigger, does the guest start that mission itself, and does a host
+  mission start keep the session?
+- **Build:** working tree after `262cd6d`, protocol v14. Lab scenario
+  `story` (`tools/lab/scenario.py`). The host loads a later save (story
+  `daadd7e6`, 70 of 204) that stands the player inside PBC2's start trigger
+  (mission 56); the guest's own save is the base save (`fa97ef49`, 0 of 203).
+- **Result:** FAIL, discovery, PASS, FAIL, PASS:
+
+| Run | Result | Cause or change |
+|---|---|---|
+| `story-20261129T014700` | FAIL | The guest arrived inside the trigger, started PBC2 locally and saved it: its story forked (`3adb433d`) and the intro moved it about 35 m away. |
+| `story-20261129T015656` | Discovery (`MissionDiscovery=1`) | The start chain: the trigger's begin-overlap events, `BP_MissionTrigger_C.OnFadedToBlack_MM_Event_0`, `BP_MissionManager_C.BeginMission(MissionID)`, then a type-1 save (`missionstart.sav`). Fix: on a guest playing the host's save, the `ProcessEvent` hook drops mission-trigger begin-overlap events and `BeginMission` once the pawn exists and no load is running; if a black fade was already up, it lifts it after 1 s. |
+| `story-20261129T020816` | PASS (20 of 20) | The guest logged the blocked trigger at load, stood 1.8 m from the host and kept the host's story. |
+| `story-20261129T021819` | FAIL (host check only) | Moving the host out of the trigger and back with `move-by` did not refire it; all guest checks passed. The scenario now starts the mission with `BendGameMission.StartMissionFromID`. |
+| `story-20261129T023033` | PASS (25 of 25) | The host started PBC2; the guest showed the partner's mission as 56, ran no copy 30 s later and stayed connected. |
+
+- **Observed** (last run): the guest logged `mission: not starting a mission
+  trigger here; the host starts story missions` and never ran a mission
+  script; the host's story changed to `3adb433d` when PBC2 started while the
+  guest kept `daadd7e6`, with no catch-up pending (catch-up waits until the
+  host's mission ends). After leaving, the guest loaded its own save
+  (`fa97ef49`, 0 of 203) and the base copy was unchanged.
+- **Derived:** teleports do not raise begin-overlap on a trigger the pawn is
+  already inside, so a guest blocked once stays blocked until it walks out
+  and back in.
+- **Unknown:** whether the guest catches up to the host's story after the
+  host finishes the mission; a mission loaded from a mid-mission save on
+  the guest (believed not to call `BeginMission`); side activities that
+  start without `BP_MissionTrigger_C`; Steam and two PCs.
+- **Cleanup:** lab clones destroyed after each run. Archives:
+  `<archive>/story-20261129T*/`.
+
+## Distance, the play area and story-signature drift (2026-11-29, one PC, two games, LAN)
+
+- **Question:** do the players stay joined and in sync when they walk far
+  apart, and what makes the guest's story signature differ from the host's
+  without any story progress?
+- **Build:** working tree after `262cd6d`, protocol v14. Lab scenarios
+  `coop` (both players on the base save, story 0 of 203) and `edges` (the
+  host alone walks 100 m steps out from the start in four directions with
+  `move-by`, probing the story wherever its signature changes).
+- **Result:** FAIL, FAIL, discovery, discovery, PASS, PASS:
+
+| Run | Result | Cause or change |
+|---|---|---|
+| `coop-20261129T024110` | FAIL (38 of 39) | A single 2000 m `move-by` found no ground for 4 s; the guest's pawn vanished and respawned 41 s later beside the host. Moves now go in steps of at most 300 m, and each step must land where it was sent. |
+| `coop-20261129T025313` | FAIL | The guest's pawn was lost again about 1300 m east, and the end-of-run story check failed: host `fa97ef49`, guest `a2e8424b`, both 0 of 203 complete. The guest's signature followed its position. |
+| `edges-20261129T031554` | Discovery (`MissionDiscovery=1`) | Just before each loss the game raised `ReceivePreSaveGameLoaded(bIsCheckpoint)`: leaving the prologue's play area (`BendBoundaryFailureComponent`, `BP_ControlOutOfBounds_C`) reloads the checkpoint. The edge lies about 1100 m east, 600 m north, 500 m west and 1300 m south of the base save's start. |
+| `edges-20261129T032258` | Discovery | The host's signature changed at 600 m east when `BZ_NJ_01-JobData` went from state 0 to 2 (active), and at 1000 m when the ambush zone `CA_AZ_03-JobData` went from 1 to 2. No objective of a story job changed. |
+| `coop-20261129T033549` | PASS (50 of 50) | The signature now counts open-world activities only when complete (story datagram v4). The distance phase stays inside the play area (100, 399 and 799 m), then the guest deliberately walks out. |
+| `story-20261129T034959` | PASS (25 of 25) | The `story` scenario rerun on v4: the later save now reads `435582d4` (70 complete) on both games after the join, and the guest kept it through the host's PBC2 start. |
+
+- **Observed** (last run):
+  - At 399 m the host showed the guest as separated, and the 4 enemies near
+    the guest streamed to the host as replicas.
+  - Walking out past about 1100 m east reloaded the guest's checkpoint; the
+    guest respawned at the start, both games stayed connected, each rebuilt
+    the other's avatar, and the signatures still matched (`0cb9fb73`).
+  - Teleports both ways landed within 15 m; the signatures matched at the end.
+- **Derived:**
+  - Before v4, each host save taken with a different set of active zones
+    would have given the guest a mismatching saved signature: the guest
+    would reload the host's save and be pulled to the host with no story
+    progress at all. Open-world activities (`IZ_*`, `*_AZ_*`, `NERO_*`,
+    `Horde*`, `BZ_*`) now count only once complete.
+  - Earlier "pawn fell" and "gave up after 1.5 km" results in this log were
+    probably the same play-area reload.
+- **Unknown:** the play area after the prologue (`edges-late`); whether a
+  `BZ_*` job is ever story progress; a guest reaching the edge of the
+  host's streamed world on two PCs; Steam.
+- **Cleanup:** lab clones destroyed after each run. Archives:
+  `<archive>/coop-20261129T*/`, `<archive>/edges-20261129T*/`.
+
+## Guest catch-up and mission transitions (2026-11-29, one PC, two games, LAN)
+
+- **Question:** when the host's story moves on in free roam, does the guest
+  load the host's new save and return to the host? What does the guest do
+  while the host plays a story mission that chains into the next one?
+- **Build:** working tree after `262cd6d`, protocol v14, story datagram v4.
+  Lab scenario `catchup` (`tools/lab/scenario.py`) on the later save (story
+  `435582d4`, 70 of 204 complete). The host completes an open job with
+  `mission-act HS_CJ_EC_01-JobData.CompleteTheJob`, starts PBC2 (mission
+  56) with `StartMissionFromID`, and ends it with
+  `mission-act ActiveMission.Start_Ending_Mission`.
+- **Result:** FAIL ×3, discovery, FAIL ×5, FAIL (scenario bug), PASS:
+
+| Run | Result | Cause or change |
+|---|---|---|
+| `catchup-20261129T041638`, `043028`, `044151` | FAIL | No job script for PBC2: story missions run as `BendGameMission.ActiveMissionScript`, not through a job's `JobScriptReference`. `mission-act` gained the `ActiveMission` owner. |
+| `catchup-20261129T045318` | Discovery | PBC2's script is `PBC2_MissionScriptBase` (class `BP_MissionScriptBase_C`); its function names contain spaces (`Start Ending Mission`, `Init Mission Objectives`, `DebugForceObjectiveStage`). `ActiveMission.?` now lists them, and `_` matches a space. |
+| `catchup-20261129T050408` | FAIL | `Start Ending Mission` ended PBC2, which chained straight into PBC3 2.5 s later (host save `ac3383ef`). The host's game exited about 3 s later. |
+| `catchup-20261129T051626` | FAIL | The host's game exited about 30 s after the PBC2 start. The shipping game wrote no UE log or crash report; Wine and UE logs are now archived, and the ASI logs unhandled faults and process exit. |
+| `catchup-20261129T052936` | FAIL | `fault: exception 0xc0000005 at TheysGone.asi+0xf4b0c (read 0xffffffffffffffff)`. A `-g` rebuild symbolized it as `ue::FindChild` ← `GetProp` ← `SendEnemy`: the host streamed an enemy pawn that the mission transition had freed. Fix: `ue::GetProp` reads nothing from an object that is no longer live. |
+| `catchup-20261129T054614`, `055643` | FAIL | The host survived the transition. PBC3 ignored `Start Ending Mission` before and after its first objective, retried for over 5 minutes. PBC2 ignores it until its objectives are set up, 30–50 s after the start. The scenario now tests catch-up after a free-roam job, and only waiting during the mission chain. |
+| `catchup-20261129T061151` | FAIL (scenario bug) | The guest caught up in about 35 s, but the check took its baseline after the host's autosave, which follows the job completion within 40 ms. The baseline is now the host's hash before the change. |
+| `catchup-20261129T063001` | PASS (26 of 26) | Catch-up after the host's job, and waiting through PBC2 → PBC3. |
+
+- **Observed** (last run):
+  - The host's `CompleteTheJob` moved `HS_CJ_EC_01-JobData` from state 2
+    to 4 and the host autosaved `7242b6f9` (71 complete) 65 ms later.
+  - The guest requested the host's save 7 s later, reloaded it in place
+    (`ReloadBecauseOfJobFailure`), verified `7242b6f9` and stood 1.2 m from
+    the host 31 s after the host's completion; both avatars returned.
+  - Starting PBC2 paused 22 open-world jobs (state 2 → 3) and the host
+    saved `4da4302e`. The guest logged `waiting for the host to finish
+    mission 'PBC2'`, then `'PBC3'` after the chain, ran no mission copy,
+    kept `7242b6f9` and stayed connected; the avatars held on both games.
+  - The guest's own saves and the base copy were unchanged.
+- **Derived:**
+  - Any mission transition can free enemy pawns between the enemy scan and
+    the send; every reflected property read now checks the object first.
+  - Steam's assert dumps in `/tmp/dumps` appear in passing runs too, so
+    they are not crash evidence.
+- **Later-save play area** (`edges-late-20261129T041040`, host alone,
+  `move-by` in 300 m steps): the pawn was lost at 2200 m east, 1700 m
+  north, 500 m west and 500 m south of the later save's start, and
+  respawned about 12 s later each time. That run logged no boundary
+  reload, so whether these are play-area edges, falls or streaming that
+  `move-by` outran is unknown.
+- **Unknown:** guest catch-up after a host mission ends with no chained
+  mission (needs a mission that `Start Ending Mission` completes on its
+  own); natural enemies and hordes near the later save; Steam and two
+  PCs. Joining while the host is inside a mission: see the next section.
+- **Cleanup:** lab clones destroyed after each run. Archives:
+  `<archive>/catchup-20261129T*/`, `<archive>/edges-late-20261129T*/`.
+
+## Joining while the host plays a story mission (2026-11-29, one PC, two games, LAN)
+
+- **Question:** can a guest drop in while the host is inside a story
+  mission, and stay with the host without a mission of its own?
+- **Build:** working tree after `262cd6d`, protocol v14, story datagram v4.
+  Lab scenario `midjoin` on the later save (story `435582d4`): the host
+  starts PBC2 (mission 56) with `StartMissionFromID`, the guest joins from
+  the title 10 s later, and the host ends PBC2 with
+  `ActiveMission.Start_Ending_Mission`, which chains into PBC3.
+- **Result:** FAIL, discovery, PASS:
+
+| Run | Result | Cause or change |
+|---|---|---|
+| `midjoin-20261129T070848` | FAIL | The guest downloaded the host's newest save, the mission-start autosave, and Continue loaded it. Its screen stayed black for about 30 s (the mod lifted the fade 4 times), then PBC2's script ran on the guest alone and kept running after the host chained into PBC3. Joining, avatars, a matching story signature (`0449267e`) and standing beside the host (1.2 m) passed. |
+| `midjoin-20261129T071913` | Discovery | With `MissionDiscovery=1`, loading the save starts the mission without `BeginMission`: `BP_MissionManager_C.ReceivePostSaveGameLoaded` → `BP_MissionTrigger_C.ReceiveBeginPlay` → `BP_MissionManager_C.HandleIntroCin` → `BP_MissionTrigger_C.AsynchLoad` → `BP_MissionScriptBase_C.ReceiveBeginPlay`, then the intro. The guest-side mission-start block never sees it, and the guest has no pawn yet. |
+| `midjoin-20261129T073748` | PASS (24 of 24) | The host keeps the snapshot it built in the open world and serves it while it plays a story mission, and announces that snapshot's progress. |
+
+- **Observed** (last run):
+  - Each host builds an open-world snapshot 3 s after entering gameplay
+    or after a save outside a story mission, on a worker thread (5 files,
+    3.4 MB, about 10 ms).
+  - Starting PBC2 saved `0449267e` 3 s after that build. The host then
+    announced `435582d4` (`announcing the open-world save's progress`) and
+    offered the open-world snapshot to the guest.
+  - The guest loaded it from the title, verified `435582d4`, ran no copy of
+    PBC2 (no mission code, no black screen) and stood 1.8 m from the host.
+    It saw the host's mission (56) and stayed with it for 30 s.
+  - The host chained into PBC3 (save `ac3383ef`); the guest stayed
+    connected on `435582d4` without reloading. The avatars held on both
+    games; the guest's own saves and the base copy were unchanged.
+- **Derived:**
+  - A save loaded during a mission brings that mission's state with it, so
+    no guest-side hook can make a mission-start save safe. The open-world
+    save is the only one a guest can join on.
+  - A host that just loaded a save now announces its progress as saved
+    progress, so a guest can verify the first save it downloads.
+- **Unknown:**
+  - A host that loads straight into a mission save has no open-world
+    snapshot and still shares the mission save.
+  - A story mission started within 3 s of an open-world save leaves the
+    previous open-world snapshot in place, so the guest gets older progress.
+  - The guest's catch-up at the host's first save after a mission that
+    ends without chaining (PBC3 does not end through the debug path).
+  - Steam and two PCs.
+- **Cleanup:** lab clones destroyed after each run. Archives:
+  `<archive>/midjoin-20261129T*/`.
+
+## Fast-travel regroup and far teleports (2026-11-29, one PC, two games, LAN)
+
+- **Question:** when the host fast travels, does a guest nearby arrive with
+  it, and can a guest far away reach the host with a teleport?
+- **Build:** working tree after `262cd6d`, protocol v14. Lab scenario
+  `travel` (`tools/lab/scenario.py`) on the later save (story `435582d4`,
+  70 of 204). The host fast travels with the new `fast-travel` debug
+  command, which calls the game mode's `RequestFastTravel` without the map.
+- **Design:** only real fast travel is followed. The guest follows when it
+  was within 400 m of the host's departure point and the host lands within
+  80 m of a `MapLocationFastTravelActor`; it then calls `RequestFastTravel`
+  for itself beside the host (`FollowTravel=1`, default). Not after a host
+  death or respawn; a pending follow expires after 60 s. Any other host jump
+  only shows "<host> is far away now; press F7 to join them".
+- **Result:** PASS with a gap, FAIL, FAIL, FAIL, PASS:
+
+| Run | Result | Cause or change |
+|---|---|---|
+| `travel-20261129T084654` | PASS (30 of 30), with a gap | Travel together and apart worked, but the far teleport had not finished: the guest was still held on the host's position (0.0 m) and the "beside" check matched an older line. The hold limit for partner teleports went from 30 to 60 s, and the scenario now waits for the move to end and requires a placement line after the teleport. |
+| `travel-20261129T091644` | FAIL | Held exactly on the host for 18.8 s, the guest overlapped the host's stand-in for it, which pushed the host's pawn up 4 m until the host lost its pawn and respawned. Fix: the local pawn and the stand-in ignore each other when moving (`IgnoreActorWhenMoving`), and the hold waits 3 m beside the host until the ground loads. |
+| `travel-20261129T092837` | FAIL (log check) | No shove; the guest ended 3.1 m from the host. The game autosaved and rebuilt the guest's pawn at the held spot, and the move gave up when the pawn vanished, so no placement was logged. A partner teleport now waits for the new pawn. |
+| `travel-20261129T094036` | FAIL (one check) | The teleport landed beside the host after 48.3 s (1.8 m). The new check that a far guest takes no hits failed: a 40-point "partner enemy hit" with no enemy near. |
+| `travel-20261129T095151` | PASS (31 of 31) | Each new stand-in's health dropped 200 to 160 once, 1.5–23 s after spawning; the host now records a `MaxHealth` change as a rescale (`rescaled to 160.0 of 160.0; not a hit`, twice) instead of forwarding it. |
+
+- **Observed:**
+  - 33 fast-travel locations exist on the later save, 18 of them available.
+    `RequestFastTravel(PlayerTransform, BikeTransform, None)` moved the host
+    and its bike 1391 m to `CA_AZ_01_AmbushCamp_MiniMapFastTravelLocation2`.
+  - The guest logged that it was following, arrived 18–22 s later 1.5 m
+    from the host with its bike 4.3–4.5 m away, kept the host's time of day
+    (12.20 vs 12.18) and both games showed the partner again.
+  - A guest 450 m away stayed put (`not following (we were apart)`) when
+    the host travelled 1319 m to `BendEncampmentActor_SalomeHotsprings_5`,
+    and its teleport (1765 m) landed beside the host after 48 s while the
+    terrain streamed in. In one run the game saved and rebuilt the guest's
+    pawn during that hold; the guest still landed 3.1 m away.
+  - The stand-in's 40-point drop matches `BendAIPawn`'s light and weather
+    health scaling (`MaxHealthBright`, `MaxHealthDark`, weather
+    multipliers); `MaxHealth` changed with it. Story and both games' saves
+    were unchanged.
+- **Derived:** the stand-in had been forwarding this rescale to guests as an
+  enemy hit in every session, at any distance. It explains the 40-point hit
+  a far guest took in the first run. The stand-in is placed on the guest
+  every tick, so it now has its movement disabled as well.
+- **Unknown:** the fuel cost and the destination name the map's own fast
+  travel passes; a guest fast travelling on its own (the host does not
+  follow); travel during a story mission; Steam and two PCs. Whether the
+  pinned stand-in still takes melee hits: enemies target it (`coop` run
+  below), but no hit was seen in that run.
+- **Cleanup:** lab clones destroyed after each run. Archives:
+  `<archive>/travel-20261129T*/`.
+
+## Lab regression runs on the travel build (2026-11-29, one PC, two games, LAN)
+
+| Run | Result | Cause or change |
+|---|---|---|
+| `catchup-20261129T080659` | PASS (26 of 26) | Unchanged. |
+| `coop-20261129T083710` | PASS (50 of 50) | The host's 300 m debug walk now only shows the far-away notice; teleports logged a placement beside the partner. |
+| `dropinout-20261129T081702` | FAIL | The guest's own game autosaved 1.7 s after loading its world, before the save guard snapshot. The scenario now waits for the guest's saves to settle (`settle_saves`) before guarding them. |
+| `dropinout-20261129T090614` | PASS (26 of 26) | |
+| `story-20261129T082636` | FAIL (host crash) | At the PBC2 start, the enemy scan read a freed class's super pointer (`ue::Super` from `ClassIsA` from `EnemyClassKind`, symbolized with a `-g` build of the same `.text` size). `ClassIsA` now checks each class with `IsLive` and stops after 64 levels; `EnemyClassKind` does not cache a class that is not live; the guest's suppression scan skips such objects. |
+| `story-20261129T085619` | PASS (25 of 25) | |
+| `coop-20261129T100304` | PASS (51 of 51) | With the pinned stand-in, the rescale check and the new engagement check: 2 of 8 debug-spawned enemies targeted the guest's stand-in; no hit reached the guest within the 45 s window, so damage through a pinned stand-in is not yet shown. |

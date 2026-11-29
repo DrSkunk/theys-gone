@@ -13,26 +13,29 @@ does not prove an entire gameplay path.
 ## What works, and what was tested
 
 QA levels are defined in
-[DEVELOPMENT.md](DEVELOPMENT.md#qa-levels-and-evidence). No area is
-`automated` yet: lab runs are scripted but scored by reading logs.
+[DEVELOPMENT.md](DEVELOPMENT.md#qa-levels-and-evidence). Lab scenarios
+(`tools/lab/scenario.py`) drive two games on one PC over LAN and score their
+shared state; an `automated` result there still says nothing about two PCs
+or Steam.
 
 | Area | QA level | Evidence and limits |
 |---|---|---|
-| Sessions and players | two-PC | Two-PC UDP tests covered avatars and animation, held items, motorcycles, passenger riding, appearance, friendly fire, time and weather. On 2026-11-06 a no-INI two-PC Steam run covered JOIN A FRIEND, host-save transfer (7.5 MB in about 36 s, with Steam send-limit failures), avatars, PLAYER SETTINGS with a gamepad, teleport and passenger riding; the riding has known defects (item 4). Internet/NAT behavior and native Windows also remain unverified. The drop-in CO-OP menu (automatic friends lobby in gameplay, merged JOIN GAME list, automatic guest start on the title menu) replaced that menu afterwards, and a guest now leaves a session that has ended (protocol v14 goodbye, 15 s host silence, 20 s unanswered join) and returns from a borrowed host save to the main menu through `ClientReturnToMainMenu`. Both have unit tests only; the return to the main menu has not run in the game. |
-| Host saves and story | two-PC (save transfer; catch-up of a debug-driven job start and completion) | Two PCs transferred and loaded a host save with the guest sandbox active. Forced divergence, an objective autosave, and one job's start/completion exercised catch-up. Full campaign progression and joining mid-mission need more testing. A running host story mission defers catch-up until a later host save. |
+| Sessions and players | two-PC | Two-PC UDP tests covered avatars and animation, held items, motorcycles, passenger riding, appearance, friendly fire, time and weather. On 2026-11-06 a no-INI two-PC Steam run covered JOIN A FRIEND, host-save transfer (7.5 MB in about 36 s, with Steam send-limit failures), avatars, PLAYER SETTINGS with a gamepad, teleport and passenger riding; the riding has known defects (item 4). Internet/NAT behavior and native Windows also remain unverified. The drop-in CO-OP menu (automatic friends lobby in gameplay, merged JOIN GAME list, automatic guest start on the title menu) replaced that menu afterwards, and a guest now leaves a session that has ended (protocol v14 goodbye, 15 s host silence, 20 s unanswered join) and returns from a borrowed host save to the main menu. The menu itself has not been rerun on two PCs. **Drop-in/out** is `automated` on one PC over LAN (2026-11-29, `dropinout` scenario, 26 of 26 checks): join from the title, leave with a goodbye, return through `GoToMainMenu` (`ClientReturnToMainMenu` hung), sandbox release and the guest's own save continuing, a hot rejoin from gameplay (in-place reload in about 30 s), a guest crash, and the host removing the departed avatar; both games' real saves were unchanged. Steam lobbies, two PCs and more than two players are untested. The `coop` scenario (2026-11-29, one PC, LAN, 50 of 50) covered flashlights both ways, time, weather, 8 debug-spawned enemies, the players 100–800 m apart, a guest checkpoint reload at the prologue's play-area edge (session, avatars and story held) and teleports both ways. |
+| Host saves and story | two-PC (save transfer; catch-up of a debug-driven job start and completion) | Two PCs transferred and loaded a host save with the guest sandbox active. Forced divergence, an objective autosave, and one job's start/completion exercised catch-up. Full campaign progression and joining mid-mission need more testing. A running host story mission defers catch-up until a later host save. On one PC over LAN (2026-11-29) a guest joining inside the host's next mission trigger no longer starts that mission itself, and a host mission start kept the session (`story` scenario, 25 of 25). The story signature no longer follows position: open-world activities such as ambush zones activate as a player comes near, so they count only once complete (story datagram v4). The `catchup` scenario (2026-11-29, one PC, LAN, 26 of 26) covered catch-up in free roam: the host completed an open job and autosaved, and the guest reloaded onto that save in place and stood beside the host 31 s later; through a chained mission (PBC2 into PBC3) the guest waited without reloading and stayed connected. A host crash during that mission transition (the enemy stream read a freed pawn) is fixed. Guest catch-up after a host mission ends without chaining is untested: the mission-ending debug path did not end PBC3. A guest joining during a host story mission used to load the mission-start save and run the mission alone behind a black screen; the host now serves its open-world save during story missions, and the `midjoin` scenario (2026-11-29, one PC, LAN, 24 of 24) joined during PBC2 and stayed beside the host into PBC3. |
 | Enemies and free roam | two-PC (debug-spawned) | **Broken for natural enemies:** in the 2026-11-06 two-PC Steam run the host streamed no enemies at all while a swarm attacked; the guest had despawned its own AI and took damage from enemies it could not see (item 2). Earlier two-PC tests covered host-owned enemies, guest damage and split/regroup ownership using debug-spawned enemies. `FreeRoam=1` is opt-in and decided by the host. The v9 guest-side host proxy has **not** been proven to make naturally spawned guest-owned enemies attack and damage the host after regrouping. |
 | Mission policy | paired-lab | In a one-PC paired `OBR` test, a riding guest was let off and could not re-board while the story reserved the seat. In `AON1`, 9 of 13 Rippers targeted the stand-in before the stealth rule and 0 after. More missions and natural combat remain open. |
 | Companions and missions | paired-lab | One-PC tests showed Boozer and his bike as display replicas, host mission weather, the partner map marker and partner hiding in the `WNG` flashback. Guest mission-start fade recovery is implemented; other companions, vehicles and cinematics need coverage. |
 | Menu timing | paired-lab | One-PC tests covered weapon-wheel timing and shared menu pause. A combat tutorial paused only the host while the guest kept running, and again on two PCs ("Fight or flight", 2026-11-06; item 3). Separate-PC, focus/combat and other scripted pauses remain open. |
-| Loading and travel | paired-lab | One-PC tests covered a native host autosave load and host death from debug-spawned enemies: the guest stayed connected and the marker returned. Fast travel left the guest 446–466 m behind; guest fast travel regrouped them, but its clock was corrected to the host's. F7 once put the guest in a ceiling. |
+| Loading and travel | automated (fast-travel regroup, one PC, LAN) | One-PC tests covered a native host autosave load and host death from debug-spawned enemies: the guest stayed connected and the marker returned. Fast travel used to leave the guest 446–466 m behind. A guest within 400 m of the host now follows a host fast travel (`FollowTravel=1`): in the `travel` scenario (2026-11-29, one PC, LAN, 31 of 31) it arrived 1.5 m from the host with its bike and the host's time of day, and a guest 450 m away stayed and teleported 1765 m to the host, landing beside it after 48 s once the terrain streamed in. Other host jumps only show an F7 notice. Teleports place the guest beside the partner on open ground (one put the guest in a ceiling before). The map's own fast travel, its fuel cost, travel during missions and two PCs are untested. |
 | Sleep | paired-lab | In one paired lab run, host sleep advanced the separated guest's clock to morning. Two guest sleep attempts did not complete while connected; the same guest slept after disconnect. The cause and two-PC behavior remain unverified. |
 
 Important limits for players:
 
 - A guest whose save sandbox cannot start leaves the session (one-PC lab run),
-  but the sandbox only covers the game executable's own file calls. Back up saves. After a successful join, the
-  sandbox remains active after disconnect until the game restarts. A cached
-  transfer snapshot may also lag a recent host save.
+  but the sandbox only covers the game executable's own file calls. Back up saves. After a session the
+  sandbox stays active until the guest is back on the title menu, then
+  releases so the guest's own saves load again. A cached transfer snapshot
+  may also lag a recent host save.
 - Missions, inventory, pickups and doors are not shared live.
   Completed-objective sync is on by default but experimental (tested on one
   job) and does not replace host-save catch-up. The host decides `HostSave`,
@@ -58,7 +61,7 @@ with the host's missions.
 
 1. **Make joining the host's save safe.** Prevent guest play from silently
    continuing without an active save guard; make failure and recovery
-   prominent, and notify guests that the sandbox persists after disconnect.
+   prominent, and tell guests when the sandbox releases after disconnect.
    The CO-OP status text alone does not block unprotected play.
    *Start:* `src/coop/save_guard.cpp` (`SaveGuardActive`),
    `src/coop/save_transfer.cpp` (the `Save sandbox failed` status) and the
@@ -67,8 +70,10 @@ with the host's missions.
    save or enter shared gameplay and sees a clear warning; the rule has a unit
    test, and a lab run records both the forced-failure and normal paths.
    *Status:* both paths passed a one-PC lab run on 2026-11-06, and the
-   "sandbox stays until restart" notice on leaving passed a second run that
-   day (research log). Remaining: at the title screen the block shows only in the CO-OP menu status
+   leaving notice passed a second run that day (research log). Since
+   2026-11-29 the sandbox releases on the title menu instead of at restart;
+   the `dropinout` lab scenario checks that both games' real saves stay
+   unchanged across a join, leave, rejoin and crash. Remaining: at the title screen the block shows only in the CO-OP menu status
    and status, because the HUD notice is unavailable there; show it in the
    title menu itself.
 2. **Show every host enemy on the guest.** The 16-enemy cap is not
@@ -179,7 +184,7 @@ with the host's missions.
    unattended, the scorer has its own tests in `make test`, and both results are
    logged. Areas proven this way may then be marked `automated`.
 6. **Make joining reliable on both transports.** Verify host-save transfer and
-   invite acceptance over Steam. Test joining mid-mission, joining right after
+   invite acceptance over Steam. Test joining mid-mission on two PCs, joining right after
    a host save (the cached snapshot can lag) and rejoining after a disconnect.
    Repeat the save transfer over a lossy, partitioned link between lab instances
    (`tc netem`, or coop-anything's chaos relay). Over Steam the guest pulls 24
@@ -217,9 +222,10 @@ with the host's missions.
    their meshes and materials, mission trucks, and moving vehicles. Decide
    whether any interactions should work on these currently display-only
    replicas.
-12. **Keep the players together.** Decide whether fast travel should offer a
-   regroup; prevent teleport placement inside nearby geometry. Reproduce the
-   connected guest's failed sleep and choose a shared sleep policy.
+12. **Keep the players together.** Fast-travel regroup and placement beside
+   the partner are `automated` on one PC (`travel` scenario); repeat them with
+   the map's own fast travel and on two PCs. Reproduce the connected guest's
+   failed sleep and choose a shared sleep policy.
 13. **Take story hordes through missions.** After item 2, play a horde
     mission with both players and measure frame time, bandwidth and ownership
     for [hordes of 25–500](https://daysgone.fandom.com/wiki/Hordes); the debug
@@ -273,9 +279,10 @@ Sessions, saves and travel (two PCs):
 - **Steam transport** with host-save transfer and the newer gameplay paths;
   Internet/NAT play; a native Windows host or guest.
 - **Guest sleep while connected**, which did not complete in the lab.
-- **Fast travel**: the guest landed 446–466 m behind; check regrouping and
-  the clock on two PCs.
-- **Joining mid-mission** and a longer stretch of campaign progress.
+- **Fast travel** through the map and on two PCs; the one-PC regroup
+  (`travel` scenario) used the debug command.
+- **Joining mid-mission** on two PCs and over Steam (one-PC lab only), and a
+  longer stretch of campaign progress.
 - **Broken Road modes** and DLC assets shared between owners and non-owners
   (item 15).
 

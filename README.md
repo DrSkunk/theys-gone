@@ -127,14 +127,15 @@ To play together:
    **START GAME** does the same.
 
 Joining someone closes your own session. While you play on a host's save,
-your own session does not reopen until you restart the game (see the save
-sandbox below).
+your own session does not reopen until you are back on the main menu (see the
+save sandbox below).
 
 When a session ends, the guest gets one message saying why: the host ended
 it, the host stopped responding (15 s without traffic), the host could not be
 reached (20 s after joining), or the guest left. A guest on the host's save
 then returns to the main menu after 10 s, because nothing done on that copy is
-kept. Restart the game to play your own save again.
+kept. A few seconds later the menu offers your own save again; until then
+CONTINUE and LOAD GAME wait. You can join again from your own game later.
 
 ### LAN
 
@@ -200,16 +201,20 @@ This is the host's choice; the joining player follows it automatically:
 > and sees *Join blocked: the save sandbox failed*; their real saves are not
 > used for co-op. This has passed one lab test on a single PC; keep backing up
 > saves and check `TheysGone.log` for
-> `save guard: guest save sandbox active until restart` after joining.
+> `save guard: guest save sandbox active` after joining.
 
 With the sandbox active, guest progress is disposable, including after the
-host leaves, until the guest restarts the game. To play on separate saves
+host leaves, until the guest is back on the main menu. To play on separate saves
 instead, the host sets `HostSave=0` in its `TheysGone.ini`. A cached snapshot
-can lag a recent host save, so check progress after a transfer.
+can lag a recent host save, so check progress after a transfer. A guest that
+joins during a host story mission gets the host's save from before the mission
+and catches up at the host's first save after it.
 
-In one-PC tests, fast travel left the guest behind. Teleport can help regroup,
-but once placed a guest in a ceiling; have the partner stand on open ground
-before teleporting. Host sleep advanced the guest's clock, but two guest sleep
+When the host fast travels, a guest within 400 m of the host travels along
+and arrives beside it with its bike (`FollowTravel=1`, one-PC lab only). A
+guest farther away gets a notice and can press F7; a long teleport waits
+beside the host until the ground there has loaded, which took up to 48 s in
+the lab. Host sleep advanced the guest's clock, but two guest sleep
 attempts did not complete while connected. Use the host to sleep for now.
 
 ### Steam sessions (experimental)

@@ -25,6 +25,15 @@ Local builds report `<version.txt>-dev` in the log. Release builds set
 `COOP_VERSION` to the release version. Linking uses `--no-insert-timestamp`,
 so the same compiler and sources produce the same binary.
 
+The ASI logs the first eight faults it sees (access violations, stack
+overflows and similar, in any module; first-chance, so some may be handled
+afterwards) as `fault: exception <code> at <module>+<offset>`, with up to
+ten return addresses found on the stack, and logs `process: exiting` on a
+normal exit. The release build is stripped; to symbolize an ASI offset,
+rebuild the same sources with `-g` instead of `-s` into a scratch file and run
+`addr2line -f -C -i -e <scratch.asi> <ImageBase + offset>`, taking
+`ImageBase` from `objdump -p <scratch.asi>`.
+
 Tests cover the C++ packet decoder and all datagram types, sequence and
 timestamp wraparound, friendly-fire consent and retransmission, motion
 smoothing under jitter and packet loss, the debug command gate, and the
@@ -220,6 +229,7 @@ never read from disk.
 | `FreeRoam` | `0` | **Host decides.** Experimental: distant players run the enemies around them; on the host it also keeps the world streamed around a distant guest |
 | `PartnerMarker` | `1` | Show the partner on the minimap and world map |
 | `TeleportKey` | `118` | Windows virtual-key code; 118 is F7 |
+| `FollowTravel` | `1` | Guest: when the host fast travels from within 400 m, travel along to the same location and step beside the host |
 | `PlayerName` | empty | Empty uses the Steam persona name, or Deacon without Steam; up to 15 UTF-8 bytes |
 | `Transport` | `menu` | `udp` hosts or joins LAN automatically at startup using `PeerHost`/`PeerPort` |
 | `Port`, `PeerHost`, `PeerPort` | `27777`, empty, `27777` | LAN only. Never expose the port to the Internet |
@@ -230,6 +240,7 @@ never read from disk.
 | `PoseRate`, `PoseFace` | `20`, `0` | Pose updates per second (10–30); `PoseFace=1` also streams the face rig |
 | `DebugTools`, `DebugFailSaveGuard` | `0` | See [debug tools](#debug-tools) |
 | `Discovery`, `MissionDiscovery`, `MenuDiscovery` | `0` | Read-only reverse-engineering logs |
+| `MissionDiscoveryTokens` | empty | Extra comma-separated name fragments for `MissionDiscovery` to trace (for example `Boundary,OutOfBounds`); the trace stops after 512 unique signatures |
 
 "Host decides" options travel in the host's state packets (protocol v14
 flags `kHostSave`, `kObjectiveSync`, `kFreeRoam`); a guest ignores its own
@@ -272,7 +283,7 @@ poetry run python tools/debug_control.py --game-dir "/path/to/BendGame/Binaries/
 | `cleanup` | Destroy only the enemies this session spawned |
 | `end` | Clean up and restore damage and saving state |
 | `hit-enemy` | Send 25 damage to the nearest live replica of the partner's enemies, as a real hit would (the guest hits host enemies; in free roam the host can hit guest-owned enemies) |
-| `story-probe` | Log the job manager's jobs and missions and this PC's story signature |
+| `story-probe` | Log the job manager's jobs and missions, every job's state and objective index that is not idle, the active objectives and this PC's story signature |
 | `story-diverge` | Guest with the sandbox active: pretend the story differs, to force a resync |
 | `reload-save` | Reload the newest save in place (`ReloadBecauseOfJobFailure`) |
 | `ride-test` | Toggle a **Ride with** prompt 3 m ahead, to test the native interact prompt alone |
@@ -285,6 +296,12 @@ poetry run python tools/debug_control.py --game-dir "/path/to/BendGame/Binaries/
 | `spawn-types` | Research: list the live ambient spawn types (`BendAmbientSpawnType`) by owner and pawn class |
 | `spawn-horde` | Research: `--arg "MODE PAWN COUNT"` spawns through the world's ambient generator with a copy of a live spawn type of class `PAWN_C`: `arcade` (20 m ahead), `horde` (into a live crowd group), `scream` (`ScreamerSpawn`) or `escalate` (combat escalation, no type); only `arcade` with the world's own type and `escalate` have spawned anything so far |
 | `wake-horde` | Research: the nearest crowd group (a world horde) with its members, generators and controller; `--arg "generate N"` (its generator), `"manager N"` (the crowd manager), `"activate"` (generators on, 300 m) or `"frenzy"` (its controller); info also logs the group's offset in `move-by` units. `"scan"` logs the ambient event manager, horde event markers, and crowd groups and generators within 1 km with each generator's group and its member count; `"hibernate N"` unpauses the nearest `Horde_Gen_Hibernate` generator and asks it for N members (this woke the Westfir horde by day; members arrive within about 13 s); `"members"` logs each visible crowd member (`CrowdSkeletalMeshComponent`) with location, yaw, mesh and animation state, the crowd manager's horde member positions and the group's controller, and `"promote"` also asks the crowd manager to promote one member to a full pawn, and `"burn"` sets one member on fire (`AddStatusEffect`) |
+| `snapshot` | Write the session, pawn, partner, avatar, story, save-guard, enemy and vehicle state to `TheysGone-snapshot.json`; lab scenarios score their checks from it |
+| `leave-session` | Run the CO-OP menu's leave action (sends the goodbye) |
+| `host-lan` / `join-lan` | Host a LAN game, or join `--arg a.b.c.d:port`, without the menu; works from gameplay (hot join) |
+| `teleport` | Run the CO-OP menu's teleport to the partner |
+| `main-menu` | Return to the title menu through `BendGameMode.GoToMainMenu`, as a guest does after its session ends |
+| `save-probe` | Log `SaveSlotExists`, `IsSaveGameCorrupted` and the file name of slots 0–6, the player profile, and the next 80 save-file calls the guard sees |
 | `close-tutorial` | Closes an open tutorial popup, which pauses the game (the "Fight or flight" one appears in the base save); lab scripts call it after each spawn |
 | `crowd-probe` | Log crowd actors and components by class with their distance (components at their own location) and how many within 80 m are visible, samples of visible crowd meshes nearby with owner and mesh asset, every AI pawn with its controller and the enemy-scan rule that takes or rejects it, and horde positions as `move-by` offsets |
 | `asset-refs` | Research: `--arg NAME` logs every live object of that name (full path, flags, outers) and every object whose reflected fields or array elements point to it |
@@ -307,10 +324,11 @@ poetry run python tools/debug_control.py --game-dir "/path/to/BendGame/Binaries/
 | `mission-act` | Mission lab, **changes the story**: call one mission function from `--arg "<Function> [ObjectName\|-] [Param=Value ...]"` and log the return value and the immediate state change. Use `Class.Function` when targeting a class. Requires `[Research] MissionActions=1`; back up saves first, because the game may autosave the result |
 | `stream-focus` | Free roam: with `--arg "<east m> <north m>"`, add a debug second streaming focus at that offset from the local pawn (more than 150 m away); `--arg off` clears it. Needs `FreeRoam=1` at launch and the streaming hook installed |
 | `stream-probe` | Free roam: log the separation state, the second focus, the last tile-merge counts, loaded levels, ground at the focus and AI within 150 m of it |
-| `move-by` | Free roam: teleport the local pawn by `--arg "<east m> <north m>"` (each within 20 km) and hold it until a capsule sweep finds ground (30 s limit). Debug only; a large jump can land in unloaded terrain, so move in steps of a few hundred metres |
+| `fast-travel` | Log every fast-travel location with its availability, distance and the player and bike spots; `--arg <name part>` fast travels to the first location whose name contains it, through the game's own `RequestFastTravel` (no map menu, no fuel check). A guest with `FollowTravel=1` follows |
+| `move-by` | Free roam: teleport the local pawn by `--arg "<east m> <north m>"` (each within 20 km) and hold it until a capsule sweep finds ground (30 s limit). Debug only; a large jump can land in unloaded terrain, so move in steps of a few hundred metres. Leaving the play area (about 1100 m east of the base save's start) makes the game reload its checkpoint |
 
 `hit-enemy`, `story-*`, `reload-save`, `ride-test`, `dump-*`, `net-*`, `trace-*`,
-`stream-*`, `move-by`, `minimap-probe`, `time-probe`, `anim-mirror-*` and `mission-*` work without `begin`. The research commands only read and log, except
+`stream-*`, `move-by`, `fast-travel`, `minimap-probe`, `time-probe`, `anim-mirror-*` and `mission-*` work without `begin`. The research commands only read and log, except
 `mission-act` and the experimental `net-*` commands, which drive the engine's own
 networking, and `anim-mirror-on`/`-bare`, which spawn one display-only clone; see [REPLICATION-RESEARCH.md](REPLICATION-RESEARCH.md).
 
@@ -318,6 +336,12 @@ networking, and `anim-mirror-on`/`-bare`, which spawn one display-only clone; se
 `BendGameMission`, unless a class is named (`IND_Jobscript_C.MedBoxObtained`).
 A named class with no live instance falls back to its default object for static
 functions only (`BendGameplayStatics.SaveGameOW - bCriticalSave=1`).
+A job name as the class (`IND-JobData.CompleteTheJob`) calls that active job's
+script actor; `ActiveMission.<Function>` calls the running story mission's
+script (`BP_MissionScriptBase_C`), and `ActiveMission.?` logs its functions
+with their parameters. An underscore also matches a space, since Blueprint
+names may contain spaces: `ActiveMission.Start_Ending_Mission` ends the
+current story mission.
 `ObjectName` fills the first object parameter by exact object name (for example
 `IND-JobData`). Named parameters may be Bool, Byte, Int, Float, Name or Object.
 The parameters are logged again after the call, which shows out values.
@@ -622,14 +646,26 @@ rename-by-handle), attributes and directories (`src/coop/save_guard.cpp`) at
 startup, in **passthrough** mode: nothing is redirected while you play alone or
 host. On joining another session, the guard attempts to activate and redirect
 writes below `Saved\...\SaveGames` into `TheysGone-guest-saves` next to the
-plugin. The sandbox is reset on its first activation in that game run and
-stays active after disconnect until the game restarts.
+plugin. The sandbox is reset on each activation. After the session ends it
+stays active until the player has been on the title menu, outside every
+session, for 3 seconds (`UpdateSaveGuardRelease` in `coop.cpp`); no world is
+loaded there, so the host's progress cannot reach the player's saves. Until
+then the title menu holds CONTINUE and LOAD GAME (`HoldTitleMenu`). The release
+rebuilds the title menu's rows for the player's own saves, and the next join
+requests the host's save again.
+
+The game finds saves in `Saved\<Steam ID>\SaveGames` only when Steam
+initialised at startup (the Steam online subsystem sets a global user ID); a
+game without a Steam user uses `Saved\SaveGames`. The lab's second game shares
+the host's Steam account, so it has no Steam user and `tools/lab/lab.sh` seeds
+both folders. Use `save-probe` to see which files the game reads.
 
 If hook installation or sandbox activation fails, the guest leaves the session
 immediately (`UpdateGuestSaveProtection` in `coop.cpp`, rule
 `GuestMustLeaveUnprotected` in `save_policy.hpp`), logs `save guard: sandbox
 unavailable; leaving the session`, and shows *Join blocked*. On leaving a
-session with the sandbox active, the guest is told it lasts until restart.
+session with the sandbox active, the guest is told it lasts until the title
+menu.
 To test the failure path, set `DebugFailSaveGuard=1` with `DebugTools=1`; the
 sandbox then refuses to start. Passed a one-PC lab run on 2026-11-06.
 
@@ -665,8 +701,12 @@ The guest starts from a copy of the host's save:
 2. The host picks the `%LOCALAPPDATA%\BendGame\Saved\<account>\SaveGames`
    folder with the newest `profile.sav`. It reads every `*.sav` file (retrying
    if a file changes while being read) into one bundle: a file table with
-   names, sizes and per-file SHA-256, then the contents. A snapshot is reused
-   for 30 s and dropped after 5 idle minutes.
+   names, sizes and per-file SHA-256, then the contents. Bundles are built on
+   a worker thread: on request, and 3 s after the host enters gameplay or
+   saves outside a story mission. A snapshot is reused for 30 s and until
+   the next host save. During a story mission the host serves the snapshot
+   it built in the open world instead, because a mission-start save would
+   start the mission on the guest.
 3. The host answers with an offer (transfer id, size, bundle SHA-256). The guest
    pulls 1 KB chunks by index, 24 per tick, and pulls missing ones again after
    0.5 s. Nothing is pushed unasked, so loss and reordering only cost retries.

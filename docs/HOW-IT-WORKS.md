@@ -214,9 +214,10 @@ the selected host. Closing/leaving clears the pinned endpoint; a host drops
 a timed-out partner so another can join. `Transport=udp` in an optional
 `TheysGone.ini` starts hosting/joining at startup instead of waiting for a
 menu choice.
-`TGGB` broadcast beacons advertise open LAN hosts. A peer silent for 5 s
-counts as disconnected. A new session ID (from `BCryptGenRandom`) counts as a
-reconnect.
+`TGGB` broadcast beacons advertise open LAN hosts. A peer silent for 5 s, or
+one that sent a goodbye, counts as disconnected: its avatar, motorcycle and
+enemy replicas are removed, and a LAN host frees the slot for the next player.
+A new session ID (from `BCryptGenRandom`) counts as a reconnect.
 
 Both transports implement the same small `Transport` interface: send a
 datagram, receive the partner's datagrams, and poll. The rest of the plugin
@@ -454,7 +455,16 @@ Two shortcuts work without a menu: F9 or View/Back + X (XInput, through
 `xinput1_3`, `xinput1_4` or `xinput9_1_0`) joins or leaves the partner's bike,
 and `TeleportKey` (F7) teleports next to the partner. In a session the pause
 menu's CO-OP page also offers TELEPORT TO PARTNER; it closes the menu and runs
-once gameplay resumes.
+once gameplay resumes. A teleport places the player 1.5 m beside the partner
+on open floor; when the ground there has not loaded yet, the player waits 3 m
+to the partner's side, up to 60 s, until a ground trace succeeds.
+
+When the host fast travels (`RequestFastTravel` on the game mode) and lands
+within 80 m of a fast-travel location, a guest that was within 400 m of the
+host's departure point calls `RequestFastTravel` beside the host, so it
+arrives with its bike (`FollowTravel=1`). It does not follow a host death or
+respawn, and a pending follow expires after 60 s. Any other far host jump
+only shows a notice to use the teleport key.
 
 One-PC lab runs covered this page in the pause and title menus, F9 boarding
 and the guest-side page; gamepad navigation is untested.
@@ -517,20 +527,41 @@ sandbox only once the host's first packet says the host shares its save. If
 it cannot start, the guest leaves the session so its real saves are never used
 for co-op. If active, the joining player
 downloads the host's newest saves (`DGSV`) and loads them, reloading in place with
-`BendGameMission.ReloadBecauseOfJobFailure` when already in gameplay.
+`BendGameMission.ReloadBecauseOfJobFailure` when already in gameplay. After the
+session the sandbox lasts until the player is on the title menu; releasing it
+also resets the transfer, so a later join downloads the host's save again.
 
 For story progress, each side hashes `BendJobManager`'s jobs and missions into
-a signature. The host sends its live signature and the one at its last save
-(`DMST`). A joining player whose signature differs from the host's saved one
+a signature. Open-world activities (infestation zones `IZ_*`, ambush zones
+`*_AZ_*`, NERO sites `NERO_*`, hordes `Horde*` and encounter zones `BZ_*`)
+count only once completed: the game activates them as a player comes near, so
+their live state differs between two players in different places. The host
+sends its live signature and the one at its last save (`DMST`). A joining player whose signature differs from the host's saved one
 for 6 s downloads the new save and reloads. Missions are not mirrored live: the
 joining player's game only catches up at the host's saves. While the host runs
 a story mission (its state packets carry the mission's ID), the joining player
 waits: a mission-start save would put its game in a mission state without the
 mission running (a black start fade, failure zones that respawn the player at
 the mission's staging point). It catches up at the host's first save after
-the mission. A guest that joins while the host is already in a mission still
-loads that save; the mod attempts to lift a stuck start fade after 5 s. This
-mid-mission join path needs further validation.
+the mission. A save loaded during a mission brings the mission with it: the
+game starts the mission's script on load, without `BeginMission`. So a guest
+that joins while the host is in a story mission does not get the newest save.
+Each host builds a snapshot of its saves on a worker thread, 3 s after
+entering gameplay and after each save outside a story mission
+(`BendGameMission.ActiveMissionData` unset). During a story mission it keeps
+serving that open-world snapshot and announces its progress as the saved
+progress, so the guest verifies it and catches up after the mission. A host
+that loaded straight into a mission save has no open-world snapshot and shares
+the mission save; the mod then attempts to lift a stuck start fade after 5 s.
+
+Story missions are the host's to start. A joining player playing the host's
+save that walks or rides into a mission's start trigger (`BP_MissionTrigger_C`)
+would start that mission in its own game alone, fork its story signature and
+be moved away by the intro. The mod swallows the trigger's begin-overlap
+events, and as a backstop `BP_MissionManager_C.BeginMission`, on the joining
+player's game and shows "The host starts story missions". This matters on
+arrival: the host's save places the joining player where the host stands,
+often inside the trigger of the mission the host is about to start.
 
 ### 5.9 Shared enemies and combat
 
