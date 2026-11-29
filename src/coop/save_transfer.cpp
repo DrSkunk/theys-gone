@@ -9,7 +9,9 @@
 #include <bcrypt.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -19,22 +21,40 @@ namespace {
 
 using namespace savesync;
 
-constexpr double kSnapshotReuseSeconds = 30;
-constexpr double kSnapshotDropSeconds = 300;
 constexpr double kRequestInterval = 1.0;
 constexpr double kStallSeconds = 10;
+constexpr double kBuildRetrySeconds = 30;
 constexpr size_t kPullPerTick = 24; // keeps one tick's burst inside a default 64 KB UDP receive buffer
 constexpr int kMaxVerifyFailures = 3;
 
 bool g_share = false, g_join = false;
 
-struct Host {
+struct Snapshot {
     std::vector<uint8_t> bundle;
     uint8_t sha[32]{};
     uint32_t transfer = 0;
-    double builtAt = -1e9, lastServed = -1e9;
+    uint32_t signature = 0; // the host's saved story progress when it was built; 0 when unknown
+    bool freeRoam = false;
+    double builtAt = -1e9;
+};
+
+// Reading and hashing several MB of saves would stall the game thread at every autosave, so snapshots are
+// built on a worker thread and picked up by the tick.
+struct Build {
+    std::atomic<bool> done{false};
+    bool freeRoam = false;
+    uint32_t signature = 0, saves = 0;
+    double startedAt = 0;
+    std::optional<Snapshot> result;
+};
+
+struct Host {
+    Snapshot snapshot;
+    std::shared_ptr<Build> build;
+    bool stale = true;
+    uint32_t saves = 0, loggedMissionOffer = 0; // saves: host saves seen, to tell a build that raced one
+    double staleSince = 0, gameplaySince = -1, failedAt = -1e9, lastServed = -1e9;
     bool askedWithoutShare = false;
-    std::string folder;
 } g_host;
 
 enum class GuestState { idle, requesting, receiving, adopted, failed };
@@ -109,16 +129,17 @@ bool ReadStable(const std::wstring& path, std::vector<uint8_t>& out) {
     return false;
 }
 
-bool BuildSnapshot(double now) {
+// Runs on a worker thread: touches only the file system and the returned snapshot.
+std::optional<Snapshot> BuildSnapshot() {
     auto folder = FindSaveFolder();
     if (!folder) {
         Log("save transfer: no SaveGames folder with a profile.sav under %%LOCALAPPDATA%%\\BendGame\\Saved");
-        return false;
+        return std::nullopt;
     }
     std::vector<File> files;
     WIN32_FIND_DATAW entry;
     HANDLE find = FindFirstFileW((*folder + L"\\*.sav").c_str(), &entry);
-    if (find == INVALID_HANDLE_VALUE) return false;
+    if (find == INVALID_HANDLE_VALUE) return std::nullopt;
     bool ok = true;
     do {
         if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
@@ -136,44 +157,104 @@ bool BuildSnapshot(double now) {
         files.push_back(std::move(file));
     } while (FindNextFileW(find, &entry));
     FindClose(find);
-    if (!ok) return false;
+    if (!ok) return std::nullopt;
     std::sort(files.begin(), files.end(), [](const File& a, const File& b) { return a.name < b.name; });
-    auto bundle = BuildBundle(files);
-    if (bundle.empty()) {
+    Snapshot snapshot;
+    snapshot.bundle = BuildBundle(files);
+    if (snapshot.bundle.empty()) {
         Log("save transfer: cannot bundle %u save files (limit %u files, %u bytes)", static_cast<unsigned>(files.size()),
             static_cast<unsigned>(kMaxFiles), kMaxBundleBytes);
-        return false;
+        return std::nullopt;
     }
-    g_host.bundle = std::move(bundle);
-    auto digest = Sha256::Of(g_host.bundle.data(), g_host.bundle.size());
-    std::memcpy(g_host.sha, digest.data(), digest.size());
-    g_host.transfer = RandomId();
-    g_host.builtAt = now;
-    g_host.folder = Narrow(*folder);
-    Log("save transfer: snapshot %08x of %u files (%u bytes) from %s", g_host.transfer, static_cast<unsigned>(files.size()),
-        static_cast<unsigned>(g_host.bundle.size()), g_host.folder.c_str());
-    return true;
+    auto digest = Sha256::Of(snapshot.bundle.data(), snapshot.bundle.size());
+    std::memcpy(snapshot.sha, digest.data(), digest.size());
+    snapshot.transfer = RandomId();
+    Log("save transfer: snapshot %08x of %u files (%u bytes) from %s", snapshot.transfer,
+        static_cast<unsigned>(files.size()), static_cast<unsigned>(snapshot.bundle.size()), Narrow(*folder).c_str());
+    return snapshot;
+}
+
+DWORD WINAPI BuildThread(LPVOID parameter) {
+    std::unique_ptr<std::shared_ptr<Build>> owner(static_cast<std::shared_ptr<Build>*>(parameter));
+    Build& build = **owner;
+    build.result = BuildSnapshot();
+    build.done.store(true, std::memory_order_release);
+    return 0;
+}
+
+void StartBuild(double now, bool freeRoam, uint32_t signature) {
+    auto build = std::make_shared<Build>();
+    build->freeRoam = freeRoam;
+    build->signature = signature;
+    build->startedAt = now;
+    build->saves = g_host.saves;
+    auto owner = std::make_unique<std::shared_ptr<Build>>(build);
+    HANDLE thread = CreateThread(nullptr, 0, BuildThread, owner.get(), 0, nullptr);
+    if (!thread) {
+        Log("save transfer: cannot start the snapshot thread (error %lu)", GetLastError());
+        g_host.failedAt = now;
+        return;
+    }
+    owner.release();
+    CloseHandle(thread);
+    g_host.build = std::move(build);
+}
+
+void PollBuild(double now) {
+    if (!g_host.build || !g_host.build->done.load(std::memory_order_acquire)) return;
+    auto build = std::move(g_host.build);
+    if (!build->result) {
+        g_host.failedAt = now;
+        return;
+    }
+    g_host.snapshot = std::move(*build->result);
+    g_host.snapshot.freeRoam = build->freeRoam;
+    g_host.snapshot.signature = build->signature;
+    g_host.snapshot.builtAt = build->startedAt;
+    g_host.stale = build->saves != g_host.saves;
+    Log("save transfer: %s snapshot %08x ready (saved progress %08x)", build->freeRoam ? "open-world" : "story mission",
+        g_host.snapshot.transfer, build->signature);
+}
+
+SnapshotState State(double now) {
+    return {!g_host.snapshot.bundle.empty(), g_host.snapshot.freeRoam, g_host.stale, now - g_host.snapshot.builtAt};
 }
 
 void SendOffer(const SaveTransferContext& context) {
-    OfferPacket offer{MakeHeader(kOffer, context.session, g_host.transfer), static_cast<uint32_t>(g_host.bundle.size()), {}};
-    std::memcpy(offer.sha, g_host.sha, sizeof offer.sha);
+    const auto& snapshot = g_host.snapshot;
+    OfferPacket offer{MakeHeader(kOffer, context.session, snapshot.transfer), static_cast<uint32_t>(snapshot.bundle.size()), {}};
+    std::memcpy(offer.sha, snapshot.sha, sizeof offer.sha);
     context.net->SendRaw(&offer, sizeof offer);
 }
 
 void HostHandle(const Header& header, const char* data, int size, const SaveTransferContext& context) {
+    PollBuild(context.now);
     if (header.type == kRequest) {
         if (!g_share) {
             if (!g_host.askedWithoutShare) Log("save transfer: partner asked for your save; HostSave=0 so it is not shared");
             g_host.askedWithoutShare = true;
             return;
         }
-        if (context.now - g_host.builtAt > kSnapshotReuseSeconds && !BuildSnapshot(context.now)) return;
-        SendOffer(context);
+        switch (HostServe(State(context.now), context.inMission, g_host.build != nullptr)) {
+        case Serve::offer:
+            if (context.inMission && g_host.snapshot.freeRoam && g_host.loggedMissionOffer != g_host.snapshot.transfer) {
+                g_host.loggedMissionOffer = g_host.snapshot.transfer;
+                Log("save transfer: in a story mission; offering the open-world snapshot %08x", g_host.snapshot.transfer);
+            }
+            SendOffer(context);
+            break;
+        case Serve::build:
+            if (context.inMission) Log("save transfer: in a story mission without an open-world snapshot; sharing the mission save");
+            StartBuild(context.now, !context.inMission, context.savedSignature);
+            break;
+        case Serve::wait:
+            break;
+        }
         return;
     }
-    if (header.type != kPull || !g_share || g_host.bundle.empty()) return;
-    if (header.transfer != g_host.transfer) {
+    const auto& snapshot = g_host.snapshot;
+    if (header.type != kPull || !g_share || snapshot.bundle.empty()) return;
+    if (header.transfer != snapshot.transfer) {
         SendOffer(context); // the guest is pulling an older snapshot
         return;
     }
@@ -181,17 +262,17 @@ void HostHandle(const Header& header, const char* data, int size, const SaveTran
     uint16_t count;
     std::memcpy(&count, data + sizeof(Header), 2);
     if (count > kMaxPull || size < static_cast<int>(sizeof(Header) + 2 + count * 4u)) return;
-    uint32_t chunks = ChunkCount(static_cast<uint32_t>(g_host.bundle.size()));
+    uint32_t chunks = ChunkCount(static_cast<uint32_t>(snapshot.bundle.size()));
     ChunkPacket chunk{};
-    chunk.header = MakeHeader(kChunk, context.session, g_host.transfer);
+    chunk.header = MakeHeader(kChunk, context.session, snapshot.transfer);
     for (uint16_t i = 0; i < count; ++i) {
         uint32_t index;
         std::memcpy(&index, data + sizeof(Header) + 2 + i * 4u, 4);
         if (index >= chunks) continue;
         size_t offset = static_cast<size_t>(index) * kChunkBytes;
         chunk.index = index;
-        chunk.size = static_cast<uint16_t>(std::min(kChunkBytes, g_host.bundle.size() - offset));
-        std::memcpy(chunk.data, g_host.bundle.data() + offset, chunk.size);
+        chunk.size = static_cast<uint16_t>(std::min(kChunkBytes, snapshot.bundle.size() - offset));
+        std::memcpy(chunk.data, snapshot.bundle.data() + offset, chunk.size);
         context.net->SendRaw(&chunk, static_cast<int>(offsetof(ChunkPacket, data) + chunk.size));
     }
     g_host.lastServed = context.now;
@@ -256,13 +337,23 @@ void SaveTransferConfigure(bool share, bool join) {
     g_join = join;
 }
 
-void SaveTransferInvalidate() { g_host.builtAt = -1e9; }
+void SaveTransferInvalidate(double now) {
+    ++g_host.saves;
+    g_host.stale = true;
+    g_host.staleSince = now;
+}
+
+uint32_t SaveTransferPublishedSignature(uint32_t savedSignature, double now, bool inMission) {
+    return PublishedSignature(State(now), g_host.snapshot.signature, savedSignature, inMission);
+}
 
 bool SaveTransferResync() {
     if (g_guest.state == GuestState::requesting || g_guest.state == GuestState::receiving) return false;
     g_guest = Guest{};
     return true;
 }
+
+void SaveTransferGuestReset() { g_guest = Guest{}; }
 
 bool SaveTransferInProgress() {
     return g_guest.state == GuestState::requesting || g_guest.state == GuestState::receiving;
@@ -283,11 +374,17 @@ bool SaveTransferHandle(const char* data, int size, const SaveTransferContext& c
 }
 
 void SaveTransferTick(const SaveTransferContext& context) {
-    if (g_host.transfer && context.now - std::max(g_host.builtAt, g_host.lastServed) > kSnapshotDropSeconds) {
-        g_host.bundle.clear();
-        g_host.bundle.shrink_to_fit();
-        g_host.transfer = 0;
-        g_host.builtAt = -1e9;
+    PollBuild(context.now);
+    if (context.host) {
+        if (!context.inGameplay)
+            g_host.gameplaySince = -1;
+        else if (g_host.gameplaySince < 0)
+            g_host.gameplaySince = context.now;
+        double settled = std::min(context.now - std::max(g_host.staleSince, g_host.gameplaySince),
+                                  context.now - g_host.failedAt - (kBuildRetrySeconds - kPrebuildSettleSeconds));
+        if (HostPrebuild(State(context.now), g_share, context.inGameplay, context.loading, context.inMission,
+                         g_host.build != nullptr, settled))
+            StartBuild(context.now, true, context.savedSignature);
     }
     if (!g_join || context.host || !SaveGuardActive()) return;
     if (g_guest.state == GuestState::idle && context.connected && context.peerSession) {

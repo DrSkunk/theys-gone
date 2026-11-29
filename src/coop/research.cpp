@@ -3216,6 +3216,46 @@ bool MissionAct(const std::string& spec, bool allowed, std::string& summary) {
         owners = {ownerName.c_str()};
     }
     constexpr uint32_t kFuncStatic = 0x2000;
+    // "IND-JobData.CompleteTheJob": the active job's own script actor, whatever its Blueprint class is called.
+    // "ActiveMission.Fn": the running story mission's script actor (BendGameMission.ActiveMissionScript).
+    bool scriptOwner = ownerName.ends_with("JobData") || ownerName == "ActiveMission";
+    if (scriptOwner) {
+        if (ownerName == "ActiveMission") {
+            auto mission = FindInstance("BendGameMission");
+            if (IsLive(mission)) ue::GetProp(mission, "ActiveMissionScript", target);
+        } else {
+            target = FindActiveJobScript(ownerName);
+        }
+        if (!IsLive(target)) {
+            summary = "no active script for " + ownerName;
+            return false;
+        }
+        owners.clear();
+        // "<owner>.?" lists the script's own Blueprint functions without the full mission-state dump.
+        if (function == "?") {
+            int listed = 0;
+            for (auto c = target->cls; IsLive(c) && listed < 400; c = Super(c)) {
+                auto name = Name(c);
+                if (name == "Object" || name == "Actor") break;
+                int budget = 0;
+                for (auto field = Children(c); field && budget < 4096; field = Next(field), ++budget) {
+                    if (!IsLive(field) || !IsLive(field->cls)) break;
+                    if (!IsFunction(field)) continue;
+                    Log("mission act: %s function %s%s", name.c_str(), Name(field).c_str(), Signature(field).c_str());
+                    ++listed;
+                }
+            }
+            summary = "listed " + std::to_string(listed) + " functions of " + Name(target->cls) + " in the log";
+            return true;
+        }
+        fn = FindFunction(target->cls, function.c_str());
+        // Blueprint function names may contain spaces ("Start Ending Mission"); arguments are space-separated.
+        if (!fn) {
+            std::string spaced = function;
+            std::replace(spaced.begin(), spaced.end(), '_', ' ');
+            if ((fn = FindFunction(target->cls, spaced.c_str()))) function = spaced;
+        }
+    }
     for (auto owner : owners) {
         auto instance = FindInstance(owner);
         bool defaults = false;

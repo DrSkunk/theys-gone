@@ -9,7 +9,7 @@ namespace coop {
 // Story progress, host to guest. The host's save is authoritative: the guest compares saved job and
 // objective progress with its own and reloads the host's save when they differ.
 constexpr uint32_t kStoryMagic = 0x54534D44; // "DMST"
-constexpr uint16_t kStoryVersion = 3;
+constexpr uint16_t kStoryVersion = 4;
 constexpr double kStoryInterval = 1.0;        // host resend period
 constexpr double kStorySampleInterval = 3.0;  // how often each side recomputes its own signature
 constexpr double kStoryResyncDelay = 6.0;     // a mismatch must persist this long before reloading
@@ -51,10 +51,19 @@ struct StorySignature {
     bool valid = false;
 };
 
+// Open-world activities (infestations, ambush zones, NERO sites, hordes, encounter zones) activate and
+// reset with the player's position, so only their completion is story progress.
+inline bool IsWorldActivityJob(std::string_view name) {
+    for (std::string_view prefix : {"IZ_", "NERO_", "Horde", "BZ_"})
+        if (name.starts_with(prefix)) return true;
+    return name.find("_AZ_") != std::string_view::npos;
+}
+
 // FNV-1a over job and mission state plus active-job objective IDs and states, in a fixed order.
 class StoryHasher {
 public:
     void Add(std::string_view name, bool completed, uint8_t state = 0, int32_t objective = -1) {
+        if (IsWorldActivityJob(name)) state = 0, objective = -1;
         for (char c : name) Mix(static_cast<uint8_t>(c));
         Mix(completed ? 1 : 0);
         Mix(state);
@@ -64,6 +73,7 @@ public:
         completed_ += completed ? 1 : 0;
     }
     void AddObjectiveState(std::string_view jobName, std::string_view identifier, uint16_t index, uint8_t state) {
+        if (IsWorldActivityJob(jobName)) return;
         Mix(0xff);
         for (char c : jobName) Mix(static_cast<uint8_t>(c));
         Mix(0);

@@ -49,7 +49,7 @@ SRWLOCK g_lock = SRWLOCK_INIT;
 std::set<std::wstring> g_deleted; // lower-case relative paths deleted during this session
 std::set<std::wstring> g_pinned;  // lower-case adopted names protected until the next load completes
 std::atomic<bool> g_installed{false}, g_active{false}, g_exclusive{false};
-std::atomic<int> g_notes{0}, g_readNotes{0};
+std::atomic<int> g_notes{0}, g_readNotes{0}, g_trace{0};
 
 struct Mapped {
     bool guarded = false;
@@ -101,6 +101,11 @@ void Note(const char* operation, const std::wstring& relative, const char* detai
         Log("save guard: %s SaveGames\\%s -> sandbox%s", operation, Narrow(relative).c_str(), detail);
     else if (count == 257)
         Log("save guard: further redirect messages suppressed");
+}
+
+void Trace(const char* operation, const wchar_t* path, long result) {
+    if (g_trace.load() <= 0 || --g_trace < 0) return;
+    Log("save guard trace: %s %s -> %ld", operation, Narrow(path ? path : L"(null)").c_str(), result);
 }
 
 void NotePinnedRead(const Mapped& mapped, DWORD access, DWORD disposition, HANDLE file, DWORD error) {
@@ -167,6 +172,8 @@ HANDLE WINAPI HookCreateFileW(LPCWSTR name, DWORD access, DWORD share, LPSECURIT
     HANDLE file = real.createFileW(mapped.path.c_str(), access, share, security, disposition, flags, templateFile);
     DWORD error = file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     if (pinnedSaveRead) NotePinnedRead(mapped, access, disposition, file, error);
+    Trace("open", mapped.path.c_str(), file == INVALID_HANDLE_VALUE ? -static_cast<long>(error) : 0);
+    if (file == INVALID_HANDLE_VALUE) SetLastError(error);
     return file;
 }
 
@@ -232,12 +239,18 @@ BOOL WINAPI HookMoveFileW(LPCWSTR from, LPCWSTR to) {
 
 DWORD WINAPI HookGetFileAttributesW(LPCWSTR name) {
     if (!name) return real.getFileAttributesW(name);
-    return real.getFileAttributesW(Map(name, false, false).path.c_str());
+    auto path = Map(name, false, false).path;
+    DWORD result = real.getFileAttributesW(path.c_str());
+    Trace("attributes", path.c_str(), static_cast<long>(result));
+    return result;
 }
 
 BOOL WINAPI HookGetFileAttributesExW(LPCWSTR name, GET_FILEEX_INFO_LEVELS level, LPVOID info) {
     if (!name) return real.getFileAttributesExW(name, level, info);
-    return real.getFileAttributesExW(Map(name, false, false).path.c_str(), level, info);
+    auto path = Map(name, false, false).path;
+    BOOL result = real.getFileAttributesExW(path.c_str(), level, info);
+    Trace("attributes-ex", path.c_str(), result);
+    return result;
 }
 
 BOOL WINAPI HookSetFileAttributesW(LPCWSTR name, DWORD attributes) {
@@ -274,6 +287,7 @@ BOOL WINAPI HookRemoveDirectoryW(LPCWSTR name) {
 HANDLE WINAPI HookFindFirstFileW(LPCWSTR pattern, LPWIN32_FIND_DATAW data) {
     if (!pattern) return real.findFirstFileW(pattern, data);
     std::wstring value = pattern;
+    Trace("find", pattern, g_exclusive);
     // Exact lookups follow the sandbox; wildcard listings enumerate the real folder unless the host's
     // saves were adopted, in which case the sandbox is the only visible SaveGames folder.
     if (value.find_first_of(L"*?") == std::wstring::npos || g_exclusive)
@@ -385,7 +399,7 @@ bool SaveGuardEnable() {
         return false;
     }
     g_active = true;
-    Log("save guard: guest save sandbox active until restart; SaveGames writes go to %s", Narrow(g_root).c_str());
+    Log("save guard: guest save sandbox active until you leave to the title menu; SaveGames writes go to %s", Narrow(g_root).c_str());
     return true;
 }
 
@@ -443,6 +457,21 @@ void SaveGuardLoaded() {
     g_pinned.clear();
     ReleaseSRWLockExclusive(&g_lock);
     if (had) Log("save guard: host save loaded; guest progress now saves into the sandbox");
+}
+
+void SaveGuardTrace(int calls) { g_trace = calls; }
+
+void SaveGuardRelease() {
+    if (!g_active) return;
+    AcquireSRWLockExclusive(&g_lock);
+    g_pinned.clear();
+    g_deleted.clear();
+    g_exclusive = false;
+    g_active = false;
+    ReleaseSRWLockExclusive(&g_lock);
+    g_notes = 0;
+    g_readNotes = 0;
+    Log("save guard: released on the title menu; your own saves load and save normally again");
 }
 
 } // namespace coop

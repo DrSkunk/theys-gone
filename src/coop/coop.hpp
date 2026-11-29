@@ -18,6 +18,7 @@ struct Config {
     std::string playerName;        // empty: the Steam persona name (or "Deacon" without Steam)
     bool discovery = false;
     bool missionDiscovery = false; // log runtime mission/save UFunction signatures; read-only
+    std::string missionDiscoveryTokens; // extra comma-separated name parts MissionDiscovery also traces
     bool missionObjectiveSync = true; // host: share completed objectives live (experimental); save sync remains fallback
     bool menuDiscovery = false;    // F6 dumps native menu classes and live widget references
     bool hostSave = true; // host shares its save; a guest plays it in a sandbox so its own saves stay untouched
@@ -37,6 +38,7 @@ struct Config {
     std::string steamApp = "daysgone"; // Steam app for lobbies: daysgone or spacewar (app 480)
     bool freeRoam = false; // host: stream world tiles around a distant partner and hand them their region's enemies
     bool partnerMarker = true; // show the partner on the minimap and the world map
+    bool followTravel = true;  // guest: travel along when the host fast travels away from them
 };
 
 Config LoadConfig(const std::wstring& iniPath);

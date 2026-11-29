@@ -22,6 +22,7 @@
 #include "debug_commands.hpp"
 #include "research.hpp"
 #include "ride_prompt.hpp"
+#include "regroup.hpp"
 
 #ifndef COOP_VERSION
 #define COOP_VERSION "dev"
@@ -46,6 +47,7 @@
 #include <deque>
 #include <string>
 #include <map>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -81,6 +83,7 @@ constexpr double kMissionSampleInterval = 1.0;
 PartnerShortcuts g_shortcuts;
 bool g_friendlyFireArmed = false; // PLAYER SETTINGS: the next friendly-fire press enables it
 bool g_teleportRequested = false; // CO-OP > TELEPORT TO PARTNER, run after the pause menu closes
+double g_returnToTitleAt = -1;    // a guest that left a borrowed save returns to the main menu then
 std::atomic<DWORD> g_gameThread{0};
 bool g_inTick = false;
 bool g_failed = false;
@@ -194,6 +197,8 @@ struct Avatar {
     UObject* pose = nullptr;
     PoseWriter writer;
     bool posing = false;
+    UObject* light = nullptr; // the partner's flashlight beam
+    bool lightOn = false;
 };
 Avatar g_passengerAvatar;
 Appearance g_passengerAppearance;
@@ -272,6 +277,7 @@ UObject* g_debugDiscoveredPawn = nullptr;
 
 using Snapshot = MotionSnapshot;
 MotionBuffer g_motion;
+regroup::Tracker g_regroup; // guest: the host's fast travels and teleports to follow
 FrameClock g_frameClock;
 std::string g_remoteName;
 double g_lastRecv = -100;
@@ -1323,6 +1329,8 @@ void SendLocalState(UObject* pawn, double now) {
         if (aiming.invoke() && aiming.get<bool>("ReturnValue")) p.actions |= kAiming;
         Call reloading(pawn, "IsReloading");
         if (reloading.invoke() && reloading.get<bool>("ReturnValue")) p.actions |= kReloading;
+        Call flashlight(pawn, "IsUsingFlashlight");
+        if (flashlight.invoke() && flashlight.get<bool>("ReturnValue")) p.extra |= kFlashlight;
         Call held(pawn, "GetEquippedItemCurrentlyInHand");
         UObject* weapon = held.invoke() ? held.get<UObject*>("ReturnValue") : nullptr;
         if (IsLive(weapon)) {
@@ -1413,18 +1421,7 @@ double g_loadVerificationAt = 0, g_loadVerificationDeadline = 0;
 uint32_t g_loadExpectedSignature = 0;
 int g_adoptedReloads = 0; // in-place reload attempts for the currently adopted host save
 
-SaveTransferContext TransferContext(double now) {
-    SaveTransferContext context;
-    context.net = g_net;
-    context.now = now;
-    context.session = g_session;
-    context.connected = now - g_lastRecv < kPeerTimeout;
-    context.peerSession = context.connected ? g_peer.session : 0;
-    context.host = IsHost();
-    context.inGameplay = g_pawn != nullptr;
-    context.loading = g_saveLoading && Now() - g_loadStartedAt < 60;
-    return context;
-}
+SaveTransferContext TransferContext(double now);
 
 void ReceivePose(const char* data, int len, double now) {
     if (SaveTransferHandle(data, len, TransferContext(now))) return;
@@ -1499,6 +1496,7 @@ void ReceiveRemote(double now) {
         if (reconnect) {
             ++g_consent;
             g_motion.Clear();
+            g_regroup.Reset();
             g_bodyPoses.Clear();
             g_bikePoses.Clear();
             Log("peer %s (%s) connected", p.name, g_net->PeerText().c_str());
@@ -1520,6 +1518,7 @@ void ReceiveRemote(double now) {
         UpdateDamageScope(now);
         g_damage.Acknowledge(p);
         ReceiveDamage(p);
+        g_regroup.Observe({p.pos[0], p.pos[1], p.pos[2]}, p.flags & kHasPawn, p.flags & kAlive, now);
         if (!g_motion.Push(p, now))
             Log("network: rejected backward motion timestamp session=%u seq=%u time=%u", p.session, p.seq, p.timeMs);
     }
@@ -1833,10 +1832,11 @@ void UpdateDamageScope(double now) {
     }
 }
 
-int TraceWorld(const FVector& start, const FVector& end, FVector* impact = nullptr, bool capsule = false) {
+int TraceWorld(const FVector& start, const FVector& end, FVector* impact = nullptr, bool capsule = false,
+               UObject* ignore = nullptr) {
     auto library = FindDefaultObject("KismetSystemLibrary");
-    UObject* ignored[] = {g_pawn};
-    struct Array { UObject** data; int32_t count, capacity; } actors{ignored, 1, 1};
+    UObject* ignored[] = {g_pawn, ignore};
+    struct Array { UObject** data; int32_t count, capacity; } actors{ignored, ignore ? 2 : 1, 2};
     Call trace(library, capsule ? "CapsuleTraceSingle_NEW" : "LineTraceSingle_NEW");
     if (capsule) trace.set("Radius", 42.f).set("HalfHeight", 90.f);
     if (!trace.set("WorldContextObject", g_pawn).set("Start", start).set("End", end)
@@ -1949,12 +1949,33 @@ bool ProbePartnerStreaming() {
     return true;
 }
 
-// Debug-only relocation for free-roam tests. The destination may not be streamed in yet, so the pawn is held in
-// place until a ground trace succeeds.
+// A free spot `distance` beside `center`, an actor standing there, at the same height above the floor: no wall in
+// between, a floor below and room for a player. Teleporting onto the partner's own position or straight up put a
+// guest inside a ceiling once.
+bool SpotBeside(const FVector& center, float yaw, FVector& out, float distance = 150, UObject* ignore = nullptr) {
+    FVector floor{};
+    float height = TraceWorld({center.x, center.y, center.z + 40}, {center.x, center.y, center.z - 400}, &floor, false,
+                              ignore) == 1 ? center.z - floor.z : 100;
+    for (float turn : {90.f, -90.f, 180.f, 45.f, -45.f, 135.f, -135.f, 0.f}) {
+        float r = (yaw + turn) * 3.14159265f / 180;
+        FVector c{center.x + std::cos(r) * distance, center.y + std::sin(r) * distance, center.z};
+        if (TraceWorld({center.x, center.y, center.z + 40}, {c.x, c.y, c.z + 40}, nullptr, false, ignore) != 0) continue;
+        if (TraceWorld({c.x, c.y, c.z + 100}, {c.x, c.y, c.z - 400}, &floor, false, ignore) != 1) continue;
+        FVector at{c.x, c.y, floor.z + height + 5};
+        if (TraceWorld(at, {at.x, at.y, at.z + 1}, nullptr, true, ignore) != 0) continue;
+        out = at;
+        return true;
+    }
+    return false;
+}
+
+// Relocation the ground at the destination is not loaded for yet: the pawn is held in place until a ground trace
+// succeeds. Debug move-by knows no height there; a partner teleport places beside the partner's latest position.
 struct PendingMove {
     bool active = false;
     FVector absolute{};
     double started = 0;
+    bool partner = false;
 } g_move;
 
 bool StartMoveBy(const std::string& arg, double now) {
@@ -1965,30 +1986,63 @@ bool StartMoveBy(const std::string& arg, double now) {
     Call riding(g_pawn, "IsInVehicle");
     if (riding.invoke() && riding.get<bool>("ReturnValue")) return DebugError("Dismount before move-by");
     FVector origin = WorldOrigin(g_pawn), at = me.get<FVector>("ReturnValue");
-    g_move = {true, {at.x + origin.x + dx * 100, at.y + origin.y + dy * 100, at.z + origin.z}, now};
+    g_move = {true, {at.x + origin.x + dx * 100, at.y + origin.y + dy * 100, at.z + origin.z}, now, false};
     Log("move-by: moving %.0f m, %.0f m", dx, dy);
     return true;
 }
 
 void StepMoveBy(double now) {
     if (!g_move.active) return;
-    if (!IsLive(g_pawn) || now - g_move.started > 30) {
+    // Terrain 1–2 km away took more than 13 s to stream in on the lab PC; a partner teleport waits longer.
+    if (now - g_move.started > (g_move.partner ? 60 : 30)) {
         g_move.active = false;
         Log("move-by: gave up; no ground at the destination after %.0f s", now - g_move.started);
         return;
     }
+    // A far teleport can make the game save and rebuild the pawn at the held spot; a partner teleport then
+    // finishes on the new pawn.
+    if (!IsLive(g_pawn)) {
+        if (g_move.partner) return;
+        g_move.active = false;
+        Log("move-by: stopped; the local pawn is gone");
+        return;
+    }
     FVector origin = WorldOrigin(g_pawn);
+    float yaw = 0;
+    if (g_move.partner && !g_motion.Empty() && (g_motion.Latest().flags & kHasPawn)) {
+        const auto& s = g_motion.Latest();
+        g_move.absolute = {s.pos.x, s.pos.y, s.pos.z};
+        yaw = s.yaw;
+    }
     FVector at{g_move.absolute.x - origin.x, g_move.absolute.y - origin.y, g_move.absolute.z - origin.z};
     FVector hit{};
-    // A capsule sweep uses simple collision like the pawn does; a complex line trace stopped on canopy once and the
-    // pawn fell to its death.
-    bool ground = TraceWorld({at.x, at.y, at.z + 50000}, {at.x, at.y, at.z - 50000}, &hit, true) == 1;
-    if (ground) at.z = hit.z + 120;
+    bool ground = false, besidePartner = false;
+    if (g_move.partner) {
+        // The partner stands there, so the floor is just below it; a trace from high above could find a roof.
+        ground = TraceWorld({at.x, at.y, at.z + 40}, {at.x, at.y, at.z - 1000}, &hit, true) == 1;
+        FVector beside{};
+        besidePartner = ground && SpotBeside(at, yaw, beside);
+        if (besidePartner) at = beside;
+        else if (ground) at.z = hit.z + 120;
+        else {
+            // Until the ground loads, wait 3 m to the partner's side rather than inside it.
+            float radians = (yaw + 90) * 3.14159265f / 180;
+            at.x += 300 * std::cos(radians);
+            at.y += 300 * std::sin(radians);
+        }
+    } else {
+        // A capsule sweep uses simple collision like the pawn does; a complex line trace stopped on canopy once and
+        // the pawn fell to its death.
+        ground = TraceWorld({at.x, at.y, at.z + 50000}, {at.x, at.y, at.z - 50000}, &hit, true) == 1;
+        if (ground) at.z = hit.z + 120;
+    }
     Call(Prop(g_pawn, "CharacterMovement"), "StopMovementImmediately").invoke();
     Call(g_pawn, "K2_SetActorLocation").set("NewLocation", at).setBool("bSweep", false).setBool("bTeleport", true).invoke();
     if (!ground) return;
     g_move.active = false;
-    Log("move-by: placed on ground z=%.0f after %.1f s", hit.z, now - g_move.started);
+    if (g_move.partner) Log("teleported %s partner %s after %.1f s", besidePartner ? "beside" : "on",
+                            g_remoteName.c_str(), now - g_move.started);
+    else Log("move-by: placed on ground z=%.0f after %.1f s", hit.z, now - g_move.started);
 }
 
 bool DebugSetDamageable(bool damageable) {
@@ -2295,7 +2349,15 @@ void DebugReply(uint32_t request, const std::string& command, bool success) {
 }
 
 bool g_rideTest = false;
+bool WriteSnapshot();
+void HostLanSession();
+void JoinLanSession(const session::LanHost& host);
+void RunMenuCommand(const ui::Command& command);
+bool PartnerConnected(double now);
+bool DebugFastTravel(const std::string& arg);
+bool BlackScreenActive();
 void ProbeStory();
+void ProbeSaves();
 bool DivergeStory();
 
 UObject* FindLive(const char* className) {
@@ -2492,6 +2554,37 @@ void UpdateDebugTools(double now) {
     else if (command == DebugCommand::streamProbe) success = ProbePartnerStreaming();
     else if (command == DebugCommand::timeProbe) success = ProbeMenuTime();
     else if (command == DebugCommand::crowdProbe) success = CrowdProbe();
+    else if (command == DebugCommand::leaveSession) {
+        if (g_kind == session::Kind::None && !g_steam.InLobby()) success = DebugError("Not in a session");
+        else RunMenuCommand({session::Action::Leave, 0});
+    }
+    else if (command == DebugCommand::hostLan) {
+        HostLanSession();
+        if (g_kind != session::Kind::LanHost) success = DebugError("Could not host a LAN game; see the plugin log");
+    }
+    else if (command == DebugCommand::joinLan) {
+        wchar_t arg[64]{};
+        GetPrivateProfileStringW(L"Debug", L"Arg", L"", arg, 64, path.c_str());
+        session::LanHost host{};
+        host.name = Narrow(std::wstring(arg));
+        if (!ParseLanAddress(host.name, host.address, host.port)) success = DebugError("join-lan needs <IPv4>:<port>");
+        else {
+            JoinLanSession(host);
+            if (g_kind != session::Kind::LanJoin) success = DebugError("Could not join; UDP is unavailable");
+        }
+    }
+    else if (command == DebugCommand::snapshot) {
+        if (!WriteSnapshot()) success = DebugError("Could not write TheysGone-snapshot.json");
+    }
+    else if (command == DebugCommand::teleport) {
+        if (!PartnerConnected(now)) success = DebugError("No partner to teleport to");
+        else RunMenuCommand({session::Action::Teleport, 0});
+    }
+    else if (command == DebugCommand::saveProbe) ProbeSaves();
+    else if (command == DebugCommand::mainMenu) {
+        if (!IsLive(g_pawn)) success = DebugError("main-menu needs gameplay");
+        else g_returnToTitleAt = now;
+    }
     else if (command == DebugCommand::closeTutorial) {
         std::string summary;
         success = research::CloseTutorial(summary);
@@ -2539,6 +2632,11 @@ void UpdateDebugTools(double now) {
         }
         Log("research: %s: %s", text.c_str(), summary.c_str());
         if (!success) DebugError(summary.c_str());
+    }
+    else if (command == DebugCommand::fastTravel) {
+        wchar_t arg[256]{};
+        GetPrivateProfileStringW(L"Debug", L"Arg", L"", arg, 256, path.c_str());
+        success = DebugFastTravel(Narrow(std::wstring(arg)));
     }
     else if (command == DebugCommand::moveBy) {
         wchar_t arg[256]{};
@@ -3112,11 +3210,68 @@ UObject* AvatarBody() {
     return g_avatar.posing && IsLive(g_avatar.pose) ? g_avatar.pose : g_avatar.component;
 }
 
+void SetAvatarLight(bool on) {
+    if (!IsLive(g_avatar.light) || on == g_avatar.lightOn) return;
+    if (Call(g_avatar.light, "SetVisibility").setBool("bNewVisibility", on).setBool("bPropagateToChildren", false).invoke()) {
+        g_avatar.lightOn = on;
+        Log("avatar: partner flashlight %s", on ? "on" : "off");
+    }
+}
+
 void SetAvatarHidden(bool hidden) {
     if (g_avatar.hidden == hidden) return;
     g_avatar.hidden = hidden;
     Call(g_avatar.actor, "SetActorHiddenInGame").setBool("bNewHidden", hidden).invoke();
     for (auto a : g_avatar.parts) Call(a, "SetActorHiddenInGame").setBool("bNewHidden", hidden).invoke();
+    if (hidden) SetAvatarLight(false);
+}
+
+// The spot light inside the local player's own flashlight, used to shape the partner's beam the same way.
+UObject* LocalFlashlightBeam(UObject* localPawn) {
+    Call get(localPawn, "GetPlayerFlashlight");
+    UObject* flashlight = get.invoke() ? get.get<UObject*>("ReturnValue") : nullptr;
+    auto spot = FindClass("SpotLightComponent");
+    if (!IsLive(flashlight) || !spot) return nullptr;
+    for (int32_t i = 0, n = ObjectCount(); i < n; ++i) {
+        auto o = ObjectAt(i);
+        if (o && o->outer == flashlight && IsLive(o) && IsA(o, spot) && !IsDefaultOrArchetype(o)) return o;
+    }
+    return nullptr;
+}
+
+// Shows the partner's flashlight (StatePacket.extra kFlashlight) as a spot light on the avatar's chest.
+void UpdateAvatarFlashlight(UObject* localPawn, bool on) {
+    if (on && !IsLive(g_avatar.light)) {
+        static double lastAttempt = -10;
+        if (g_tickNow - lastAttempt < 5) return;
+        lastAttempt = g_tickNow;
+        g_avatar.light = CreateRuntimeComponent(g_avatar.actor, "SpotLightComponent");
+        g_avatar.lightOn = true; // a new light component starts visible
+        if (!g_avatar.light) {
+            Log("avatar: could not create the partner's flashlight");
+            return;
+        }
+        float intensity = 5000, inner = 14, outer = 28, radius = 3000;
+        auto beam = LocalFlashlightBeam(localPawn);
+        if (beam) {
+            GetProp(beam, "Intensity", intensity);
+            GetProp(beam, "InnerConeAngle", inner);
+            GetProp(beam, "OuterConeAngle", outer);
+            GetProp(beam, "AttenuationRadius", radius);
+        }
+        Call(g_avatar.light, "SetIntensity").set("NewIntensity", intensity).invoke();
+        Call(g_avatar.light, "SetInnerConeAngle").set("NewInnerConeAngle", inner).invoke();
+        Call(g_avatar.light, "SetOuterConeAngle").set("NewOuterConeAngle", outer).invoke();
+        Call(g_avatar.light, "SetAttenuationRadius").set("NewRadius", radius).invoke();
+        Call(g_avatar.light, "SetCastShadows").setBool("bNewValue", false).invoke();
+        // Character meshes face +Y; the avatar actor carries the mesh's rotation.
+        Call(g_avatar.light, "K2_SetRelativeLocationAndRotation")
+            .set("NewLocation", FVector{0, 20, 140}).set("NewRotation", FRotator{-8, 90, 0})
+            .setBool("bSweep", false).setBool("bTeleport", true).invoke();
+        Log("avatar: partner flashlight %s (shape from %s: intensity %.0f cone %.0f/%.0f radius %.0f)",
+            Name(g_avatar.light).c_str(), beam ? FullName(beam).c_str() : "defaults", intensity, inner, outer, radius);
+    }
+    SetAvatarLight(on && !g_avatar.hidden);
 }
 
 void AnimateAvatar(const Snapshot& s, double now) {
@@ -3299,6 +3454,7 @@ void UpdateAvatar(UObject* localPawn, double now) {
     if (s.flags & kPassenger) facing = FRotator{0, s.yaw, 0};
     move.set("NewLocation", local).set("NewRotation", facing);
     bool moved = move.setBool("bSweep", false).setBool("bTeleport", true).invoke();
+    UpdateAvatarFlashlight(localPawn, (g_peer.extra & kFlashlight) != 0);
     MenuSettings remoteSettings;
     remoteSettings.jacket = g_peer.jacket;
     remoteSettings.trousers = g_peer.trousers;
@@ -3763,15 +3919,21 @@ struct EnemyScan {
     double time = 0;
 } g_enemyScan;
 
+// Object scans meet classes that async loading is still building or GC is freeing; a garbage super pointer there
+// crashed the host at a mission start, so each link must be a live object before its super is read.
 bool ClassIsA(UObject* cls, UObject* base) {
-    for (auto c = cls; c && base; c = Super(c))
+    int depth = 0;
+    for (auto c = cls; c && base && ++depth < 64; c = Super(c)) {
         if (c == base) return true;
+        if (!IsLive(c)) return false;
+    }
     return false;
 }
 
 uint8_t EnemyClassKind(UObject* cls) {
     static UObject* aiClass = FindClass("BendAIPawn");
     static UObject* vehicleClass = FindClass("VehiclePawn");
+    if (!IsLive(cls)) return 0;
     auto [it, added] = g_enemyScan.kinds.try_emplace(cls, 0);
     if (added)
         it->second = ClassIsA(cls, C.skelMeshComponent) ? 1 : ClassIsA(cls, aiClass) ? 2 : ClassIsA(cls, vehicleClass) ? 3 : 0;
@@ -4840,7 +5002,7 @@ void ReceiveEnemyHit(const char* data, int len, double now) {
 struct PartnerProxy {
     UObject* pawn = nullptr;
     UObject* controller = nullptr;
-    float health = 0;
+    float health = 0, maxHealth = 0;
     uint32_t sequence = 0;
     double nextSpawn = 0, nextReport = 0, settleAt = 0, nextAggro = 0;
     struct Resend { PartnerStrikePacket packet; double at; };
@@ -4848,6 +5010,7 @@ struct PartnerProxy {
     EnemyHitDedupe dedupe; // peer side
     bool failedLogged = false;
     uint32_t stealthSkipped = 0; // awareness updates withheld in stealth missions since the last report
+    UObject* passedBy = nullptr; // the local pawn whose movement ignores the stand-in
 } g_proxy;
 constexpr float kProxyMaxStrike = 400.f; // larger drops are engine resets, not hits
 
@@ -5173,6 +5336,7 @@ bool SpawnProxy(const FVector& at, double now) {
     auto pawn = spawn.get<UObject*>("ReturnValue");
     if (!IsLive(pawn)) return false;
     g_proxy.pawn = pawn;
+    g_proxy.passedBy = nullptr;
     g_proxy.controller = Prop(pawn, "Controller");
     // No look is assigned, so the body renders nothing; stopping the brain keeps it from acting.
     static const wchar_t reason[] = L"TheysGone stand-in";
@@ -5181,12 +5345,15 @@ bool SpawnProxy(const FVector& at, double now) {
     bool stopped = Call(Prop(g_proxy.controller, "BrainComponent"), "StopLogic").set("Reason", text).invoke();
     uint8_t playerFaction = faction.get<uint8_t>("ReturnValue");
     bool factioned = Call(pawn, "SetFactionType").set("newFaction", playerFaction).invoke();
+    // It is placed on the partner every tick; with gravity it fell where the ground had not loaded around a far
+    // partner, and that fall damage was forwarded to the partner as an enemy hit.
+    bool pinned = Call(Prop(pawn, "CharacterMovement"), "DisableMovement").invoke();
     // The engine initialises health over the next frames; the baseline is taken once it settles.
     g_proxy.health = -1;
     g_proxy.settleAt = now + 1.5;
     Call proxyFaction(pawn, "GetFactionType");
-    Log("enemies: partner stand-in %s player faction=%u set=%d now=%d brain stopped=%d", Name(pawn).c_str(), playerFaction,
-        factioned, proxyFaction.invoke() ? proxyFaction.get<uint8_t>("ReturnValue") : 255, stopped);
+    Log("enemies: partner stand-in %s player faction=%u set=%d now=%d brain stopped=%d pinned=%d", Name(pawn).c_str(),
+        playerFaction, factioned, proxyFaction.invoke() ? proxyFaction.get<uint8_t>("ReturnValue") : 255, stopped, pinned);
     return true;
 }
 
@@ -5222,13 +5389,31 @@ void UpdatePartnerProxy(double now) {
         DestroyProxy("it died");
         return;
     }
+    if (g_proxy.passedBy != g_pawn) {
+        // The stand-in is teleported onto the partner's spot; its capsule then pushed the local player out of the
+        // overlap, lifting the host 4 m until its pawn was lost while a teleporting guest was held on it.
+        bool ignored = Call(Prop(g_pawn, "CapsuleComponent"), "IgnoreActorWhenMoving").set("Actor", g_proxy.pawn)
+                           .setBool("bShouldIgnore", true).invoke();
+        ignored = Call(Prop(g_proxy.pawn, "CapsuleComponent"), "IgnoreActorWhenMoving").set("Actor", g_pawn)
+                      .setBool("bShouldIgnore", true).invoke() && ignored;
+        g_proxy.passedBy = g_pawn;
+        Log("enemies: the player and the partner stand-in pass through each other (%d)", ignored);
+    }
     Call move(g_proxy.pawn, "K2_SetActorLocation");
     move.set("NewLocation", at).setBool("bSweep", false).invoke();
-    float health = 0;
+    float health = 0, maxHealth = 0;
     if (now >= g_proxy.settleAt && GetProp(g_proxy.pawn, "Health", health) && std::isfinite(health)) {
+        GetProp(g_proxy.pawn, "MaxHealth", maxHealth);
         if (g_proxy.health <= 0) {
             g_proxy.health = health;
-            Log("enemies: partner stand-in health settled at %.1f", health);
+            g_proxy.maxHealth = maxHealth;
+            Log("enemies: partner stand-in health settled at %.1f of %.1f", health, maxHealth);
+        } else if (maxHealth != g_proxy.maxHealth) {
+            // AI health scales with light and weather after spawning (200 -> 160 in daylight, 1.5–23 s after the
+            // spawn); that drop reached the partner as a 40-point hit while no enemy was near.
+            Log("enemies: partner stand-in rescaled to %.1f of %.1f; not a hit", health, maxHealth);
+            g_proxy.health = health;
+            g_proxy.maxHealth = maxHealth;
         } else if (health < g_proxy.health - 0.01f) {
             float damage = g_proxy.health - health;
             if (damage <= kProxyMaxStrike) {
@@ -5511,7 +5696,7 @@ void SuppressLocalAI(double now) {
     int32_t end = std::min(count, g_suppress.cursor + std::max<int32_t>(2048, count / 60));
     for (int32_t i = g_suppress.cursor; i < end; ++i) {
         auto o = ObjectAt(i);
-        if (!o || !o->cls || !o->outer || IsDefaultOrArchetype(o)) continue;
+        if (!o || !o->cls || !o->outer || IsDefaultOrArchetype(o) || !IsLive(o->cls)) continue;
         auto [kind, added] = g_suppress.kinds.try_emplace(o->cls, 0);
         if (added) {
             kind->second = ClassIsA(o->cls, aiClass) ? 1 : ClassIsA(o->cls, areaClass) ? 2 :
@@ -5570,27 +5755,183 @@ void TeleportToPartner(UObject* pawn, double now) {
         return;
     }
     FVector origin = WorldOrigin(pawn);
-    float yaw = s.yaw * 3.14159265f / 180.f;
-    FVector dest{s.pos.x - origin.x + std::cos(yaw) * 150.f, s.pos.y - origin.y + std::sin(yaw) * 150.f,
-                 s.pos.z - origin.z + 120.f};
+    FVector partner{s.pos.x - origin.x, s.pos.y - origin.y, s.pos.z - origin.z};
     // Far away the ground at the partner is not loaded yet; the player is held there until it is, as with move-by.
     Call me(pawn, "K2_GetActorLocation");
     if (me.invoke()) {
         auto at = me.get<FVector>("ReturnValue");
-        float dx = dest.x - at.x, dy = dest.y - at.y;
+        float dx = partner.x - at.x, dy = partner.y - at.y;
         if (dx * dx + dy * dy > kFarTeleport * kFarTeleport) {
-            g_move = {true, {dest.x + origin.x, dest.y + origin.y, dest.z + origin.z}, now};
+            g_move = {true, {s.pos.x, s.pos.y, s.pos.z}, now, true};
             Log("teleported to partner %s; holding %.0f m away until the ground there loads", g_remoteName.c_str(),
                 std::sqrt(dx * dx + dy * dy) / 100);
             return;
         }
     }
+    FVector dest{};
+    const char* placed = SpotBeside(partner, s.yaw, dest) ? "beside" : "on";
+    Call(Prop(pawn, "CharacterMovement"), "StopMovementImmediately").invoke();
     if (!Call(pawn, "K2_SetActorLocation").set("NewLocation", dest).setBool("bSweep", false)
             .setBool("bTeleport", true).invoke()) {
         g_settingsError = "Teleport failed; check the plugin log";
         return;
     }
-    Log("teleported to partner %s", g_remoteName.c_str());
+    Log("teleported %s partner %s", placed, g_remoteName.c_str());
+}
+
+// MapLocationFastTravel: the spots the game itself puts the player and the bike at a fast-travel destination.
+struct FastTravelLocation {
+    bool available;
+    uint8_t pad[15];
+    FTransform player, bike;
+};
+static_assert(sizeof(FastTravelLocation) == 112 && offsetof(FastTravelLocation, bike) == 64, "MapLocationFastTravel");
+
+struct TravelSpot {
+    UObject* actor = nullptr;
+    FastTravelLocation where{};
+    FVector local{}; // the player spot relative to the current world origin
+    float distance = 0;
+};
+
+float QuatYaw(const FQuat& q) {
+    float values[4] = {q.x, q.y, q.z, q.w}, pitch = 0, yaw = 0, roll = 0;
+    QuatToRotator(values, pitch, yaw, roll);
+    return yaw;
+}
+
+// Fast-travel locations, nearest to `at` (relative to the world origin) first. Their spots may be stored relative to
+// the origin or absolute; whichever lies nearer the location's own volume is taken.
+std::vector<TravelSpot> TravelSpots(const FVector& at, const FVector& origin) {
+    static UObject* locationClass = FindClass("MapLocationFastTravelActor");
+    std::vector<TravelSpot> spots;
+    if (!locationClass) return spots;
+    for (int32_t i = 0, count = ObjectCount(); i < count; ++i) {
+        auto o = ObjectAt(i);
+        if (!o || !o->cls || !o->outer || IsDefaultOrArchetype(o) || !ClassIsA(o->cls, locationClass) || !IsLive(o))
+            continue;
+        TravelSpot spot{o};
+        Call where(o, "K2_GetActorLocation");
+        if (!GetProp(o, "FastTravelLocation", spot.where) || !where.invoke()) continue;
+        auto volume = where.get<FVector>("ReturnValue");
+        auto t = spot.where.player.translation;
+        FVector shifted{t.x - origin.x, t.y - origin.y, t.z - origin.z};
+        spot.local = std::hypot(shifted.x - volume.x, shifted.y - volume.y) < std::hypot(t.x - volume.x, t.y - volume.y)
+                         ? shifted : t;
+        spot.distance = std::hypot(spot.local.x - at.x, spot.local.y - at.y);
+        spots.push_back(spot);
+    }
+    std::sort(spots.begin(), spots.end(), [](const auto& a, const auto& b) { return a.distance < b.distance; });
+    return spots;
+}
+
+// The game's own fast travel (fade, loading, bike and clock), without the map menu's checks and fuel cost.
+bool RequestFastTravel(const TravelSpot& spot) {
+    Call mode(C.statics, "GetGameMode");
+    if (!IsLive(g_pawn) || !mode.set("WorldContextObject", g_pawn).invoke()) return false;
+    return Call(mode.get<UObject*>("ReturnValue"), "RequestFastTravel")
+        .set("PlayerTransform", spot.where.player).set("BikeTransform", spot.where.bike)
+        .set("TravelDestination", FName{}).invoke();
+}
+
+bool DebugFastTravel(const std::string& arg) {
+    if (!IsLive(g_pawn)) return DebugError("fast-travel needs a gameplay pawn");
+    Call me(g_pawn, "K2_GetActorLocation");
+    if (!me.invoke()) return DebugError("fast-travel cannot read the player position");
+    FVector origin = WorldOrigin(g_pawn);
+    auto spots = TravelSpots(me.get<FVector>("ReturnValue"), origin);
+    Log("fast-travel: %d locations; world origin (%.0f %.0f %.0f)", static_cast<int>(spots.size()), origin.x, origin.y, origin.z);
+    for (const auto& spot : spots) {
+        auto t = spot.where.player.translation;
+        Log("fast-travel: %s available=%d %.0f m spot (%.0f %.0f %.0f) yaw %.0f bike (%.0f %.0f %.0f)",
+            Name(spot.actor).c_str(), spot.where.available, spot.distance / 100, t.x, t.y, t.z,
+            QuatYaw(spot.where.player.rotation), spot.where.bike.translation.x, spot.where.bike.translation.y,
+            spot.where.bike.translation.z);
+    }
+    if (arg.empty()) return true;
+    for (const auto& spot : spots) {
+        if (Name(spot.actor).find(arg) == std::string::npos) continue;
+        if (!RequestFastTravel(spot)) return DebugError("RequestFastTravel failed");
+        Log("fast-travel: travelling to %s, %.0f m away", Name(spot.actor).c_str(), spot.distance / 100);
+        return true;
+    }
+    return DebugError("No fast-travel location matches the argument");
+}
+
+// Guest: travel along when the host fast travels away from them.
+struct RegroupState {
+    bool travelling = false;
+    double started = 0;
+    TravelSpot spot;
+    int follows = 0;
+} g_regroupState;
+
+void PlaceBeside(UObject* actor, const FVector& center, float yaw, float distance, const char* what) {
+    FVector dest{};
+    if (!IsLive(actor) || !SpotBeside(center, yaw, dest, distance, actor)) {
+        Log("regroup: no free spot beside the host for the %s", what);
+        return;
+    }
+    if (UObject* movement = Prop(actor, "CharacterMovement")) Call(movement, "StopMovementImmediately").invoke();
+    Call(actor, "K2_SetActorLocation").set("NewLocation", dest).setBool("bSweep", false).setBool("bTeleport", true).invoke();
+    Log("regroup: placed the %s beside the host", what);
+}
+
+void UpdateRegroup(double now) {
+    auto& r = g_regroupState;
+    if (r.travelling) {
+        Call me(g_pawn, "K2_GetActorLocation");
+        if (!IsLive(g_pawn) || !me.invoke()) return;
+        auto at = me.get<FVector>("ReturnValue");
+        bool arrived = std::hypot(at.x - r.spot.local.x, at.y - r.spot.local.y) < 3000 && !BlackScreenActive();
+        if (!arrived && now - r.started > 90) {
+            r.travelling = false;
+            Log("regroup: fast travel did not arrive within 90 s");
+        }
+        if (!arrived || now - r.started < 3 || g_motion.Empty()) return;
+        r.travelling = false;
+        // Both travelled to the same spot; step aside so the two players and bikes do not overlap.
+        FVector origin = WorldOrigin(g_pawn);
+        const auto& host = g_motion.Latest();
+        PlaceBeside(g_pawn, {host.pos.x - origin.x, host.pos.y - origin.y, host.pos.z - origin.z}, host.yaw, 150, "player");
+        UObject* bike = PlayerVehicle(g_pawn);
+        Call bikeAt(bike, "K2_GetActorLocation");
+        if (bike && bikeAt.invoke())
+            PlaceBeside(bike, bikeAt.get<FVector>("ReturnValue"), QuatYaw(r.spot.where.bike.rotation), 300, "bike");
+        Log("regroup: arrived %.0f m from the host after %.1f s", std::hypot(host.pos.x - origin.x - at.x,
+            host.pos.y - origin.y - at.y) / 100, now - r.started);
+        return;
+    }
+    if (!g_cfg.followTravel || !IsGuest() || !g_regroup.Pending() || !IsLive(g_pawn) || now < g_localSettledAt ||
+        g_menuPause.localMenu || !Alive(g_pawn) || g_debug.pawn || now - g_lastRecv > kPeerTimeout)
+        return;
+    Call me(g_pawn, "K2_GetActorLocation");
+    if (!me.invoke()) return;
+    FVector origin = WorldOrigin(g_pawn), at = me.get<FVector>("ReturnValue");
+    using Step = regroup::Tracker::Step;
+    Step step = g_regroup.Poll({at.x + origin.x, at.y + origin.y, at.z + origin.z}, now);
+    auto target = g_regroup.Target();
+    if (step == Step::wait || step == Step::none) return;
+    if (step != Step::follow) {
+        Log("regroup: host moved %.0f m; not following (%s)", regroup::Horizontal(g_regroup.From(), target) / 100,
+            step == Step::together ? "already together" : step == Step::apart ? "we were apart" : "expired");
+        return;
+    }
+    ++r.follows;
+    FVector local{target.x - origin.x, target.y - origin.y, target.z - origin.z};
+    auto spots = TravelSpots(local, origin);
+    if (!spots.empty() && spots.front().distance < 8000 && EndPassenger(false) && RequestFastTravel(spots.front())) {
+        r = {true, now, spots.front(), r.follows};
+        Log("regroup: host fast travelled %.0f m to %s; following", regroup::Horizontal(g_regroup.From(), target) / 100,
+            Name(spots.front().actor).c_str());
+        ui::Notify("Theys Gone", "Travelling with " + g_remoteName);
+        return;
+    }
+    // Checkpoint reloads, mission transitions and test moves also jump; the player decides whether to follow those.
+    Log("regroup: host moved %.0f m, not to a fast-travel spot; leaving it to the player",
+        regroup::Horizontal(g_regroup.From(), target) / 100);
+    ui::Notify("Theys Gone", g_remoteName + " is far away now; " +
+                                 std::string(g_cfg.teleportKey == 0x76 ? "press F7" : "use the teleport key") + " to join them");
 }
 
 void HandleTeleport(UObject* pawn, double now) {
@@ -5862,7 +6203,6 @@ void SyncSessionKind() {
 }
 
 std::string g_guestHost;       // the host's name, kept for the message when the session ends
-double g_returnToTitleAt = -1;
 
 // Ends this guest's session with one message saying what happened and what comes next. On a borrowed
 // (sandboxed) host save nothing the guest does is kept, so gameplay returns to the main menu shortly after.
@@ -5913,13 +6253,15 @@ void UpdateReturnToTitle(double now) {
     }
     if (now < g_returnToTitleAt) return;
     g_returnToTitleAt = -1;
-    Call back(g_controller, "ClientReturnToMainMenu");
+    // The pause menu's QUIT TO MAIN MENU ends in this game-mode event. PlayerController.ClientReturnToMainMenu
+    // travels to "?closed" instead, which hung the game thread on build 19221447.
+    Call back(FindLive("BendGameMode"), "GoToMainMenu");
     if (back.ok() && back.invoke()) {
-        Log("session: returning to the main menu (PlayerController.ClientReturnToMainMenu)");
+        Log("session: returning to the main menu (BendGameMode.GoToMainMenu)");
         return;
     }
-    Log("session: ClientReturnToMainMenu is unavailable; the guest stays in the world");
-    ui::Notify("CO-OP", "Quit to the main menu from the pause menu, then restart the game to play your own save.");
+    Log("session: BendGameMode.GoToMainMenu is unavailable; the guest stays in the world");
+    ui::Notify("CO-OP", "Quit to the main menu from the pause menu to play your own save again.");
 }
 
 // Drop-in hosting: once in gameplay, a player outside any session opens their own Steam lobby, and its
@@ -5951,7 +6293,7 @@ void AutoStartGuest(double now) {
     if (ui::StartFromTitle()) {
         done = true;
         Log("save transfer: host save installed; continuing onto it from the title menu");
-    } else if (++attempts >= 10) {
+    } else if (ui::TitleMenuShown() && ++attempts >= 10) {  // the game may still be loading its title menu
         done = true;
         Log("save transfer: could not continue from the title menu automatically; START GAME loads the host save");
     }
@@ -6078,7 +6420,7 @@ void RunMenuCommand(const ui::Command& command) {
 uint64_t g_logged = 0;
 
 // A guest whose save sandbox cannot start leaves the session: staying would write the shared session's
-// progress into its real saves. Once active, the sandbox lasts until restart, so say so on leaving.
+// progress into its real saves. Once active, the sandbox lasts until the player is back on the title menu.
 void UpdateGuestSaveProtection() {
     static bool wasGuest = false;
     bool guest = IsGuest();
@@ -6095,14 +6437,39 @@ void UpdateGuestSaveProtection() {
         return;
     }
     // EndGuestSession tells the player; this only records it.
-    if (wasGuest && !guest && SaveGuardActive()) Log("save guard: left the session; the sandbox stays active until restart");
+    if (wasGuest && !guest && SaveGuardActive())
+        Log("save guard: left the session; the sandbox stays active until the title menu");
     wasGuest = guest;
+}
+
+// Releases the sandbox once a former guest has been on the title menu, outside every session, for a few
+// seconds: no world is loaded there, so the host's progress can no longer reach the player's saves.
+void UpdateSaveGuardRelease(double now) {
+    static double titleSince = -1;
+    bool idle = SaveGuardActive() && g_kind == session::Kind::None && !g_steam.InLobby() && !g_steam.Joining() &&
+                !IsLive(g_pawn) && !g_saveLoading && !g_loadVerificationPending && g_returnToTitleAt < 0 &&
+                ui::TitleMenuShown();
+    // CONTINUE or LOAD GAME before the release would load the former guest's own save into the sandbox.
+    ui::HoldTitleMenu(idle);
+    if (!idle) {
+        titleSince = -1;
+        return;
+    }
+    if (titleSince < 0) titleSince = now;
+    if (now - titleSince < savepolicy::kSandboxReleaseSeconds) return;
+    titleSince = -1;
+    ui::HoldTitleMenu(false);
+    SaveGuardRelease();
+    SaveTransferGuestReset();
+    ui::TitleSavesChanged();
+    g_events.Add("Your own saves are available again");
 }
 
 void UpdateSession(double now) {
     for (auto& text : g_steam.TakeEvents()) g_events.Add(std::move(text));
     UpdateGuestLink(now);
     UpdateReturnToTitle(now);
+    UpdateSaveGuardRelease(now);
     SyncSessionKind();
     g_lan.Prune(now);
     SendBeacon(now);
@@ -6129,11 +6496,22 @@ void UpdateSession(double now) {
     }
 }
 
-bool IsMissionDiscoveryName(const std::string& value) {
-    std::string lower = value;
-    std::transform(lower.begin(), lower.end(), lower.begin(),
+std::string Lowercase(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    for (const char* token : {"mission", "objective", "checkpoint", "savegame", "loadgame", "playerprofile"})
+    return value;
+}
+
+bool IsMissionDiscoveryName(const std::string& value) {
+    static const std::vector<std::string> tokens = [] {
+        std::vector<std::string> list{"mission", "objective", "checkpoint", "savegame", "loadgame", "playerprofile"};
+        std::stringstream extra(Lowercase(g_cfg.missionDiscoveryTokens));
+        for (std::string token; std::getline(extra, token, ',');)
+            if (!token.empty()) list.push_back(token);
+        return list;
+    }();
+    std::string lower = Lowercase(value);
+    for (const auto& token : tokens)
         if (lower.find(token) != std::string::npos) return true;
     return false;
 }
@@ -6255,11 +6633,90 @@ void WatchStuckMissionFade(double now) {
     if (now - blackSince >= 5 && LiftStuckMissionFade()) blackSince = -1;
 }
 
+// Set from the moment a story mission starts, including its mission-start save; the mission's script may
+// start later.
+bool InStoryMission() {
+    UObject* data = nullptr;
+    auto mission = FindLive("BendGameMission");
+    return mission && GetProp(mission, "ActiveMissionData", data) && IsLive(data);
+}
+
+bool BlackScreenActive() {
+    Call black(FindLive("BendGameMission"), "GetIsBlackScreenActive");
+    return black.invoke() && black.get<bool>("ReturnValue");
+}
+
 bool CinematicActive() {
     auto manager = FindWorldManager();
     if (!manager) return false;
     Call cinematic(manager, "GetIsCinematicActive");
     return cinematic.invoke() && cinematic.get<bool>("ReturnValue");
+}
+
+// A guest on the host's save follows the host's story missions. A mission trigger it walks or rides into
+// would start that mission here alone (BP_MissionTrigger_C overlap, fade to black,
+// BP_MissionManager_C.BeginMission) and fork its story from the host's. True swallows the event.
+double g_missionStartBlockedAt = -1;
+bool g_missionStartNoticePending = false, g_missionStartFadePending = false;
+
+bool BlockGuestMissionStart(UObject* obj, UObject* fn, void* parms) {
+    enum Kind : uint8_t { kOther, kTriggerEnter, kBegin };
+    static std::unordered_map<int32_t, Kind> kinds;
+    auto found = kinds.find(fn->name.index);
+    if (found == kinds.end()) {
+        std::string name = Name(fn);
+        Kind kind = name == "BeginMission" ? kBegin :
+                    name.find("BeginOverlap") != std::string::npos ? kTriggerEnter : kOther;
+        found = kinds.emplace(fn->name.index, kind).first;
+    }
+    if (found->second == kOther || !SaveGuardAdopted() || !IsLive(obj) || !IsLive(obj->cls)) return false;
+    static std::unordered_map<int32_t, Kind> missionClasses;
+    auto cls = missionClasses.find(obj->cls->name.index);
+    if (cls == missionClasses.end()) {
+        std::string name = Name(obj->cls);
+        Kind kind = name.starts_with("BP_MissionManager") ? kBegin :
+                    name.starts_with("BP_MissionTrigger") ? kTriggerEnter : kOther;
+        cls = missionClasses.emplace(obj->cls->name.index, kind).first;
+    }
+    if (cls->second != found->second) return false;
+    std::string what = "a mission trigger";
+    if (found->second == kBegin) {
+        if (g_saveLoading || !IsLive(g_pawn)) return false;
+        uint8_t id = 0;
+        ReadEventParam(fn, parms, "MissionID", id);
+        what = "mission " + std::to_string(id);
+        g_missionStartFadePending = true;
+    }
+    double now = Now();
+    if (now - g_missionStartBlockedAt > 10) {
+        Log("mission: not starting %s here; the host starts story missions", what.c_str());
+        g_missionStartNoticePending = true;
+    }
+    g_missionStartBlockedAt = now;
+    return true;
+}
+
+// Shows the notice for a blocked mission start, and lifts the start fade a blocked BeginMission left black.
+void UpdateBlockedMissionStart(double now) {
+    if (g_missionStartBlockedAt < 0 || now - g_missionStartBlockedAt < 1) return;
+    if (g_missionStartFadePending) {
+        g_missionStartFadePending = false;
+        UObject *mission = FindLive("BendGameMission"), *script = nullptr;
+        Call black(mission, "GetIsBlackScreenActive");
+        if (mission && !(GetProp(mission, "ActiveMissionScript", script) && IsLive(script)) && black.invoke() &&
+            black.get<bool>("ReturnValue")) {
+            Call fade(mission, "CallFadeOutOfBlack");
+            fade.setBool("UnhideHudAtEnd", true);
+            Log("mission: lifting the start fade of a mission that did not start here (%s)",
+                fade.invoke() ? "ok" : "failed");
+        }
+    }
+    if (g_missionStartNoticePending && ui::Notify("Theys Gone", "The host starts story missions"))
+        g_missionStartNoticePending = false;
+    if (!g_missionStartNoticePending || now - g_missionStartBlockedAt > 30) {
+        g_missionStartNoticePending = false;
+        g_missionStartBlockedAt = -1;
+    }
 }
 
 // Story progress: every job the manager knows plus each active job's current objective states, active or
@@ -6327,6 +6784,38 @@ StorySignature ReadStory() {
 }
 
 // Research: what the job manager exposes about story progress.
+// What the game itself believes about its save slots; a title menu without CONTINUE means every slot reads as absent.
+void ProbeSaves() {
+    struct FStringRaw { const wchar_t* data; int32_t num, max; };
+    auto statics = FindDefaultObject("BendGameplayStatics");
+    if (!IsLive(statics)) {
+        Log("save probe: BendGameplayStatics unavailable");
+        return;
+    }
+    Call profile(statics, "GetPlayerProfile");
+    UObject* current = profile.invoke() ? profile.get<UObject*>("ReturnValue") : nullptr;
+    Log("save probe: guard %d adopted %d; player profile %s", SaveGuardActive(), SaveGuardAdopted(),
+        IsLive(current) ? FullName(current).c_str() : "(none)");
+    SaveGuardTrace(80);
+    for (uint8_t slot = 0; slot < 7; ++slot) {
+        Call exists(statics, "SaveSlotExists");
+        exists.set<uint8_t>("SlotNumber", slot);
+        Call corrupt(statics, "IsSaveGameCorrupted");
+        corrupt.set<uint8_t>("SlotNumber", slot).setBool("ShouldDisplayCorruptDialog", false);
+        Call name(statics, "GetBendSaveGameFilename");
+        name.set<uint8_t>("SaveGameType", slot);
+        std::string file = "?";
+        if (name.invoke()) {
+            auto raw = name.get<FStringRaw>("ReturnValue");
+            if (raw.data && raw.num > 0) file = Narrow(std::wstring(raw.data, raw.num - 1));
+        }
+        Log("save probe: slot %u %s exists=%d corrupt=%d", slot, file.c_str(),
+            exists.invoke() ? exists.get<bool>("ReturnValue") : -1,
+            corrupt.invoke() ? corrupt.get<bool>("ReturnValue") : -1);
+    }
+    SaveGuardTrace(0);
+}
+
 void ProbeStory() {
     struct Array { UObject** data; int32_t count, capacity; };
     auto jobs = FindLive("BendJobManager");
@@ -6371,6 +6860,30 @@ void ProbeStory() {
             Log("story probe: storyline data %s", IsLive(object) ? FullName(object).c_str() : "(none)");
         }
     }
+    Array all{};
+    if (GetProp(jobs, "JobRefsInOrder", all)) {
+        std::string line;
+        for (int32_t i = 0; i < all.count && all.count < 4096 && all.data; ++i) {
+            UObject* job = all.data[i];
+            if (!IsLive(job)) continue;
+            uint8_t state = 0;
+            int32_t objective = -1;
+            GetProp(job, "JobCurrentState", state);
+            GetProp(job, "CurrentJobObjectiveIndex", objective);
+            if (state == 0 && objective == -1) continue;
+            line += " " + Name(job) + ":" + std::to_string(state) + "/" + std::to_string(objective);
+            if (line.size() > 400) {
+                Log("story probe: job states%s", line.c_str());
+                line.clear();
+            }
+        }
+        if (!line.empty()) Log("story probe: job states%s", line.c_str());
+    }
+    std::vector<research::ObjectiveProgress> objectives;
+    if (research::ReadActiveObjectiveProgress(objectives))
+        for (const auto& objective : objectives)
+            Log("story probe: objective %s/%s index=%u state=%u", objective.jobName.c_str(),
+                objective.identifier.c_str(), objective.index, objective.state);
     auto signature = ReadStory();
     Log("story probe: mission signature %08x (%u of %u, episode %u)", signature.hash, signature.completed,
         signature.unlocked, signature.episode);
@@ -6404,9 +6917,106 @@ struct StoryState {
     StorySignature mine;
     double sampledAt = -1e9, sentAt = -1e9, objectiveSentAt = -1e9, mismatchSince = -1;
     uint32_t savedSignature = 0, saveSerial = 0, sequence = 0, lastResynced = 0, pendingResync = 0, loggedHost = 0;
-    bool savePending = false, haveHost = false;
+    uint32_t publishedSignature = 0;
+    bool savePending = false, loadPending = false, haveHost = false;
     StoryPacket host{};
 } g_story;
+
+std::string JsonText(const std::string& text) {
+    std::string out = "\"";
+    for (unsigned char c : text) {
+        if (c == '"' || c == '\\') out += '\\', out += static_cast<char>(c);
+        else if (c < 0x20 || c >= 0x7f) { char hex[8]; snprintf(hex, sizeof hex, "\\u%04x", c); out += hex; }
+        else out += static_cast<char>(c);
+    }
+    return out + "\"";
+}
+
+// A machine-readable state summary for lab scenarios (debug command `snapshot`).
+void SampleStory(double now);
+
+bool WriteSnapshot() {
+    double now = Now();
+    // A player alone samples nothing for the session, so the snapshot keeps its own reading fresh.
+    if (IsLive(g_pawn) && !g_saveLoading) SampleStory(now);
+    float health = 0;
+    if (IsLive(g_pawn)) GetProp(g_pawn, "Health", health);
+    FVector local{};
+    if (IsLive(g_pawn)) {
+        Call where(g_pawn, "K2_GetActorLocation");
+        if (where.invoke()) {
+            auto at = where.get<FVector>("ReturnValue");
+            auto origin = WorldOrigin(g_pawn);
+            local = {at.x + origin.x, at.y + origin.y, at.z + origin.z};
+        }
+    }
+    int flashlight = -1;
+    std::string flashlightObject;
+    float actorYaw = 0, meshYaw = 0;
+    if (IsLive(g_pawn)) {
+        Call using_(g_pawn, "IsUsingFlashlight");
+        if (using_.invoke()) flashlight = using_.get<bool>("ReturnValue");
+        Call light(g_pawn, "GetPlayerFlashlight");
+        if (light.invoke()) {
+            auto object = light.get<UObject*>("ReturnValue");
+            if (IsLive(object)) flashlightObject = FullName(object);
+        }
+        Call actorRotation(g_pawn, "K2_GetActorRotation"), meshRotation(Prop(g_pawn, "Mesh"), "K2_GetComponentRotation");
+        if (actorRotation.invoke()) actorYaw = actorRotation.get<FRotator>("ReturnValue").yaw;
+        if (meshRotation.invoke()) meshYaw = meshRotation.get<FRotator>("ReturnValue").yaw;
+    }
+    int avatarLight = IsLive(g_avatar.light) ? g_avatar.lightOn : -1;
+    float bikeDistance = -1;
+    if (UObject* bike = IsLive(g_pawn) ? PlayerVehicle(g_pawn) : nullptr) {
+        Call bikeAt(bike, "K2_GetActorLocation"), me(g_pawn, "K2_GetActorLocation");
+        if (bikeAt.invoke() && me.invoke()) {
+            auto b = bikeAt.get<FVector>("ReturnValue"), m = me.get<FVector>("ReturnValue");
+            bikeDistance = std::hypot(b.x - m.x, b.y - m.y) / 100;
+        }
+    }
+    WorldSnapshot world{};
+    bool worldValid = IsLive(g_worldManager) && ReadWorldSnapshot(g_worldManager, world);
+    bool connected = now - g_lastRecv < kPeerTimeout;
+    float dx = g_peer.pos[0] - local.x, dy = g_peer.pos[1] - local.y, dz = g_peer.pos[2] - local.z;
+    const char* kind = g_kind == session::Kind::Steam ? "steam" : g_kind == session::Kind::LanHost ? "lan-host"
+                     : g_kind == session::Kind::LanJoin ? "lan-join" : "none";
+    char buffer[4096];
+    int n = snprintf(buffer, sizeof buffer,
+        "{\"time\":%.3f,\"kind\":\"%s\",\"host\":%s,\"guest\":%s,\"connected\":%s,\"partner\":%s,"
+        "\"pawn\":%s,\"health\":%.3f,\"pos\":[%.1f,%.1f,%.1f],"
+        "\"peer\":{\"pos\":[%.1f,%.1f,%.1f],\"health\":%.3f,\"flags\":%u,\"extra\":%u,\"mission\":%u,\"distance\":%.1f,\"lastRecv\":%.3f},"
+        "\"mission\":{\"code\":%s,\"id\":%u,\"flags\":%u},\"cinematic\":%s,\"black\":%s,"
+        "\"story\":{\"valid\":%s,\"hash\":%u,\"completed\":%u,\"unlocked\":%u,\"episode\":%u,\"haveHost\":%s,\"hostLive\":%u,\"hostSaved\":%u,\"pendingResync\":%u},"
+        "\"save\":{\"guard\":%s,\"adopted\":%s,\"pinned\":%s,\"loading\":%s,\"verifying\":%s},"
+        "\"enemies\":{\"sources\":%zu,\"replicas\":%zu},\"vehicles\":%zu,"
+        "\"avatar\":{\"live\":%s,\"hidden\":%s,\"light\":%d},\"separated\":%s,\"moving\":%s,\"settingsError\":%s,"
+        "\"flashlight\":{\"on\":%d,\"object\":%s},\"yaw\":{\"actor\":%.1f,\"mesh\":%.1f},"
+        "\"regroup\":{\"pending\":%s,\"travelling\":%s,\"follows\":%d,\"bike\":%.1f},"
+        "\"world\":{\"valid\":%s,\"time\":%.3f,\"weather\":%u}}\n",
+        now, kind, IsHost() ? "true" : "false", IsGuest() ? "true" : "false", connected ? "true" : "false",
+        JsonText(connected ? g_remoteName : std::string()).c_str(), IsLive(g_pawn) ? "true" : "false", health,
+        local.x, local.y, local.z, g_peer.pos[0], g_peer.pos[1], g_peer.pos[2], g_peer.health, g_peer.flags,
+        g_peer.extra, g_peer.storyMission, connected ? std::sqrt(dx * dx + dy * dy + dz * dz) : -1.0f,
+        connected ? now - g_lastRecv : -1.0, JsonText(g_mission.code).c_str(), g_mission.id, g_mission.flags,
+        CinematicActive() ? "true" : "false", BlackScreenActive() ? "true" : "false", g_story.mine.valid ? "true" : "false", g_story.mine.hash,
+        g_story.mine.completed, g_story.mine.unlocked, g_story.mine.episode, g_story.haveHost ? "true" : "false",
+        g_story.host.liveSignature, g_story.host.savedSignature, g_story.pendingResync, SaveGuardActive() ? "true" : "false",
+        SaveGuardAdopted() ? "true" : "false", SaveGuardPinned() ? "true" : "false", g_saveLoading ? "true" : "false",
+        g_loadVerificationPending ? "true" : "false", g_enemySources.size(), g_enemyReplicas.size(),
+        g_vehicleSources.size(), IsLive(g_avatar.actor) ? "true" : "false", g_avatar.hidden ? "true" : "false",
+        avatarLight, g_separated ? "true" : "false", g_move.active ? "true" : "false", JsonText(g_settingsError).c_str(),
+        flashlight,
+        JsonText(flashlightObject).c_str(), actorYaw, meshYaw, g_regroup.Pending() ? "true" : "false",
+        g_regroupState.travelling ? "true" : "false", g_regroupState.follows, bikeDistance, worldValid ? "true" : "false", world.timeOfDay,
+        static_cast<unsigned>(world.weather));
+    if (n <= 0 || n >= static_cast<int>(sizeof buffer)) return false;
+    auto path = g_basePath + L"-snapshot.json", temporary = path + L".tmp";
+    FILE* file = _wfopen(temporary.c_str(), L"wb");
+    if (!file) return false;
+    bool written = fwrite(buffer, 1, n, file) == static_cast<size_t>(n);
+    written = fclose(file) == 0 && written;
+    return written && MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
 
 struct ObjectiveProgressState {
     uint32_t session = 0, sequence = 0;
@@ -6534,6 +7144,21 @@ void UpdatePeerMission() {
     StreamPeerWeather(data);
 }
 
+SaveTransferContext TransferContext(double now) {
+    SaveTransferContext context;
+    context.net = g_net;
+    context.now = now;
+    context.session = g_session;
+    context.connected = now - g_lastRecv < kPeerTimeout;
+    context.peerSession = context.connected ? g_peer.session : 0;
+    context.host = IsHost();
+    context.inGameplay = g_pawn != nullptr;
+    context.loading = g_saveLoading && Now() - g_loadStartedAt < 60;
+    context.inMission = context.host && context.inGameplay && InStoryMission();
+    context.savedSignature = g_story.savedSignature;
+    return context;
+}
+
 // The story mission this game is running, from BendGameMission.ActiveMissionData.
 void UpdateActiveMission(double now) {
     if (now - g_mission.sampledAt < kMissionSampleInterval) return;
@@ -6550,6 +7175,7 @@ void UpdateActiveMission(double now) {
     }
     UpdatePeerMission();
     WatchStuckMissionFade(now);
+    UpdateBlockedMissionStart(now);
     if (g_cfg.debugTools) {
         static std::string lastProgress;
         auto progress = code.empty() ? std::string() : research::ActiveMissionProgress();
@@ -6579,7 +7205,19 @@ void UpdateStory(double now) {
             Log("story: saved progress %08x (%u of %u jobs and missions complete, episode %u)", g_story.mine.hash,
                 g_story.mine.completed, g_story.mine.unlocked, g_story.mine.episode);
         }
-        SaveTransferInvalidate();
+        SaveTransferInvalidate(now);
+    }
+    // A save that was just loaded is the host's saved progress until its next save, so a guest can verify it.
+    if (g_story.loadPending && IsLive(g_pawn) && !g_saveLoading && !SaveGuardActive()) {
+        g_story.loadPending = false;
+        g_story.sampledAt = -1e9;
+        SampleStory(now);
+        if (g_story.mine.valid && g_story.mine.hash != g_story.savedSignature) {
+            g_story.savedSignature = g_story.mine.hash;
+            Log("story: loaded saved progress %08x (%u of %u complete)", g_story.mine.hash, g_story.mine.completed,
+                g_story.mine.unlocked);
+            SaveTransferInvalidate(now);
+        }
     }
     if (!connected || !g_net || !IsLive(g_pawn)) {
         g_story.mismatchSince = -1;
@@ -6601,7 +7239,14 @@ void UpdateStory(double now) {
             if (!g_story.mine.valid) return;
             g_story.sentAt = now;
             if (++g_story.sequence == 0) ++g_story.sequence;
-            auto packet = EncodeStory(g_session, g_story.mine, g_story.savedSignature, g_story.saveSerial, g_story.sequence);
+            uint32_t published = SaveTransferPublishedSignature(g_story.savedSignature, now, InStoryMission());
+            if (published != g_story.publishedSignature) {
+                if (published != g_story.savedSignature)
+                    Log("story: in a story mission; announcing the open-world save's progress %08x (last save %08x)",
+                        published, g_story.savedSignature);
+                g_story.publishedSignature = published;
+            }
+            auto packet = EncodeStory(g_session, g_story.mine, published, g_story.saveSerial, g_story.sequence);
             g_net->SendRaw(&packet, sizeof packet);
         }
         return;
@@ -6676,8 +7321,9 @@ void ObserveSaveEvent(UObject* obj, UObject* fn, void* parms) {
     // Runs for every ProcessEvent: filter by name before the costlier liveness checks.
     if (found->second == kIgnored || !IsLive(obj) || !IsLive(fn)) return;
     if (!SaveGuardActive()) {
-        // Host or solo: our own save is authoritative; remember what it now contains.
+        // Host or solo: our own save is authoritative; remember what it now contains, or what was loaded.
         if (found->second == kSaveEvent) g_story.savePending = true;
+        if (found->second == kLoaded) g_story.loadPending = true;
         return;
     }
     // Both are broadcast to every actor around an in-place load. Only a load that started after the host
@@ -6698,7 +7344,7 @@ void ObserveSaveEvent(UObject* obj, UObject* fn, void* parms) {
         if (adoptedLoad && SaveGuardPinned()) {
             g_loadVerificationPending = true;
             g_loadVerificationAt = Now() + 1.0;
-            g_loadVerificationDeadline = Now() + 10.0;
+            g_loadVerificationDeadline = Now() + 60.0;
         }
         return;
     }
@@ -6738,6 +7384,12 @@ void VerifyAdoptedSaveLoad(double now, double wall) {
     }
     bool matches = StoryResyncMatches(g_loadExpectedSignature, loaded) ||
                    StoryResyncMatches(hostSignature, loaded);
+    // A load from the title menu reports itself loaded while the job manager still holds a fresh game's
+    // progress; the save's progress is in place once the player's pawn exists.
+    if (!matches && !IsLive(g_pawn) && wall < g_loadVerificationDeadline) {
+        g_loadVerificationAt = wall + 1.0;
+        return;
+    }
     g_loadVerificationPending = false;
     if (!matches) {
         Log("save transfer: loaded progress %08x does not match expected host progress %08x; host save remains pinned",
@@ -6834,6 +7486,7 @@ void Tick(bool hudFrame) {
         g_announcedPartner.clear();
         // A LAN host forgets the silent partner so the next player can take the slot.
         if (g_kind == session::Kind::LanHost) g_udp.DropPartner();
+        ResetPartner();
     }
     wasAlive = alive;
     wasConnected = connected;
@@ -6911,6 +7564,7 @@ void Tick(bool hudFrame) {
     TimedSection("UpdatePartnerProxy", [&] { UpdatePartnerProxy(now); });
     TimedSection("UpdatePartnerStreaming", [&] { UpdatePartnerStreaming(now); });
     StepMoveBy(now);
+    TimedSection("UpdateRegroup", [&] { UpdateRegroup(now); });
     if (g_shortcuts.PassengerPressed(OwnWindowFocused())) TogglePassenger(now);
     UpdateRidePrompt(now);
     // Show each new gameplay message (passenger, teleport, friendly fire) on the HUD.
@@ -7068,6 +7722,8 @@ void HookedProcessEvent(UObject* obj, UObject* fn, void* parms) {
     }
     if (g_ready && GetCurrentThreadId() == g_gameThread)
         ObserveSaveEvent(obj, fn, parms);
+    if (g_ready && fn && GetCurrentThreadId() == g_gameThread && BlockGuestMissionStart(obj, fn, parms))
+        return;
     g.processEvent(obj, fn, parms);
     if (g_ready && research::AnimMirroring() && GetCurrentThreadId() == g_gameThread)
         research::AnimMirrorEventDone(obj, fn);
@@ -7126,6 +7782,7 @@ Config LoadConfig(const std::wstring& ini) {
     c.playerName = IniString(ini, L"PlayerName", c.playerName.c_str());
     c.discovery = GetPrivateProfileIntW(L"Coop", L"Discovery", 0, ini.c_str()) != 0;
     c.missionDiscovery = GetPrivateProfileIntW(L"Coop", L"MissionDiscovery", 0, ini.c_str()) != 0;
+    c.missionDiscoveryTokens = IniString(ini, L"MissionDiscoveryTokens", "");
     c.missionObjectiveSync = GetPrivateProfileIntW(L"Coop", L"MissionObjectiveSync", 1, ini.c_str()) != 0;
     c.menuDiscovery = GetPrivateProfileIntW(L"Coop", L"MenuDiscovery", 0, ini.c_str()) != 0;
     c.hostSave = GetPrivateProfileIntW(L"Coop", L"HostSave", 1, ini.c_str()) != 0;
@@ -7151,6 +7808,7 @@ Config LoadConfig(const std::wstring& ini) {
     c.steamPumpCallbacks = GetPrivateProfileIntW(L"Coop", L"SteamPumpCallbacks", 0, ini.c_str()) != 0;
     c.steamApp = IniString(ini, L"SteamApp", c.steamApp.c_str());
     c.freeRoam = GetPrivateProfileIntW(L"Coop", L"FreeRoam", 0, ini.c_str()) != 0;
+    c.followTravel = GetPrivateProfileIntW(L"Coop", L"FollowTravel", 1, ini.c_str()) != 0;
     return c;
 }
 

@@ -32,7 +32,8 @@ enum StateFlags : uint16_t {
 
 // StatePacket.extra (v14): flags beyond the full 16-bit field.
 enum ExtraFlags : uint8_t {
-    kLeaving = 1 << 0, // goodbye: the sender is ending or leaving the session; flags must be 0 and nothing else applies
+    kLeaving = 1 << 0,    // goodbye: the sender is ending or leaving the session; flags must be 0 and nothing else applies
+    kFlashlight = 1 << 1, // the sender's flashlight is on
 };
 
 struct SessionOptions {
@@ -109,8 +110,8 @@ inline bool DecodeState(const char* data, int len, StatePacket& out) {
         (out.flags & ~(kHasPawn | kInVehicle | kHasBike | kPassenger | kFriendlyFire |
                        kAcceptPassengers | kAlive | kSyncBikes | kWorldState | kSyncEnemies | kSeparated | kMenuPause |
                        kHostSave | kObjectiveSync | kFreeRoam | kPawnEnemies))) return false;
-    if (out.extra & ~kLeaving) return false;
-    if ((out.extra & kLeaving) && out.flags != 0) return false;
+    if (out.extra & ~(kLeaving | kFlashlight)) return false;
+    if ((out.extra & kLeaving) && (out.flags != 0 || out.extra != kLeaving)) return false;
     const float values[] = {out.pos[0], out.pos[1], out.pos[2], out.yaw, out.pitch,
                             out.vel[0], out.vel[1], out.vel[2], out.bikePos[0], out.bikePos[1], out.bikePos[2],
                             out.bikeRotation[0], out.bikeRotation[1], out.bikeRotation[2], out.damage, out.health,

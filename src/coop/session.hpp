@@ -144,7 +144,7 @@ struct View {
     bool host = true;           // this player owns the session (false while joining someone)
     bool busy = false;          // a Steam lobby create or join is in flight
     bool searching = false;     // a public lobby search is in flight
-    bool canHost = true;        // false while the guest save sandbox is active (until restart)
+    bool canHost = true;        // false while the guest save sandbox is active (until the title menu)
     bool startReady = true;     // guest: the host's save is installed (or the host shares no save)
     Visibility visibility = Visibility::Friends;
     bool connected = false;
@@ -210,8 +210,8 @@ inline std::string GuestEndText(GuestEnd end, const std::string& host, bool sand
     if (!sandboxed) return text;
     if (inGame)
         return text + " Nothing you do on this copy of their save is kept. Returning to the main menu in " +
-               std::to_string(static_cast<int>(kReturnToTitleSeconds)) + " s; restart the game to play your own save.";
-    return text + " Restart the game to play your own save.";
+               std::to_string(static_cast<int>(kReturnToTitleSeconds)) + " s, where your own save is available again.";
+    return text + " Your own save is available again in a moment.";
 }
 
 // JOIN GAME lists a friend's lobby only when that friend owns it and it has a free slot, from the lobby
@@ -323,7 +323,7 @@ inline std::string SessionStatus(Page page, const View& v) {
     default: break;
     }
     if (!v.steamAvailable) return "Steam unavailable - LAN only";
-    if (!v.canHost) return "Restart the game to play your own save";
+    if (!v.canHost) return "Return to the main menu to play your own save";
     if (!v.inGame) return "Load your game to host, or join a friend";
     return "Starting your session...";
 }

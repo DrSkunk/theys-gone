@@ -52,9 +52,17 @@ COMMANDS = (
     "spawn-horde",
     "wake-horde",
     "close-tutorial",
+    "snapshot",
+    "leave-session",
+    "host-lan",
+    "join-lan",
+    "teleport",
+    "main-menu",
+    "save-probe",
+    "fast-travel",
 )
-ARG_COMMANDS = ("mission-act", "stream-focus", "move-by", "level-probe", "spawn-actor", "asset-refs", "spawn-horde")
-OPTIONAL_ARG_COMMANDS = ("anim-mirror-pawn", "wake-horde")
+ARG_COMMANDS = ("mission-act", "stream-focus", "move-by", "level-probe", "spawn-actor", "asset-refs", "spawn-horde", "join-lan")
+OPTIONAL_ARG_COMMANDS = ("anim-mirror-pawn", "wake-horde", "fast-travel")
 ARG_LIMIT = 240
 
 

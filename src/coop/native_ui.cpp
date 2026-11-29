@@ -310,6 +310,7 @@ void MainInject() {
 }
 
 bool g_titleSavesChanged = false;
+bool g_titleHold = false;
 
 std::string MainRowsText(const TArrayRaw* names) {
     std::string labels;
@@ -329,27 +330,26 @@ bool IsContinueLabel(const std::string& label) {
 }
 
 // WaitForInput is the menu's own "press any key" step: it builds MenuOptionNames_Text from the game's
-// labels and keeps CONTINUE / LOAD GAME only when HasAnySaves. A host save adopted under an already built
-// menu therefore needs that step again (forced) before the CO-OP row is re-added.
+// labels and keeps CONTINUE / LOAD GAME only when HasAnySaves. When the visible SaveGames folder changes
+// under an already built menu (a host save adopted, or the sandbox released back to the player's own
+// saves) the rows are stale, so that step runs again (forced) before the CO-OP row is re-added.
 void MainRebuildForSaves() {
     auto names = MainNames();
     if (!names || !names->data || names->num <= 0 || names->num > names->max) return;
     g_titleSavesChanged = false;
     FText24 first;
     std::memcpy(&first, names->data, sizeof first);
-    if (IsContinueLabel(TextString(first))) return;
+    bool shown = IsContinueLabel(TextString(first));
     Call(g_main.widget, "RecheckSaves").invoke();
     Call anySaves(g_main.widget, "HasAnySaves");
-    if (!anySaves.invoke() || !anySaves.get<bool>("Value")) {
-        Log("native ui: adopted save not visible to the title menu; rows unchanged");
-        return;
-    }
+    bool any = anySaves.invoke() && anySaves.get<bool>("Value");
+    if (shown == any) return;
     if (!Call(g_main.widget, "WaitForInput").set("bForced", true).invoke()) {
         Log("native ui: cannot rebuild the title menu rows");
         return;
     }
     names = MainNames();
-    Log("native ui: rebuilt the title menu for the adopted save: %s", names ? MainRowsText(names).c_str() : "?");
+    Log("native ui: rebuilt the title menu for the current saves: %s", names ? MainRowsText(names).c_str() : "?");
     g_main.coopRow = -1;
     g_main.coopText = nullptr;
     g_main.loggedLabels = false;
@@ -588,6 +588,10 @@ bool MainBefore(UObject* fn) {
         (info.kind == MainEvent::Row && info.row.clicked && info.row.row == g_main.coopRow)) {
         if (info.kind == MainEvent::Row) MainSetCursor(g_main.coopRow);
         MainOpen();
+        return true;
+    }
+    if (g_titleHold && (info.kind == MainEvent::Confirm || (info.kind == MainEvent::Row && info.row.clicked))) {
+        Log("native ui: title selection held until the save sandbox is released");
         return true;
     }
     return false;
@@ -1291,8 +1295,14 @@ bool MenuOpen() {
     return g_main.open || g_pause.open;
 }
 
+bool TitleMenuShown() { return IsLive(g_main.widget) && MainPageActive(); }
+
 void TitleSavesChanged() {
     g_titleSavesChanged = true;
+}
+
+void HoldTitleMenu(bool hold) {
+    g_titleHold = hold;
 }
 
 bool Notify(const std::string& title, const std::string& body) {

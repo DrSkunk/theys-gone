@@ -75,6 +75,9 @@ inline bool NeedsCopyOnWrite(uint32_t disposition) {
     return disposition == kOpenExisting || disposition == kOpenAlways;
 }
 
+// How long a former guest stays on the title menu before its sandbox is released.
+inline constexpr double kSandboxReleaseSeconds = 3;
+
 // A guest in a session that shares the host's save needs an active sandbox; without one the session's
 // progress would be written into the guest's real saves, so the guest must leave.
 inline bool GuestMustLeaveUnprotected(bool hostSave, bool guest, bool sandboxActive) {

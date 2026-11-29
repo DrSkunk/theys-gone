@@ -27,8 +27,9 @@ OBJECTIVE_SYNC = 1 << 13
 FREE_ROAM = 1 << 14
 PAWN_ENEMIES = 1 << 15  # [Research] PawnEnemies on the sender
 LEAVING = 1  # StatePacket.extra: goodbye; the sender ends or leaves the session
+FLASHLIGHT = 2  # StatePacket.extra: the sender's flashlight is on
 STORY_MAGIC = 0x54534D44
-STORY_VERSION = 3
+STORY_VERSION = 4
 STORY_FORMAT = '<IHBBIIIIHHI'
 STORY_SIZE = struct.calcsize(STORY_FORMAT)
 OBJECTIVE_PROGRESS_MAGIC = 0x424F4D44
@@ -352,7 +353,8 @@ def decode(data):
     damage, bx, by, bz, bp, byaw, br = values[20:27]
     jacket, trousers, cap_color, cap, attack_kind, health, actions, weapon_type, shot_sequence = values[27:36]
     world_time_of_day, world_relative_time, world_weather, world_transition_rate, story_mission, extra = values[36:]
-    if magic != MAGIC or version != VERSION or flags & ~0xFFFF or extra & ~LEAVING or (extra & LEAVING and flags):
+    if magic != MAGIC or version != VERSION or flags & ~0xFFFF or extra & ~(LEAVING | FLASHLIGHT) or (
+            extra & LEAVING and (flags or extra != LEAVING)):
         return None
     if any(not math.isfinite(v) or abs(v) > 1e8 for v in (x, y, z, yaw, pitch, vx, vy, vz, damage,
                                                         bx, by, bz, bp, byaw, br, health,

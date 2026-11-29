@@ -146,6 +146,41 @@ inline bool ParseBundle(const std::vector<uint8_t>& bundle, std::vector<File>& r
     return true;
 }
 
+// Host snapshot policy. A story mission saves as it starts, and a guest that loads that save starts the
+// mission's script on its own (a black fade, a local copy of the mission). While the host plays a story
+// mission it therefore keeps serving the snapshot it built in the open world, and publishes that snapshot's
+// progress so the guest verifies against it and catches up at the host's first save after the mission.
+constexpr double kSnapshotReuseSeconds = 30;
+constexpr double kPrebuildSettleSeconds = 3;
+
+struct SnapshotState {
+    bool have = false;
+    bool freeRoam = false; // built while the host was in the open world
+    bool stale = false;    // the host saved since it was built
+    double age = 0;
+};
+
+enum class Serve { offer, build, wait };
+
+inline Serve HostServe(const SnapshotState& snapshot, bool inMission, bool building) {
+    if (snapshot.have && inMission && snapshot.freeRoam) return Serve::offer;
+    if (snapshot.have && !snapshot.stale && snapshot.age <= kSnapshotReuseSeconds) return Serve::offer;
+    return building ? Serve::wait : Serve::build;
+}
+
+// Build a fresh open-world snapshot ahead of any request, so one exists when a story mission starts.
+inline bool HostPrebuild(const SnapshotState& snapshot, bool share, bool inGameplay, bool loading, bool inMission,
+                         bool building, double settledSeconds) {
+    return share && inGameplay && !loading && !inMission && !building &&
+           (!snapshot.have || !snapshot.freeRoam || snapshot.stale) && settledSeconds >= kPrebuildSettleSeconds;
+}
+
+// The saved progress the host announces; 0 means unknown, so the guest loads without verifying it.
+inline uint32_t PublishedSignature(const SnapshotState& snapshot, uint32_t snapshotSignature, uint32_t savedSignature,
+                                   bool inMission) {
+    return snapshot.have && snapshot.freeRoam && inMission ? snapshotSignature : savedSignature;
+}
+
 inline bool DecodeHeader(const char* data, int size, Header& out) {
     if (size < static_cast<int>(sizeof(Header))) return false;
     std::memcpy(&out, data, sizeof out);

@@ -131,7 +131,9 @@ template <typename T> bool GetStructField(UObject* obj, const char* name,
         ReadStructFields(reinterpret_cast<uint8_t*>(obj) + offset, size, fields, &out, sizeof(T));
 }
 
+// Callers often hold actor pointers across frames; a pawn the engine has since destroyed must read as absent.
 template <typename T> bool GetProp(UObject* obj, const char* name, T& out) {
+    if (!IsLive(obj)) return false;
     UObject* p = FindChild(obj->cls, name);
     if (!p) return false;
     std::memcpy(&out, reinterpret_cast<uint8_t*>(obj) + PropertyOffset(p), sizeof(T));

@@ -11,8 +11,39 @@ enum class DebugCommand {
     traceOn, traceOff, rideTest, reloadSave, storyProbe, storyDiverge, hitEnemy, netProbe, netListen, netConnect, netPossess, netTakeover,
     netDiag, netAuto, netNudge, netInput, netWalk, missionWatchOn, missionWatchOff, missionState, missionAct,
     streamFocus, streamProbe, moveBy, minimapProbe, lookCompanion, levelProbe, materialProbe, vehicleProbe, spawnActor, timeProbe,
-    animMirrorOn, animMirrorBare, animMirrorNodes, animMirrorPawn, animMirrorOff, assetRefs, crowdProbe, spawnTypes, spawnHorde, wakeHorde, closeTutorial
+    animMirrorOn, animMirrorBare, animMirrorNodes, animMirrorPawn, animMirrorOff, assetRefs, crowdProbe, spawnTypes, spawnHorde, wakeHorde, closeTutorial, snapshot,
+    leaveSession, hostLan, joinLan, teleport, mainMenu, saveProbe, fastTravel
 };
+
+// "a.b.c.d:port" -> IPv4 in network byte order and a host-order port.
+inline bool ParseLanAddress(std::string_view text, uint32_t& address, uint16_t& port) {
+    uint32_t octets[4]{}, value = 0;
+    size_t part = 0, digits = 0;
+    for (size_t i = 0; i <= text.size(); ++i) {
+        char c = i < text.size() ? text[i] : '\0';
+        if (c >= '0' && c <= '9') {
+            value = value * 10 + static_cast<uint32_t>(c - '0');
+            if (++digits > 5) return false;
+            continue;
+        }
+        if (!digits) return false;
+        if (part < 4) {
+            if (value > 255 || digits > 3) return false;
+            octets[part++] = value;
+            if (part < 4 ? c != '.' : c != ':') return false;
+        } else {
+            if (c != '\0' || value == 0 || value > 65535 || part != 4) return false;
+            port = static_cast<uint16_t>(value);
+            ++part;
+        }
+        value = 0;
+        digits = 0;
+    }
+    if (part != 5) return false;
+    auto bytes = reinterpret_cast<uint8_t*>(&address);
+    for (int i = 0; i < 4; ++i) bytes[i] = static_cast<uint8_t>(octets[i]);
+    return true;
+}
 
 inline DebugCommand ParseDebugCommand(std::string_view text) {
     if (text == "inspect") return DebugCommand::inspect;
@@ -58,6 +89,7 @@ inline DebugCommand ParseDebugCommand(std::string_view text) {
     if (text == "stream-focus") return DebugCommand::streamFocus;
     if (text == "stream-probe") return DebugCommand::streamProbe;
     if (text == "move-by") return DebugCommand::moveBy;
+    if (text == "fast-travel") return DebugCommand::fastTravel;
     if (text == "minimap-probe") return DebugCommand::minimapProbe;
     if (text == "look-companion") return DebugCommand::lookCompanion;
     if (text == "level-probe") return DebugCommand::levelProbe;
@@ -76,6 +108,13 @@ inline DebugCommand ParseDebugCommand(std::string_view text) {
     if (text == "spawn-horde") return DebugCommand::spawnHorde;
     if (text == "wake-horde") return DebugCommand::wakeHorde;
     if (text == "close-tutorial") return DebugCommand::closeTutorial;
+    if (text == "snapshot") return DebugCommand::snapshot;
+    if (text == "leave-session") return DebugCommand::leaveSession;
+    if (text == "host-lan") return DebugCommand::hostLan;
+    if (text == "join-lan") return DebugCommand::joinLan;
+    if (text == "teleport") return DebugCommand::teleport;
+    if (text == "main-menu") return DebugCommand::mainMenu;
+    if (text == "save-probe") return DebugCommand::saveProbe;
     return DebugCommand::unknown;
 }
 

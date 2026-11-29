@@ -30,8 +30,12 @@ std::vector<Command> TakeCommands();
 // The page the open CO-OP menu shows (Root when closed).
 session::Page CurrentPage();
 bool MenuOpen();
+// The title menu's main page is showing (no world is in play).
+bool TitleMenuShown();
 // A host save was adopted: an already built title menu gets the game's CONTINUE / LOAD GAME rows back.
 void TitleSavesChanged();
+// While held, the title menu ignores every row but CO-OP (a former guest's sandbox is about to release).
+void HoldTitleMenu(bool hold);
 // Shows a native HUD notification; false when no HUD is available (title menu, loading).
 bool Notify(const std::string& title, const std::string& body);
 // A centred HUD caption above the native interact prompt; empty hides it.

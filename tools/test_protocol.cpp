@@ -18,6 +18,7 @@
 #include "../src/coop/streaming.hpp"
 #include "../src/coop/region_cache.hpp"
 #include "../src/coop/menu_time.hpp"
+#include "../src/coop/regroup.hpp"
 
 #include <cassert>
 #include <cstring>
@@ -865,6 +866,21 @@ void TestStory() {
     assert(coop::StoryResyncMatches(state1Sig.hash, state1Sig));
     assert(!coop::StoryResyncMatches(state0Sig.hash, state1Sig));
     assert(!coop::StoryResyncMatches(state1Sig.hash, coop::StorySignature{}));
+    // Walking into an ambush or encounter zone activates it; only finishing it is progress.
+    coop::StoryHasher idle, entered, finished;
+    idle.Add("CA_AZ_03-JobData", false, 1, 0);
+    entered.Add("CA_AZ_03-JobData", false, 0x82, 2);
+    entered.AddObjectiveState("CA_AZ_03-JobData", "CA_AZ_03_0A", 1, 1);
+    finished.Add("CA_AZ_03-JobData", true, 4, 2);
+    assert(idle.Finish(2).hash == entered.Finish(2).hash);
+    coop::StoryHasher idleAgain;
+    idleAgain.Add("CA_AZ_03-JobData", false, 1, 0);
+    assert(idleAgain.Finish(2).hash != finished.Finish(2).hash);
+    for (auto name : {"BZ_NJ_01-JobData", "IZ_CrazyWillies-JobData", "NERO_Cascade_HorseLake-JobData",
+                      "HordeB045-JobData", "BE_AZ_01-JobData"})
+        assert(coop::IsWorldActivityJob(name));
+    for (auto name : {"IND-JobData", "PBC2-JobData", "CC_CJ_BJ_01-JobData", "WI_SR_01-JobData"})
+        assert(!coop::IsWorldActivityJob(name));
 
     auto packet = coop::EncodeStory(77, sc, sa.hash, 4, 8);
     coop::StoryPacket decoded;
@@ -1105,6 +1121,31 @@ void TestSaveSync() {
     header = MakeHeader(static_cast<Type>(9), 1, 5);
     assert(!DecodeHeader(reinterpret_cast<const char*>(&header), sizeof header, decoded));
     assert(!DecodeHeader(reinterpret_cast<const char*>(&header), sizeof header - 1, decoded));
+
+    // During a story mission the host keeps serving and announcing its open-world snapshot, even after the
+    // mission-start save made it stale; without one it shares the mission save.
+    SnapshotState openWorld{true, true, true, 500};
+    assert(HostServe(openWorld, true, false) == Serve::offer);
+    assert(HostServe(openWorld, false, false) == Serve::build);
+    assert(HostServe(openWorld, false, true) == Serve::wait);
+    assert(PublishedSignature(openWorld, 0x1111, 0x2222, true) == 0x1111);
+    assert(PublishedSignature(openWorld, 0x1111, 0x2222, false) == 0x2222);
+    SnapshotState missionSave{true, false, false, 5};
+    assert(HostServe(missionSave, true, false) == Serve::offer);
+    assert(HostServe({true, false, false, 60}, true, false) == Serve::build);
+    assert(PublishedSignature(missionSave, 0x1111, 0x2222, true) == 0x2222);
+    assert(HostServe({}, true, false) == Serve::build);
+
+    // Prebuilt in the open world only, once the save has settled, and again after each save there.
+    assert(HostPrebuild({}, true, true, false, false, false, 5));
+    assert(!HostPrebuild({}, true, true, false, false, false, 1));
+    assert(!HostPrebuild({}, true, true, false, true, false, 5));
+    assert(!HostPrebuild({}, true, true, true, false, false, 5));
+    assert(!HostPrebuild({}, false, true, false, false, false, 5));
+    assert(!HostPrebuild({}, true, true, false, false, true, 5));
+    assert(!HostPrebuild({true, true, false, 900}, true, true, false, false, false, 900));
+    assert(HostPrebuild({true, true, true, 900}, true, true, false, false, false, 5));
+    assert(HostPrebuild(missionSave, true, true, false, false, false, 5));
     std::puts("save sync ok");
 }
 
@@ -1152,12 +1193,12 @@ void TestSession() {
     // In gameplay before the own lobby exists.
     view.inGame = true;
     assert(SessionStatus(Page::Root, view) == "Starting your session...");
-    // After playing on a host's save: no hosting until restart, on the title menu as well.
+    // While the guest save sandbox is still active after playing on a host's save: no hosting.
     view.canHost = false;
-    assert(SessionStatus(Page::Root, view) == "Restart the game to play your own save");
+    assert(SessionStatus(Page::Root, view) == "Return to the main menu to play your own save");
     assert(actions(BuildRows(Page::Root, view)) == (std::vector<A>{A::BrowseJoin, A::OpenSettings, A::Back}));
     view.inGame = false;
-    assert(SessionStatus(Page::Root, view) == "Restart the game to play your own save");
+    assert(SessionStatus(Page::Root, view) == "Return to the main menu to play your own save");
     view.inGame = true;
     view.canHost = true;
     // Own lobby, nobody joined: invite, join someone else, or change who can join. Nothing to end.
@@ -1264,9 +1305,9 @@ void TestSession() {
     assert(GuestEndText(GuestEnd::HostEnded, "Boozer", false, true) == "Boozer ended the session.");
     assert(GuestEndText(GuestEnd::HostEnded, "Boozer", true, true) ==
            "Boozer ended the session. Nothing you do on this copy of their save is kept. Returning to the main menu "
-           "in 10 s; restart the game to play your own save.");
+           "in 10 s, where your own save is available again.");
     assert(GuestEndText(GuestEnd::Left, "", true, false) ==
-           "You left the host's session. Restart the game to play your own save.");
+           "You left the host's session. Your own save is available again in a moment.");
     assert(GuestEndText(GuestEnd::HostGone, "", false, true) == "The host stopped responding; the session has ended.");
     assert(GuestEndText(GuestEnd::Unreachable, "Boozer", false, false) == "Couldn't reach Boozer.");
     assert(GuestEndText(GuestEnd::None, "Boozer", true, true).empty());
@@ -1556,7 +1597,52 @@ void TestWheelTimePolicy() {
     }
 }
 
+void TestRegroup() {
+    using namespace coop::regroup;
+    using Step = Tracker::Step;
+    Tracker t;
+    Point home{0, 0, 0}, camp{500000, 0, 1000}, guest{100, 0, 0};
+    // Riding fast is not a jump.
+    for (int i = 0; i <= 20; ++i) t.Observe({i * 3000.f, 0, 0}, true, true, i * 0.05);
+    assert(!t.Pending());
+    t.Reset();
+    t.Observe(home, true, true, 0);
+    t.Observe(camp, true, true, 1);
+    assert(t.Pending() && t.Poll(guest, 1.5) == Step::wait);
+    t.Observe({camp.x + 300, camp.y, camp.z}, true, true, 2);
+    assert(t.Poll(guest, 2.6) == Step::follow && !t.Pending());
+    assert(t.From().x == home.x && t.Poll(guest, 3) == Step::none);
+    // A guest roaming far from where the host left stays where it is.
+    t.Observe(home, true, true, 4);
+    assert(t.Poll({camp.x, camp.y + kWith + 1000, camp.z}, 6) == Step::apart);
+    // A guest that already travelled there stays put.
+    t.Observe(camp, true, true, 10);
+    assert(t.Poll({camp.x + 2000, camp.y, camp.z}, 12) == Step::together);
+    // A second jump during the settle restarts it toward the newest destination.
+    t.Observe(home, true, true, 20);
+    t.Observe({0, 300000, 0}, true, true, 21);
+    assert(t.Poll({camp.x, camp.y, camp.z}, 21.6) == Step::wait && t.Poll({camp.x, camp.y, camp.z}, 22.6) == Step::follow);
+    assert(t.From().x == camp.x && t.Target().y == 300000);
+    // Respawning after a death is not followed; the guest stays in its fight.
+    t.Observe(home, true, false, 30);
+    t.Observe(camp, true, true, 40);
+    assert(!t.Pending() && t.Respawns() == 1);
+    t.Observe(home, true, true, 80);
+    assert(t.Pending());
+    // Dying before the settle cancels the follow, and one that could not start in time expires.
+    t.Observe(home, true, false, 81);
+    assert(!t.Pending());
+    t.Observe(camp, true, true, 200);
+    assert(t.Poll(guest, 200 + kExpire + 1) == Step::expired && !t.Pending());
+    // Losing the pawn (loading, title) forgets the old position, so the reappearance is not a jump.
+    t.Observe(home, false, false, 300);
+    t.Observe(camp, true, true, 301);
+    assert(!t.Pending());
+    std::puts("regroup ok");
+}
+
 int main() {
+    TestRegroup();
     TestWheelTimePolicy();
     TestReadableRegionCache();
     TestStreamingMerge();
@@ -1606,6 +1692,7 @@ int main() {
     assert(coop::ParseDebugCommand("story-diverge") == DebugCommand::storyDiverge);
     assert(coop::ParseDebugCommand("stream-focus") == DebugCommand::streamFocus);
     assert(coop::ParseDebugCommand("move-by") == DebugCommand::moveBy);
+    assert(coop::ParseDebugCommand("fast-travel") == DebugCommand::fastTravel);
     assert(coop::ParseDebugCommand("stream-probe") == DebugCommand::streamProbe);
     assert(coop::ParseDebugCommand("hit-enemy") == DebugCommand::hitEnemy);
     assert(coop::ParseDebugCommand("net-probe") == DebugCommand::netProbe);
@@ -1639,6 +1726,21 @@ int main() {
     assert(coop::ParseDebugCommand("spawn-horde") == DebugCommand::spawnHorde);
     assert(coop::ParseDebugCommand("wake-horde") == DebugCommand::wakeHorde);
     assert(coop::ParseDebugCommand("close-tutorial") == DebugCommand::closeTutorial);
+    assert(coop::ParseDebugCommand("snapshot") == DebugCommand::snapshot);
+    assert(coop::ParseDebugCommand("join-lan") == DebugCommand::joinLan);
+    assert(coop::ParseDebugCommand("teleport") == DebugCommand::teleport);
+    assert(coop::ParseDebugCommand("main-menu") == DebugCommand::mainMenu);
+    assert(coop::ParseDebugCommand("save-probe") == DebugCommand::saveProbe);
+    {
+        uint32_t address = 0;
+        uint16_t port = 0;
+        assert(coop::ParseLanAddress("127.0.0.1:27777", address, port) && port == 27777);
+        auto bytes = reinterpret_cast<const uint8_t*>(&address);
+        assert(bytes[0] == 127 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 1);
+        for (auto bad : {"", "127.0.0.1", "127.0.0.1:", "127.0.0:1", "256.0.0.1:1", "1.2.3.4:0", "1.2.3.4:65536",
+                         "1.2.3.4:5:6", "1.2.3.4.5:6", "a.b.c.d:1", "1..3.4:5", "0001.2.3.4:5"})
+            assert(!coop::ParseLanAddress(bad, address, port));
+    }
     assert(coop::ParseDebugCommand("mission-act") == DebugCommand::missionAct);
     assert(coop::ParseDebugCommand("mission-act x") == DebugCommand::unknown);
     coop::DebugRequestGate gate;
@@ -1724,10 +1826,14 @@ int main() {
     auto savedFlags = packet.flags;
     packet.flags = 0;
     assert(coop::DecodeState(data, sizeof packet, decoded) && decoded.extra == coop::kLeaving);
-    packet.extra = 1 << 1;
+    packet.extra = coop::kLeaving | coop::kFlashlight;
     assert(!coop::DecodeState(data, sizeof packet, decoded));
-    packet.extra = 0;
+    packet.extra = 1 << 2;
+    assert(!coop::DecodeState(data, sizeof packet, decoded));
     packet.flags = savedFlags;
+    packet.extra = coop::kFlashlight;
+    assert(coop::DecodeState(data, sizeof packet, decoded) && decoded.extra == coop::kFlashlight);
+    packet.extra = 0;
     // The guest follows the host's session options; objective sync only rides on a shared host save.
     using coop::HostOptionFlags, coop::HostOptions;
     assert(HostOptionFlags({true, true, false}) == (coop::kHostSave | coop::kObjectiveSync));

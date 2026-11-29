@@ -27,5 +27,11 @@ bool SaveGuardAdopt(const std::vector<AdoptedFile>& files, std::string& error);
 bool SaveGuardAdopted();
 bool SaveGuardPinned();
 void SaveGuardLoaded();
+// Back to passthrough once the guest has left every session and is on the title menu, where nothing of
+// the host's world can still be saved: the player's own saves load and save normally again. The sandbox
+// files stay until the next SaveGuardEnable() wipes them.
+void SaveGuardRelease();
+// Logs the next `calls` hooked file operations, for diagnosing what the game reads.
+void SaveGuardTrace(int calls);
 
 } // namespace coop

@@ -32,4 +32,14 @@ void Log(const char* fmt, ...) {
     LeaveCriticalSection(&g_lock);
 }
 
+// For process exit: other threads are already gone, and one of them may have held the lock.
+void LogIfFree(const char* text) {
+    if (!g_file || !TryEnterCriticalSection(&g_lock)) return;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    std::fprintf(g_file, "[%02d:%02d:%02d.%03d] %s\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, text);
+    std::fflush(g_file);
+    LeaveCriticalSection(&g_lock);
+}
+
 } // namespace coop
