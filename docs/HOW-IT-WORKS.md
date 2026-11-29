@@ -274,14 +274,14 @@ Steamworks SDK code is bundled or linked:
   If the original owner leaves, the session ends instead of adopting Steam's
   replacement owner. In LAN mode, the player who chose Host is the host.
 
-### 4.2 State packet (protocol v14)
+### 4.2 State packet (protocol v15)
 
 [`protocol.hpp`](../src/coop/protocol.hpp) defines a fixed 146-byte
 little-endian packet, sent at 30 Hz:
 
 | Field | Type | Notes |
 |---|---|---|
-| magic, version | u32, u16 | `"DGCO"`, 13 |
+| magic, version | u32, u16 | `"DGCO"`, 15 |
 | flags | u16 | HasPawn, InVehicle, HasBike, Passenger, FriendlyFire, AcceptPassengers, Alive, SyncBikes, WorldState, SyncEnemies, Separated (host only: free roam split enemy ownership by region), MenuPause (sender's native pause/map/inventory menu is open), HostSave, ObjectiveSync, FreeRoam (host only: the session options; the guest follows them and ignores its own values), PawnEnemies (sender runs `[Research] PawnEnemies`; enemies use pawn stand-ins only when both set it) |
 | seq, timeMs | u32 each | wrapping sequence; sender's frame clock |
 | pos[3], yaw, pitch, vel[3] | f32 | finite, within ±1e8 |
@@ -292,9 +292,9 @@ little-endian packet, sent at 30 Hz:
 | jacket, trousers, capColor, cap | u8 each | |
 | health | f32 | |
 | actions, weaponType, shotSequence | u8, u8, u32 | aiming/crouch/reload, weapon category, shots |
-| worldTimeOfDay, worldRelativeTime, worldWeather, worldTransitionRate | f32, f32, u8, u8 | host world state |
+| worldTimeOfDay, worldRelativeTime, worldWeather, worldTransitionRate | f32, f32, u8, u8 | host world state; a sleeping guest sends its own time of day here (extra Sleeping) |
 | storyMission | u8 | `MissionID` of the story mission the sender's game runs, 0 for none |
-| extra | u8 | Leaving (goodbye: set with no other flags, sent three times when the sender ends or leaves the session) |
+| extra | u8 | Leaving (goodbye: set with no other flags, sent three times when the sender ends or leaves the session), Flashlight (the sender's flashlight is on), Sleeping (guest only: its bed is fast-forwarding its clock; never with WorldState) |
 
 Decoding rejects a packet with the wrong size, magic, version or flags, or
 with non-finite or out-of-range values. Each frame processes at most 64
@@ -513,8 +513,21 @@ uses the mission's sky preset (`TempDefaultWeather`) instead of the host's
   transition is in progress;
 - keeps following the host during the host's missions, which run only on the
   host, but pauses while either game plays a cinematic or the joining
-  player's own game runs a mission script;
+  player's own game runs a mission script; during the host's cinematics it
+  keeps its current sky instead of returning to its own time;
 - restores its captured values on disconnect or a world change.
+
+Sleep passes time for both players. A bed or bedroll fast-forwards the
+sleeper's clock to the next dawn or dusk at about 1.2 game hours per second.
+When the host sleeps, the joining player's clock follows through the normal
+time sync. When the joining player sleeps (`BendPlayerController.IsSleeping`,
+or its clock running more than 0.2 game hours per second ahead), it stops
+applying the host's time for the sleep plus 2 s and sends its own clock with
+the Sleeping flag. The host moves its clock forward to that time with
+`SetWorldTimeOfDay` (`CanAdvanceDay` when it passes midnight), unless the
+host's game runs a mission or cinematic; then both players get a notice and
+the joining player returns to the host's time when it wakes. The pure rules
+are in [`sleep.hpp`](../src/coop/sleep.hpp).
 
 None of this writes save data.
 
@@ -631,7 +644,8 @@ Combat crosses over in both directions:
   The hit (`DMEH`) is applied on the host with `ApplyDamage` to the real enemy.
 - **Host enemies to joining player.** Host AI only fights pawns. The host
   spawns an invisible, AI-less swarmer with the player's faction that follows
-  the joining player's avatar, and makes nearby enemies aware of it. Freaker
+  the joining player's avatar, and makes nearby enemies aware of it (only
+  those not already targeting it; repeating that stopped their attacks). Freaker
   hit tests only damage the real player, so the host watches each enemy's
   `MeleeArmed` animation notify: a swing at the stand-in within reach becomes
   a strike (`DMPX`) applied on the joining player's PC. The damage per enemy

@@ -14,6 +14,7 @@
 ```sh
 poetry install
 make test     # C++ protocol/motion/combat tests + Python unit tests
+make mutation # each save/story/mission rule disabled in turn; the tests must fail
 make build    # package/TheysGone.asi + branding pak
 make dist     # dist/TheysGone-<version>.zip + .sha256
 ```
@@ -78,7 +79,7 @@ stopping at the cheapest level that proves the change:
 
 | Level | Use for | How |
 |---|---|---|
-| Unit test | Pure rules: packets, policies, ownership, story and save decisions | Put the rule in a header such as `story.hpp` or `save_policy.hpp` and test it in `tools/test_protocol.cpp`; `make test` |
+| Unit test | Pure rules: packets, policies, ownership, story and save decisions | Put the rule in a header such as `story.hpp` or `save_policy.hpp` and test it in `tools/test_protocol.cpp`; `make test`. For a save, story or mission rule, add an `if (COOP_MUTANT_IS(n))` twin that disables it (`mutation.hpp`) and run `make mutation` |
 | Simulated partner | Packet flow and session handling against one real game | [`fake_peer.py`](#simulated-partner) |
 | Paired lab | Gameplay with two real games on one Linux PC (LAN UDP only) | [Headless test lab](#headless-test-lab) |
 | Two PCs | Steam transport, real network timing and anything the roadmap marks as two-PC | [`tools/twopc/`](#two-pc-test-tooling) on dedicated test PCs: backup, install, launch, keys, screenshots, logs, restore |
@@ -242,7 +243,7 @@ never read from disk.
 | `Discovery`, `MissionDiscovery`, `MenuDiscovery` | `0` | Read-only reverse-engineering logs |
 | `MissionDiscoveryTokens` | empty | Extra comma-separated name fragments for `MissionDiscovery` to trace (for example `Boundary,OutOfBounds`); the trace stops after 512 unique signatures |
 
-"Host decides" options travel in the host's state packets (protocol v14
+"Host decides" options travel in the host's state packets (protocol v15
 flags `kHostSave`, `kObjectiveSync`, `kFreeRoam`); a guest ignores its own
 values for them. `[Research]` keys are listed under the native-replication
 experiments below.
@@ -325,10 +326,11 @@ poetry run python tools/debug_control.py --game-dir "/path/to/BendGame/Binaries/
 | `stream-focus` | Free roam: with `--arg "<east m> <north m>"`, add a debug second streaming focus at that offset from the local pawn (more than 150 m away); `--arg off` clears it. Needs `FreeRoam=1` at launch and the streaming hook installed |
 | `stream-probe` | Free roam: log the separation state, the second focus, the last tile-merge counts, loaded levels, ground at the focus and AI within 150 m of it |
 | `fast-travel` | Log every fast-travel location with its availability, distance and the player and bike spots; `--arg <name part>` fast travels to the first location whose name contains it, through the game's own `RequestFastTravel` (no map menu, no fuel check). A guest with `FollowTravel=1` follows |
+| `interact` | With `--arg <name part>`, find the nearest live interaction (a `BendBasicInteract`, such as `BP_Interact_Sleep_NERO_C`) whose name contains it and log its distance and state. If it is more than 2.5 m away, teleport beside it and ask you to run the command again; otherwise trigger it through `OnInputSucceeded`, as if you held the prompt |
 | `move-by` | Free roam: teleport the local pawn by `--arg "<east m> <north m>"` (each within 20 km) and hold it until a capsule sweep finds ground (30 s limit). Debug only; a large jump can land in unloaded terrain, so move in steps of a few hundred metres. Leaving the play area (about 1100 m east of the base save's start) makes the game reload its checkpoint |
 
 `hit-enemy`, `story-*`, `reload-save`, `ride-test`, `dump-*`, `net-*`, `trace-*`,
-`stream-*`, `move-by`, `fast-travel`, `minimap-probe`, `time-probe`, `anim-mirror-*` and `mission-*` work without `begin`. The research commands only read and log, except
+`stream-*`, `move-by`, `fast-travel`, `interact`, `minimap-probe`, `time-probe`, `anim-mirror-*` and `mission-*` work without `begin`. The research commands only read and log, except
 `mission-act` and the experimental `net-*` commands, which drive the engine's own
 networking, and `anim-mirror-on`/`-bare`, which spawn one display-only clone; see [REPLICATION-RESEARCH.md](REPLICATION-RESEARCH.md).
 
@@ -363,7 +365,7 @@ The experimental `net-*` path reads these `[Research]` options from
 | `WalkTarget=remote` | host | `net-walk` drives the remote guest's pawn |
 | `WalkConsume=1` | any | `net-walk` consumes the movement input itself after each step |
 
-`[Research] PawnEnemies=1` (both sides, read at startup, needs protocol v14 on
+`[Research] PawnEnemies=1` (both sides, read at startup, needs protocol v15 on
 both) is not part of the `net-*` path. It shows the owner's enemies as pawn
 stand-ins: a pawn of the enemy's own class without AI or collision, fed the
 movement, AI move request and anim state (`DMMO`, 15 Hz) and the one-shot,
@@ -794,7 +796,9 @@ Enemy sync is always on, so both PCs set `kSyncEnemies`:
   spawns an invisible, brain-stopped `SwarmerPawn_C` with the player's faction
   that follows the guest's avatar. Every 0.5 s, enemies nearer to it than to
   the host get `SetAwarenessOfPawn` and `SetFactionValueOfPawn` for it, so
-  they pick it as a target. During stealth missions
+  they pick it as a target. Enemies already targeting it are skipped:
+  repeating the calls kept a freaker standing 66 cm from it without ever
+  swinging. During stealth missions
   (`kMissionStealth`) only enemies that already have a target get them, so
   the stand-in cannot alert a camp nobody has been seen by. Freaker hit tests only damage the player, so the
   host watches `AnimNotify_MeleeArmed_C.Received_NotifyBegin` through the
@@ -836,6 +840,10 @@ multiplayer implementation.
    still chose the host. Calling `SetAwarenessOfPawn(1)` and
    `SetFactionValueOfPawn(1)` every 0.5 s for streamed enemies within 40 m
    and closer to the stand-in than the host made the pack split targets.
+   Repeating them for an enemy that already targets the stand-in stopped
+   its attacks: with the host 60 m away, a freaker stood 66 cm from the
+   stand-in for 90 s without a `MeleeArmed` notify. Only enemies with
+   another target get the calls now.
 4. **Wait for health initialization.** Giving the stand-in 5,000 health
    produced phantom damage when the engine subsequently initialized it.
    The implementation now waits 1.5 s, captures its settled health (160 or

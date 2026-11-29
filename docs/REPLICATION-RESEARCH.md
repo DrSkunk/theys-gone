@@ -26,7 +26,7 @@ Sections are not in chronological order. Index by date:
 | 2026-10-31 | Weapon-wheel and pause timing; Shared menu pause; Co-op review scenarios |
 | 2026-11-01 | Native host load and fast travel; Death, sleep and travel follow-up |
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
-| 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports |
+| 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -4728,3 +4728,95 @@ separate-PC behavior.
 | `story-20261129T082636` | FAIL (host crash) | At the PBC2 start, the enemy scan read a freed class's super pointer (`ue::Super` from `ClassIsA` from `EnemyClassKind`, symbolized with a `-g` build of the same `.text` size). `ClassIsA` now checks each class with `IsLive` and stops after 64 levels; `EnemyClassKind` does not cache a class that is not live; the guest's suppression scan skips such objects. |
 | `story-20261129T085619` | PASS (25 of 25) | |
 | `coop-20261129T100304` | PASS (51 of 51) | With the pinned stand-in, the rescale check and the new engagement check: 2 of 8 debug-spawned enemies targeted the guest's stand-in; no hit reached the guest within the 45 s window, so damage through a pinned stand-in is not yet shown. |
+
+## Shared sleep and encampment placement (2026-11-29, one PC, two games, LAN)
+
+- **Question:** can a connected guest sleep, and does the other player's
+  clock follow either player's sleep?
+- **Build:** working tree after `262cd6d`, protocol v15. Lab scenario
+  `sleep` (`tools/lab/scenario.py`) on the later save (story `435582d4`,
+  70 of 204). The host fast travels to Iron Mike's
+  (`BendEncampmentActor_IronMikes`), the guest follows, then each player in
+  turn uses the bedroll `BP_Interact_Sleep_114` through the new `interact`
+  debug command, which calls the interactable's `OnInputSucceeded`.
+- **Design:** a guest sleeping in a bed (`BendPlayerController.IsSleeping`,
+  or a clock running faster than 0.2 game h/s) sets the new `kSleeping`
+  state flag, stops applying the host's time and sends its own clock. The
+  host moves its clock with `SetWorldTimeOfDay` (advancing the day when the
+  target is earlier), unless a mission or cinematic runs on the host; both
+  players then get a notice instead. The host's sleep needs no change: world
+  sync already carries its clock.
+- **Result:** probe runs, then FAIL, PASS with gaps, PASS; then the mission phase, FAIL and PASS:
+
+| Run | Result | Cause or change |
+|---|---|---|
+| `sleep-probe-20261129T101634` | discovery (host only) | An object and reflection dump at an ambush camp found `BP_Interact_Sleep_C` and `BendPlayerController.IsSleeping`. |
+| `sleep-probe-20261129T102125` | no result | No bedroll within reach; the probe now fast travels to Iron Mike's first. |
+| `sleep-probe-20261129T103240` | no result | The guest stayed at the title menu for 900 s (lab flakiness); the rerun loaded. |
+| `sleep-probe-20261129T105023` | probe (protocol v14) | Host sleep 13.39 → 18.26 and the guest followed. Guest sleep 13.02 → 13.37: its bed ran the clock at about 1.2 h/s, but `ApplyWorldSnapshot` reset it to the host's time every 0.5 s. |
+| `sleep-20261129T110820` | FAIL (one check) | Both sleeps were followed (guest 12.16 → 18.06, host 18.05). The guest's black screen at the encampment outlasted the 90 s regroup limit, so "guest follows the fast travel" failed. The limit is now 240 s, with a log line once the guest is at the spot. |
+| `sleep-20261129T112222` | PASS (21 of 21), with a gap | Arrived after 85.2 s, but `SpotBeside` found no spot, so the guest and its bike stayed on top of the host. |
+| `sleep-20261129T113543` | PASS (21 of 21), with a gap | New failure counts: "no room" for 23 of 24 candidates at Iron Mike's and 22 at the bedroll. `SpotBeside` raised the room test by the center's own height above the floor, which is about 0 for a bedroll, and a complex trace can hit the host's mesh, so the capsule test sat in the floor. It now tests at a fixed 100 cm above the floor it found. |
+| `sleep-20261129T114823` | PASS (21 of 21) | The player and bike were placed beside the host after 106.7 s; the `interact` command reached the bedroll from beside it. Guest sleep 12.11 → 18.04, host 18.03; host sleep 18.3 → 7.2 across midnight, followed by the guest. |
+| `sleep-20261129T123022` | FAIL (two checks) | New phase: the host starts PBC2 and the guest sleeps. The host stayed on the mission's 17.00, but logged no refusal: in the mission's opening cinematic it sends no world state, so its sleep check never ran. The guest restored its own pre-session time (10.01) for the cinematic, the old behavior whenever the host's world state paused, and tracked no sleep. Now the host refuses whenever it has no snapshot, and the guest keeps its current sky and tracks its sleep while the host pauses; it restores its own time only on disconnect. |
+| `sleep-20261129T124545` | PASS (29 of 29) | Guest sleep 17.14 → 20.05 during PBC2 was detected; the host logged "not followed during a mission or cinematic" and stayed on the mission clock; the guest returned to the host's 17.19 after waking. |
+
+- **Observed:**
+  - `BP_Interact_Sleep_C` fast-forwards to the next dusk or dawn (about
+    18.0–18.3 or 6–7.2) at about 1.2 game h/s, against about 0.007 h/s for
+    the normal day cycle. `IsSleeping` was 1 for the whole sleep.
+  - With the fix, the host's clock trailed the guest's by at most 0.01 h and
+    both woke at the same time. Story and both games' real saves were
+    unchanged.
+  - After the host fast travels to an encampment, the guest's pawn is at the
+    spot within about 1 s, but `GetIsBlackScreenActive` stays true for
+    80–130 s on this PC (18–24 s at ambush camps).
+  - PBC2's start set the host's clock to 17.00 and opened with a cinematic
+    of about 45 s, during which the host's world snapshot is paused.
+- **Derived:** the long black screen is probably encampment streaming with
+  two games sharing one PC's disk and GPU; it is not shown on two PCs.
+- **Unknown:** a guest sleeping while the host's mission runs outside a
+  cinematic (same refusal rule, not run separately); sleeping in other beds
+  (motel rooms, camp beds); Steam and two PCs.
+- **Regression runs:** `travel-20261129T120008` PASS (31 of 31; placed
+  beside the host after 20.4 s at the ambush camp, the far teleport after
+  50 s) and `coop-20261129T121014` PASS (51 of 51). With the guest keeping
+  its sky during host cinematics: `story-20261129T130023` PASS (25 of 25)
+  and `midjoin-20261129T130949` PASS (23 of 23).
+- **Cleanup:** lab clones destroyed after each run. Archives:
+  `<archive>/sleep-20261129T*/`, `<archive>/sleep-probe-20261129T*/`.
+
+## Host enemies attacking a guest the host has left (2026-11-29, one PC, two games, LAN)
+
+- **Question:** once the host walks away from a fight, do the host's
+  enemies attack the guest's stand-in, and do the hits reach the guest?
+- **Build:** working tree after `262cd6d`, protocol v15. New lab scenario
+  `standin` on the base save: the host turns on god mode and spawns a debug
+  pack of 8 swarmers 6–8 m ahead; the guest steps into the pack; the host
+  backs off 60 m in 30 m steps. The verdict counts only hits sent after the
+  host has left.
+- **Result:** a misleading PASS, three FAILs, then two PASSes:
+
+| Run | Result | Cause or change |
+|---|---|---|
+| `standin-20261129T132052` | PASS (16), misleading | The one hit (swing from 79 cm, 12 damage) came before the host moved. The host's single 60 m `move-by` counted as travel (over 50 m), which rebuilt the avatar and the stand-in. The scenario now moves in 30 m steps and counts hits only after the host has left. |
+| `standin-20261129T132855` | FAIL | Same artifact; also, the 15 s report counted enemies with no target as targeting the partner while the stand-in was absent (both pointers null). Fixed. |
+| `standin-20261129T134043` | FAIL | No rebuild. 2 enemies targeted the stand-in and none swung at it for 90 s; 6 chased the host. The report now gives the nearest attacker's distance. |
+| `standin-20261129T135117` | FAIL | 1 enemy targeted the stand-in from 66 cm for 90 s without a `MeleeArmed` notify. Every 0.5 s the host re-sent `SetAwarenessOfPawn` and `SetFactionValueOfPawn` to each enemy nearer the stand-in than the host, including ones already targeting it. It now skips those. |
+| `standin-20261129T140203` | PASS | 7 of 8 enemies targeted the stand-in; within 12 s of the host leaving, 5 swings from 68–100 cm were forwarded and the guest went 121.9 → 61.9. |
+| `standin-20261129T141911` | PASS (19) | Repeat: 5 of 8 enemies on the stand-in, 5 hits on the guest over the run; the first after the host left was a swing from 158 cm. |
+
+- **Observed:** the stand-in's attack manager is `AttackMgr_Swarmer_C`, the
+  swarmer's own, not the player's `AttackMgr_Deacon_C`; freakers still
+  attacked it once the repeated awareness calls stopped. The nearest
+  attacker's `GetAwarenessOfPawn` read 2, then 1, in the passing run.
+- **Derived:** repeating the awareness or faction call probably restarts
+  the attacker's approach or attack decision. Which of the two calls does
+  it was not isolated. In the earlier passing runs the host stood beside the
+  guest, so most enemies were not nearer the stand-in and were not re-sent.
+- **Unknown:** natural (non-debug) enemies; other enemy types; stealth
+  missions (the same skip applies before the stealth rule); Steam and two
+  PCs.
+- **Regression runs:** `coop-20261129T140939` PASS (51 of 51; the pack split 5 on the stand-in and 3 on the host).
+- **Cleanup:** lab clones destroyed after each run. Archives:
+  `<archive>/standin-20261129T*/`.

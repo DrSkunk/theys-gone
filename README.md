@@ -214,8 +214,9 @@ When the host fast travels, a guest within 400 m of the host travels along
 and arrives beside it with its bike (`FollowTravel=1`, one-PC lab only). A
 guest farther away gets a notice and can press F7; a long teleport waits
 beside the host until the ground there has loaded, which took up to 48 s in
-the lab. Host sleep advanced the guest's clock, but two guest sleep
-attempts did not complete while connected. Use the host to sleep for now.
+the lab. Either player can sleep: a bed or bedroll moves the clock to
+the next dawn or dusk for both players (one-PC lab only). During a host
+mission, a guest's sleep does not move the host's clock.
 
 ### Steam sessions (experimental)
 
@@ -363,7 +364,7 @@ names, account IDs, IP addresses and local paths before sharing it. A healthy
 start looks like this:
 
 ```text
-Theys Gone … starting (protocol v14)
+Theys Gone … starting (protocol v15)
 ProcessEvent hook installed
 GNames via pointer at rva 0x…, … names
 network: UDP port 27777 open
