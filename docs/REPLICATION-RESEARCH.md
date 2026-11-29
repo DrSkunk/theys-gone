@@ -26,7 +26,7 @@ Sections are not in chronological order. Index by date:
 | 2026-10-31 | Weapon-wheel and pause timing; Shared menu pause; Co-op review scenarios |
 | 2026-11-01 | Native host load and fast travel; Death, sleep and travel follow-up |
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
-| 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review |
+| 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review; Native crowd manager spawn placement |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -5131,3 +5131,57 @@ separate-PC behavior.
 - **Next:** in the disposable lab, measure a manager-generated member at a
   known position after native updates, then test group waypoint/POI steering
   before designing networked horde mirroring.
+
+## Native crowd manager spawn placement (2026-11-29, one PC, two games, LAN)
+
+- **Question:** can `CrowdManagerActor.GenerateCrowdMember(Transform, Group)`
+  create a guest-local horde member at a requested remote position and keep it
+  there through native updates?
+- **Build:** protocol v15, ASI SHA-256
+  `01a7d5d49744bb27c41d35b2aa0aaaebfdf1843f668a5dc681c7ca33a6ddba80`.
+  The paired `horde` scenario used the later free-roam save and the Westfir
+  Hibernate generator; the guest generated 120 local crowd members before
+  requesting one manager spawn 60 m to the side.
+- **Result:** FAIL for host-to-guest horde replication and stable manager
+  placement; PASS for guest-local generation, discovery of the active group,
+  delayed member-handle tracking, and save safety.
+- **Observed:**
+  - Both games reached gameplay, joined the host save, rendered the partner,
+    and matched story signature `435582d4` (70 entries). The host showed 120
+    natural crowd components while the guest showed 0.
+  - The first attempt failed before reaching the manager because group
+    ownership is on `BendCrowdGenerator`, not on `BendCrowdGroup`. The probe
+    was corrected to resolve the owner through the live generator, matching
+    `wake-horde members`.
+  - The manager invocation was accepted. The group initially reported 120
+    alive members and 121 ever spawned; about 2.1 seconds later, a new handle
+    (32888) appeared. Its API transform was 662 cm from the requested target,
+    with a matching visible component.
+  - About 3.3 seconds later, the same handle was 4249 cm from the target.
+    About 3.7 seconds after that, it was 8494 cm away and its nearest visible
+    component was 10040 cm away. The member's Z moved from -600 cm to
+    -4188 cm and then -8433 cm, so it did not remain at the requested
+    transform.
+  - The guest-local component setter again failed to hold position
+    (2974 cm error). Five horde AI replicas appeared before 43 partner-hit
+    events; three pre-stream stand-in hits were blocked.
+  - Host debug cleanup passed. The guest log recorded that its debug session
+    ended, but the lab command timed out waiting for the acknowledgement.
+    Both save-safety checks passed.
+- **Derived:** successful reflection invocation and a new live handle do not
+  establish placement. At this requested position the member moved
+  progressively farther from the target and stopped matching a nearby
+  visible component. This run does not establish whether the cause is an
+  unsupported/unloaded ground position or the manager's native movement
+  behavior.
+- **Unknown:** whether the manager respects a transform on a known
+  terrain-supported point; whether a grounded member remains mapped to a
+  visible component; and whether group waypoint/POI controls can steer a
+  guest-local horde. Host-to-guest natural-horde replication remains absent.
+- **Next:** repeat the placement probe at a known loaded, terrain-supported
+  target and keep tracking only handles absent before the manager call. Then
+  test group waypoint/POI steering; do not treat manager-call acceptance as
+  successful placement.
+- **Cleanup:** disposable host and guest clones were destroyed; the guest's
+  own saves and the base save copy were unchanged. Archive:
+  `<archive>/horde-20261129T185754/`.

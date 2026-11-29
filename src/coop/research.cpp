@@ -5039,6 +5039,12 @@ FVector g_hordeTransformTarget{};
 FRotator g_hordeTransformRotation{};
 double g_hordeTransformUntil = 0;
 int g_hordeTransformWrites = 0, g_hordeTransformWriteFailures = 0;
+FVector g_hordeSpawnProbeTarget{};
+float g_hordeSpawnProbeBaselineDistance = -1.f;
+double g_hordeSpawnProbeUntil = 0;
+uint16_t g_hordeSpawnProbeHandle = kInvalidCrowdMemberHandle;
+bool g_hordeSpawnProbeHandleResolved = false;
+std::vector<uint16_t> g_hordeSpawnProbeExistingHandles;
 
 bool HordeMembers(UObject* localPawn, const FVector& me, const std::string& action, double now,
                   std::string& summary) {
@@ -5163,6 +5169,8 @@ bool HordeMembers(UObject* localPawn, const FVector& me, const std::string& acti
     if (action == "members" && IsLive(controller)) {
         UObject* crowdFunctions = FindDefaultObject("BendCrowdFunctionLibrary");
         int liveHandles = 0, transforms = 0;
+        uint16_t nearestSpawnHandle = kInvalidCrowdMemberHandle;
+        float nearestSpawnHandleDistance = -1.f, nearestSpawnHandleComponentDistance = -1.f;
         std::vector<uint16_t> seenHandles;
         for (int bodyIndex = 0; IsLive(crowdFunctions) && bodyIndex < 256; ++bodyIndex) {
             Call getHandle(crowdFunctions, "GetCrowdMemberHandle");
@@ -5183,6 +5191,22 @@ bool HordeMembers(UObject* localPawn, const FVector& me, const std::string& acti
             float nearestComponent = visibleLocations.empty() ? -1.f : 1e30f;
             for (const FVector& component : visibleLocations)
                 nearestComponent = std::min(nearestComponent, Distance(location, component));
+            bool isNewSpawnProbeHandle =
+                std::find(g_hordeSpawnProbeExistingHandles.begin(), g_hordeSpawnProbeExistingHandles.end(), member) ==
+                g_hordeSpawnProbeExistingHandles.end();
+            if (g_hordeSpawnProbeUntil > now && isNewSpawnProbeHandle) {
+                float distanceToTarget = Distance(location, g_hordeSpawnProbeTarget);
+                if (g_hordeSpawnProbeHandleResolved && member == g_hordeSpawnProbeHandle) {
+                    nearestSpawnHandle = member;
+                    nearestSpawnHandleDistance = distanceToTarget;
+                    nearestSpawnHandleComponentDistance = nearestComponent;
+                } else if (!g_hordeSpawnProbeHandleResolved &&
+                           (nearestSpawnHandleDistance < 0 || distanceToTarget < nearestSpawnHandleDistance)) {
+                    nearestSpawnHandle = member;
+                    nearestSpawnHandleDistance = distanceToTarget;
+                    nearestSpawnHandleComponentDistance = nearestComponent;
+                }
+            }
             ++transforms;
             if (transforms <= 12 || bodyIndex >= 116)
                 Log("horde-members: crowd API body %d handle %u at %.0f %.0f %.0f, nearest visible component %.0f cm",
@@ -5190,6 +5214,19 @@ bool HordeMembers(UObject* localPawn, const FVector& me, const std::string& acti
         }
         Log("horde-members: crowd API found %d live handles and %d transforms via %s",
             liveHandles, transforms, IsLive(crowdFunctions) ? "BendCrowdFunctionLibrary" : "no library");
+        if (g_hordeSpawnProbeUntil > now) {
+            if (!g_hordeSpawnProbeHandleResolved && nearestSpawnHandle != kInvalidCrowdMemberHandle) {
+                g_hordeSpawnProbeHandle = nearestSpawnHandle;
+                g_hordeSpawnProbeHandleResolved = true;
+            }
+            Log("horde-spawn-probe: target %.0f %.0f %.0f; baseline %.0f cm; handle %u API %.0f cm; "
+                "visible match %.0f cm",
+                g_hordeSpawnProbeTarget.x, g_hordeSpawnProbeTarget.y, g_hordeSpawnProbeTarget.z,
+                g_hordeSpawnProbeBaselineDistance,
+                g_hordeSpawnProbeHandleResolved ? g_hordeSpawnProbeHandle : kInvalidCrowdMemberHandle,
+                nearestSpawnHandleDistance,
+                nearestSpawnHandleComponentDistance);
+        }
     }
     summary = std::to_string(visible) + " visible crowd members, manager lists " + std::to_string(listed);
     if (action == "members") return true;
@@ -5263,7 +5300,7 @@ void HordeTransformProbeTick(double now) {
     g_hordeTransformUntil = 0;
 }
 
-// wake-horde [info | generate N | manager N | activate | frenzy | scan | hibernate N | members | move | promote | burn]:
+// wake-horde [info | generate N | manager N | place | activate | frenzy | scan | hibernate N | members | move | promote | burn]:
 // the nearest non-global crowd group (horde groups first) with its generators and controller; generate asks its first generator for N
 // members 20 m ahead of the player that chase the player; manager asks the crowd manager for N members of the
 // group there; activate turns every generator on with a 300 m activation radius; frenzy sets the group's
@@ -5279,10 +5316,11 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, std::stri
         if (words >> m) mode = m;
         if (words >> c) count = std::max(1, std::min(60, c));
     }
-    if (mode != "info" && mode != "generate" && mode != "manager" && mode != "activate" && mode != "frenzy" &&
+    if (mode != "info" && mode != "generate" && mode != "manager" && mode != "place" &&
+        mode != "activate" && mode != "frenzy" &&
         mode != "scan" && mode != "hibernate" && mode != "members" && mode != "move" && mode != "promote" &&
         mode != "burn") {
-        summary = "mode must be info, generate, manager, activate, frenzy, scan, hibernate, members, move, promote or burn";
+        summary = "mode must be info, generate, manager, place, activate, frenzy, scan, hibernate, members, move, promote or burn";
         return false;
     }
     auto me = ActorLocation(localPawn);
@@ -5292,16 +5330,26 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, std::stri
     if (mode == "hibernate") return WakeHibernating(localPawn, me, count, summary);
     UObject* group = nullptr;
     float best = 1e30f;
-    for (const char* name : {"BendCrowdGroupHorde", "BendCrowdGroup"}) {
-        auto groupClass = FindClass(name);
-        for (int32_t i = 0; groupClass && i < ObjectCount(); ++i) {
-            auto o = ObjectAt(i);
-            if (!o || !IsLive(o) || IsDefaultOrArchetype(o) || !IsA(o, groupClass) ||
-                Name(o->cls).find("Global") != std::string::npos) continue;
-            float d = Distance(ActorLocation(o), me);
-            if (d < best) best = d, group = o;
+    if (mode == "place") {
+        for (auto generator : LiveOf("BendCrowdGenerator")) {
+            UObject* owner = PropOr<UObject*>(generator, "Group", nullptr);
+            if (!IsLive(owner)) owner = ResolveWeak(PropOr<uint64_t>(generator, "GroupPtr", 0));
+            if (!IsLive(owner) || IntCall(owner, "GetNumMembers") <= 0) continue;
+            float d = Distance(ActorLocation(generator), me);
+            if (d < best) best = d, group = owner;
         }
-        if (group) break;
+    } else {
+        for (const char* name : {"BendCrowdGroupHorde", "BendCrowdGroup"}) {
+            auto groupClass = FindClass(name);
+            for (int32_t i = 0; groupClass && i < ObjectCount(); ++i) {
+                auto o = ObjectAt(i);
+                if (!o || !IsLive(o) || IsDefaultOrArchetype(o) || !IsA(o, groupClass) ||
+                    Name(o->cls).find("Global") != std::string::npos) continue;
+                float d = Distance(ActorLocation(o), me);
+                if (d < best) best = d, group = o;
+            }
+            if (group) break;
+        }
     }
     if (!group) { summary = "no live crowd group"; return false; }
     Call controllerOf(group, "GetController");
@@ -5332,7 +5380,7 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, std::stri
         Log("wake-horde: crowd manager %s: max active members %d, any frenzied %d", FullName(manager).c_str(),
             IntCall(manager, "GetMaxCrowdMembersActive"), frenzied.invoke() && frenzied.get<bool>("ReturnValue"));
     }
-    if (mode == "manager") {
+    if (mode == "manager" || mode == "place") {
         if (!manager) { summary = "no crowd manager"; return false; }
         Call facing(localPawn, "K2_GetActorRotation");
         float yaw = facing.invoke() ? facing.get<FRotator>("ReturnValue").yaw : 0.f;
@@ -5340,15 +5388,59 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, std::stri
         // FTransform: rotation quaternion, translation, scale, each padded to 16 bytes.
         struct alignas(16) Transform { float q[4]; float t[4]; float s[4]; };
         int called = 0;
-        for (int k = 0; k < count; ++k) {
+        int spawnCount = mode == "place" ? 1 : count;
+        FVector probeTarget{};
+        for (int k = 0; k < spawnCount; ++k) {
+            FVector at = mode == "place"
+                             ? FVector{me.x - std::sin(rad) * 6000.f, me.y + std::cos(rad) * 6000.f, me.z}
+                             : FVector{me.x + std::cos(rad) * 2000.f + (k % 5) * 150.f,
+                                       me.y + std::sin(rad) * 2000.f + (k / 5) * 150.f, me.z};
+            if (k == 0) probeTarget = at;
             Transform tr{{0, 0, std::sin((rad + 3.14159265f) / 2), std::cos((rad + 3.14159265f) / 2)},
-                         {me.x + std::cos(rad) * 2000.f + (k % 5) * 150.f, me.y + std::sin(rad) * 2000.f + (k / 5) * 150.f, me.z, 0},
+                         {at.x, at.y, at.z, 0},
                          {1, 1, 1, 0}};
+            if (mode == "place" && k == 0) {
+                g_hordeSpawnProbeBaselineDistance = 1e30f;
+                for (auto component : LiveOf("CrowdSkeletalMeshComponent")) {
+                    Call visible(component, "IsVisible"), location(component, "K2_GetComponentLocation");
+                    if (!visible.invoke() || !visible.get<bool>("ReturnValue") || !location.invoke()) continue;
+                    g_hordeSpawnProbeBaselineDistance =
+                        std::min(g_hordeSpawnProbeBaselineDistance,
+                                 Distance(location.get<FVector>("ReturnValue"), probeTarget));
+                }
+                if (g_hordeSpawnProbeBaselineDistance >= 1e30f) g_hordeSpawnProbeBaselineDistance = -1.f;
+                g_hordeSpawnProbeTarget = probeTarget;
+                g_hordeSpawnProbeExistingHandles.clear();
+                UObject* crowdFunctions = FindDefaultObject("BendCrowdFunctionLibrary");
+                for (int bodyIndex = 0; IsLive(crowdFunctions) && bodyIndex < 256; ++bodyIndex) {
+                    Call getHandle(crowdFunctions, "GetCrowdMemberHandle");
+                    if (!getHandle.set("BodyIndex", bodyIndex).invoke()) break;
+                    uint16_t member = getHandle.get<uint16_t>("ReturnValue");
+                    if (member != kInvalidCrowdMemberHandle &&
+                        std::find(g_hordeSpawnProbeExistingHandles.begin(), g_hordeSpawnProbeExistingHandles.end(),
+                                  member) == g_hordeSpawnProbeExistingHandles.end())
+                        g_hordeSpawnProbeExistingHandles.push_back(member);
+                }
+            }
             called += Call(manager, "GenerateCrowdMember").set("Transform", tr).set("Group", group).invoke() ? 1 : 0;
         }
         Log("wake-horde: after manager generate: members %d, alive %d, ever spawned %d", IntCall(group, "GetNumMembers"),
             IntCall(group, "GetNumMembersAlive"), IntCall(group, "GetNumMembersEverSpawned"));
-        summary = "CrowdManagerActor.GenerateCrowdMember called " + std::to_string(called) + " of " + std::to_string(count) + " times";
+        if (mode == "place") {
+            g_hordeSpawnProbeUntil = called ? now + 30.0 : 0;
+            g_hordeSpawnProbeHandle = kInvalidCrowdMemberHandle;
+            g_hordeSpawnProbeHandleResolved = false;
+            Log("horde-spawn-probe: requested target %.0f %.0f %.0f; baseline %.0f cm; manager call %s",
+                probeTarget.x, probeTarget.y, probeTarget.z, g_hordeSpawnProbeBaselineDistance,
+                called ? "accepted" : "failed");
+            std::string readback;
+            bool read = called && HordeMembers(localPawn, me, "members", now, readback);
+            summary = "CrowdManagerActor.GenerateCrowdMember at 60 m right: " +
+                      std::string(called ? "accepted" : "failed") + (read ? "; " + readback : "");
+            return called && read;
+        }
+        summary = "CrowdManagerActor.GenerateCrowdMember called " + std::to_string(called) + " of " +
+                  std::to_string(spawnCount) + " times";
         return called > 0;
     }
     if (mode == "info") {

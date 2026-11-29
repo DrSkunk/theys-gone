@@ -21,6 +21,13 @@ class VerdictTests(unittest.TestCase):
 
 
 class CrowdTransformTests(unittest.TestCase):
+    def test_reads_manager_spawn_position_and_component_match(self):
+        log = (
+            "horde-spawn-probe: target 1 2 3; baseline 4000 cm; handle 32888 API 25 cm; "
+            "visible match 10 cm"
+        )
+        self.assertEqual(scenario.crowd_spawn_probe_readback(log), (32888, 4000.0, 25.0, 10.0))
+
     def test_reads_target_and_observed_component_position(self):
         log = (
             "horde-transform-probe: CrowdSkeletalMeshComponent_0 target 100 200 300, "

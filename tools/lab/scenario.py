@@ -1046,6 +1046,18 @@ def crowd_member_count(log: str) -> int:
     return int(counts[-1]) if counts else 0
 
 
+def crowd_spawn_probe_readback(log: str) -> tuple[int, float, float, float] | None:
+    matches = re.findall(
+        r"horde-spawn-probe: target -?\d+ -?\d+ -?\d+; baseline (-?\d+(?:\.\d+)?) cm; "
+        r"handle (\d+) API (-?\d+(?:\.\d+)?) cm; visible match (-?\d+(?:\.\d+)?) cm",
+        log,
+    )
+    if not matches:
+        return None
+    baseline, handle, api_distance, visible_distance = matches[-1]
+    return int(handle), float(baseline), float(api_distance), float(visible_distance)
+
+
 def crowd_transform_readback(
     log: str,
 ) -> tuple[str, tuple[float, float, float], tuple[float, float, float]] | None:
@@ -1124,6 +1136,63 @@ def scenario_horde(lab: Lab, checks: Checks) -> None:
                          f"{guest_count} visible nearby crowd members; each generator call is capped at 60")
             lab.shot("guest", "horde-local")
             if guest_count >= 100:
+                spawn_mark = len(lab.log_text("guest"))
+                placed, text = lab.debug("guest", "wake-horde", "place")
+                checks.check("guest asks the manager to place a member at a remote transform", placed, text)
+                if placed:
+                    spawn_readback = crowd_spawn_probe_readback(lab.log_text("guest")[spawn_mark:])
+                    for _ in range(8):
+                        if spawn_readback and spawn_readback[0] != 0x7fff:
+                            break
+                        time.sleep(1)
+                        read, _ = lab.debug("guest", "wake-horde", "members")
+                        if not read:
+                            break
+                        spawn_readback = crowd_spawn_probe_readback(lab.log_text("guest")[spawn_mark:])
+                    spawned = (
+                        spawn_readback is not None
+                        and spawn_readback[0] != 0x7fff
+                        and spawn_readback[1] > 500
+                        and spawn_readback[2] >= 0
+                        and spawn_readback[3] >= 0
+                    )
+                    placed_at_target = (
+                        spawned
+                        and spawn_readback[2] <= 500
+                        and spawn_readback[3] <= 250
+                    )
+                    detail = (
+                        f"handle {spawn_readback[0]}, baseline {spawn_readback[1]:.0f} cm, "
+                        f"API distance {spawn_readback[2]:.0f} cm, visible match {spawn_readback[3]:.0f} cm"
+                        if spawned else "no new live member handle observed"
+                    )
+                    checks.check("manager spawn appears at the requested transform", placed_at_target, detail)
+                    if spawned:
+                        time.sleep(2)
+                        updated_mark = len(lab.log_text("guest"))
+                        read, text = lab.debug("guest", "wake-horde", "members")
+                        checks.check("guest reads the manager-spawned member after native updates", read, text)
+                        updated = crowd_spawn_probe_readback(lab.log_text("guest")[updated_mark:])
+                        remains_live = (
+                            updated is not None
+                            and updated[0] == spawn_readback[0]
+                            and updated[2] >= 0
+                            and updated[3] >= 0
+                            and updated[3] <= 250
+                        )
+                        detail = (
+                            f"handle {updated[0]}, API distance {updated[2]:.0f} cm, "
+                            f"visible match {updated[3]:.0f} cm"
+                            if updated else "no matching handle readback"
+                        )
+                        checks.check("manager-spawned member remains live and mapped", remains_live, detail)
+                        stays_near = remains_live and updated[2] <= 1000
+                        checks.check("manager-spawned member stays near its requested transform", stays_near, detail)
+                    else:
+                        checks.skip("manager-spawned member remains live and mapped",
+                                    "no new live member handle was observed")
+                        checks.skip("manager-spawned member stays near its requested transform",
+                                    "no new live member handle was observed")
                 transform_mark = len(lab.log_text("guest"))
                 moved, text = lab.debug("guest", "wake-horde", "move")
                 checks.check("guest can move a local crowd member", moved, text)

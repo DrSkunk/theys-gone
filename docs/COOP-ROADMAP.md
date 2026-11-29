@@ -162,6 +162,12 @@ with the host's missions.
    reverted near its original position (2413 cm from target after two
    seconds). The 120-member crowd still did not replicate
    ([damage and transform follow-up](REPLICATION-RESEARCH.md#guarded-damage-and-crowd-transform-follow-up-2026-11-29-one-pc-two-games-lan)).
+   The guest manager-spawn probe now resolves the active group and tracks
+   handles absent before the call. A new member appeared, but moved from
+   662 cm to 4249 cm and then 8494 cm from the requested transform; its Z
+   also dropped from -600 cm to -8433 cm. This does not distinguish an
+   unsupported ground position from native movement
+   ([placement run](REPLICATION-RESEARCH.md#native-crowd-manager-spawn-placement-2026-11-29-one-pc-two-games-lan)).
    Reflection found `GetCrowdMemberHandle`, `GetCrowdMemberTransform`,
    `GetCrowdMemberLocation` and `IsCrowdMemberAlive` in
    `BendCrowdFunctionLibrary`, but no setter there. A new read-only
@@ -175,10 +181,10 @@ with the host's missions.
    calls but still left the moved member 2937 cm from its target during the
    override and 3147 cm away afterward. This does not establish that native
    movement resumed, since the override never held the position.
-   *Next:* test `CrowdManagerActor.GenerateCrowdMember(Transform, Group)` at a
-   known remote position and whether group waypoint/POI controls can steer a
-   local horde. No reflected per-member position writer was found. Then verify
-   lifecycle, 100+ member performance, damage attribution and two-PC behavior.
+   *Next:* retest `CrowdManagerActor.GenerateCrowdMember(Transform, Group)` at
+   a known terrain-supported position, then test group waypoint/POI steering.
+   No reflected per-member position writer was found. Then verify lifecycle,
+   100+ member performance, damage attribution and two-PC behavior.
    *Start:* `FinishEnemyScan` and `SharedEnemy` in `coop.cpp`,
    `src/coop/enemy.hpp` (`kEnemyMaxStreamed`, packets), `BendCrowdGroupHorde`
    and `HordeSwarmerPawn_C` in the reflection dump.
