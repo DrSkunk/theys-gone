@@ -19,6 +19,7 @@
 #include "../src/coop/region_cache.hpp"
 #include "../src/coop/menu_time.hpp"
 #include "../src/coop/regroup.hpp"
+#include "../src/coop/sleep.hpp"
 
 #include <cassert>
 #include <cstring>
@@ -1641,7 +1642,23 @@ void TestRegroup() {
     std::puts("regroup ok");
 }
 
+void TestSleep() {
+    using namespace coop::sleep;
+    assert(HoursAhead(13.4f, 18.2f) > 4.7f && HoursAhead(13.4f, 18.2f) < 4.9f);
+    // Across midnight, and never backwards or implausibly far.
+    assert(HoursAhead(22.0f, 6.0f) > 7.9f && HoursAhead(22.0f, 6.0f) < 8.1f);
+    assert(HoursAhead(18.0f, 13.0f) == 0.0f && HoursAhead(12.0f, 12.0f) == 0.0f);
+    assert(HoursAhead(1.0f, 16.0f) == 0.0f);
+    // A bed runs about 1.2 game hours per second; the day cycle about 0.01.
+    assert(FastForwarding(13.17f, 13.79f, 0.5));
+    assert(!FastForwarding(13.17f, 13.175f, 0.5));
+    assert(FastForwarding(23.8f, 0.4f, 0.5));
+    assert(!FastForwarding(13.79f, 13.17f, 0.5) && !FastForwarding(13.0f, 14.0f, 0.0));
+    assert(NextDay(23.8f, 0.4f) && !NextDay(13.0f, 14.0f));
+}
+
 int main() {
+    TestSleep();
     TestRegroup();
     TestWheelTimePolicy();
     TestReadableRegionCache();
@@ -1693,6 +1710,7 @@ int main() {
     assert(coop::ParseDebugCommand("stream-focus") == DebugCommand::streamFocus);
     assert(coop::ParseDebugCommand("move-by") == DebugCommand::moveBy);
     assert(coop::ParseDebugCommand("fast-travel") == DebugCommand::fastTravel);
+    assert(coop::ParseDebugCommand("interact") == DebugCommand::interact);
     assert(coop::ParseDebugCommand("stream-probe") == DebugCommand::streamProbe);
     assert(coop::ParseDebugCommand("hit-enemy") == DebugCommand::hitEnemy);
     assert(coop::ParseDebugCommand("net-probe") == DebugCommand::netProbe);
@@ -1828,8 +1846,18 @@ int main() {
     assert(coop::DecodeState(data, sizeof packet, decoded) && decoded.extra == coop::kLeaving);
     packet.extra = coop::kLeaving | coop::kFlashlight;
     assert(!coop::DecodeState(data, sizeof packet, decoded));
-    packet.extra = 1 << 2;
+    packet.extra = 1 << 3;
     assert(!coop::DecodeState(data, sizeof packet, decoded));
+    // A sleeping guest sends its own clock, never alongside the host's world state.
+    packet.extra = coop::kSleeping;
+    packet.worldTimeOfDay = 17.5f;
+    assert(coop::DecodeState(data, sizeof packet, decoded) && decoded.worldTimeOfDay == 17.5f);
+    packet.worldTimeOfDay = 25.0f;
+    assert(!coop::DecodeState(data, sizeof packet, decoded));
+    packet.worldTimeOfDay = 17.5f;
+    packet.flags = coop::kWorldState;
+    assert(!coop::DecodeState(data, sizeof packet, decoded));
+    packet.worldTimeOfDay = 0;
     packet.flags = savedFlags;
     packet.extra = coop::kFlashlight;
     assert(coop::DecodeState(data, sizeof packet, decoded) && decoded.extra == coop::kFlashlight);

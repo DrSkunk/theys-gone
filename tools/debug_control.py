@@ -60,8 +60,9 @@ COMMANDS = (
     "main-menu",
     "save-probe",
     "fast-travel",
+    "interact",
 )
-ARG_COMMANDS = ("mission-act", "stream-focus", "move-by", "level-probe", "spawn-actor", "asset-refs", "spawn-horde", "join-lan")
+ARG_COMMANDS = ("mission-act", "stream-focus", "move-by", "level-probe", "spawn-actor", "asset-refs", "spawn-horde", "join-lan", "interact")
 OPTIONAL_ARG_COMMANDS = ("anim-mirror-pawn", "wake-horde", "fast-travel")
 ARG_LIMIT = 240
 

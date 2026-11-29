@@ -12,7 +12,7 @@ enum class DebugCommand {
     netDiag, netAuto, netNudge, netInput, netWalk, missionWatchOn, missionWatchOff, missionState, missionAct,
     streamFocus, streamProbe, moveBy, minimapProbe, lookCompanion, levelProbe, materialProbe, vehicleProbe, spawnActor, timeProbe,
     animMirrorOn, animMirrorBare, animMirrorNodes, animMirrorPawn, animMirrorOff, assetRefs, crowdProbe, spawnTypes, spawnHorde, wakeHorde, closeTutorial, snapshot,
-    leaveSession, hostLan, joinLan, teleport, mainMenu, saveProbe, fastTravel
+    leaveSession, hostLan, joinLan, teleport, mainMenu, saveProbe, fastTravel, interact
 };
 
 // "a.b.c.d:port" -> IPv4 in network byte order and a host-order port.
@@ -90,6 +90,7 @@ inline DebugCommand ParseDebugCommand(std::string_view text) {
     if (text == "stream-probe") return DebugCommand::streamProbe;
     if (text == "move-by") return DebugCommand::moveBy;
     if (text == "fast-travel") return DebugCommand::fastTravel;
+    if (text == "interact") return DebugCommand::interact;
     if (text == "minimap-probe") return DebugCommand::minimapProbe;
     if (text == "look-companion") return DebugCommand::lookCompanion;
     if (text == "level-probe") return DebugCommand::levelProbe;

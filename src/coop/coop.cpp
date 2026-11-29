@@ -23,6 +23,7 @@
 #include "research.hpp"
 #include "ride_prompt.hpp"
 #include "regroup.hpp"
+#include "sleep.hpp"
 
 #ifndef COOP_VERSION
 #define COOP_VERSION "dev"
@@ -239,6 +240,16 @@ WorldRestore g_worldRestore;
 UObject* g_worldManager = nullptr;
 UObject* g_worldPawn = nullptr;
 double g_worldScanAt = -10, g_worldUpdateAt = -10;
+// The guest's own bed sleep: while active it keeps its clock and sends it (kSleeping) for the host to follow.
+struct LocalSleep {
+    double until = -1;
+    float time = 0;
+    float lastTime = 0;
+    double lastAt = -1;
+    bool Active(double now) const { return now < until; }
+};
+LocalSleep g_sleep;
+WorldSnapshot g_hostWorld; // the host's last sent world state, kept while it pauses sending
 
 struct DebugEnemy {
     std::shared_ptr<UObject> pawn;
@@ -662,6 +673,70 @@ void RestoreWorldSnapshot() {
     g_worldRestore = {};
 }
 
+// While the guest sleeps it keeps its own fast-forwarding clock; returns true then. `applying` is false
+// while the host's world state is paused, so the clock is not about to be moved to the host's.
+bool UpdateLocalSleep(double now, const WorldSnapshot& remote, bool applying = true) {
+    WorldSnapshot current{};
+    if (!ReadWorldSnapshot(g_worldManager, current)) return false;
+    bool flagged = false;
+    if (IsLive(g_controller)) GetBoolProp(g_controller, "IsSleeping", flagged);
+    bool racing = g_sleep.lastAt >= 0 &&
+                  sleep::FastForwarding(g_sleep.lastTime, current.timeOfDay, now - g_sleep.lastAt);
+    if (flagged || racing) {
+        if (!g_sleep.Active(now))
+            Log("sleep: local sleep at %.2f (host %.2f, IsSleeping=%d fast-forward=%d); sending this clock to the host",
+                current.timeOfDay, remote.timeOfDay, flagged, racing);
+        g_sleep.until = now + sleep::kWakeHold;
+    }
+    g_sleep.time = current.timeOfDay;
+    g_sleep.lastAt = now;
+    if (g_sleep.Active(now)) {
+        g_sleep.lastTime = current.timeOfDay;
+        return true;
+    }
+    if (g_sleep.until >= 0) {
+        g_sleep.until = -1;
+        Log("sleep: local sleep ended at %.2f; host %.2f", current.timeOfDay, remote.timeOfDay);
+        if (sleep::HoursAhead(remote.timeOfDay, current.timeOfDay) > 0.5f)
+            ui::Notify("Theys Gone", "Time follows " + g_remoteName + "'s game, which is busy with a mission");
+    }
+    // ApplyWorldSnapshot moves the clock to the host's when they differ by more than 0.02 h.
+    g_sleep.lastTime = applying && std::fabs(current.timeOfDay - remote.timeOfDay) > 0.02f ? remote.timeOfDay
+                                                                                          : current.timeOfDay;
+    return false;
+}
+
+// The host follows a sleeping guest's clock forward unless its own game runs a mission or cinematic
+// (which also leaves `valid` false).
+void FollowPartnerSleep(WorldSnapshot& state, bool valid, double now) {
+    static bool following = false, refused = false;
+    bool asleep = now - g_lastRecv <= kPeerTimeout && (g_peer.extra & kSleeping);
+    if (!asleep) {
+        if (following || refused)
+            Log(valid ? "sleep: partner awake; host time %.2f" : "sleep: partner awake", state.timeOfDay);
+        following = refused = false;
+        return;
+    }
+    if (!valid || !WorldSyncAllowed(g_worldManager)) {
+        if (!refused) {
+            Log("sleep: partner sleeps at %.2f; not followed during a mission or cinematic", g_peer.worldTimeOfDay);
+            ui::Notify("Theys Gone", g_remoteName + " is sleeping; time runs on here during the mission");
+        }
+        refused = true;
+        return;
+    }
+    if (!following) {
+        Log("sleep: partner sleeps; following its clock from %.2f", state.timeOfDay);
+        ui::Notify("Theys Gone", g_remoteName + " is sleeping; time passes");
+        following = true;
+    }
+    float target = g_peer.worldTimeOfDay;
+    if (sleep::HoursAhead(state.timeOfDay, target) < 0.02f) return;
+    if (Call(g_worldManager, "SetWorldTimeOfDay").set("TimeOfDay", target)
+            .setBool("CanAdvanceDay", sleep::NextDay(state.timeOfDay, target)).invoke())
+        state.timeOfDay = target;
+}
+
 void UpdateWorldSync(UObject* pawn, double now) {
     if (pawn != g_worldPawn) {
         if (g_worldRestore.state.valid && g_worldRestore.manager == g_worldManager)
@@ -670,6 +745,7 @@ void UpdateWorldSync(UObject* pawn, double now) {
         g_worldManager = nullptr;
         g_worldRestore = {};
         g_worldState = {};
+        g_sleep = {};
         g_worldScanAt = -10;
         g_worldUpdateAt = -10;
     }
@@ -700,6 +776,7 @@ void UpdateWorldSync(UObject* pawn, double now) {
         }
         WorldSnapshot state{};
         bool valid = ReadWorldSnapshot(g_worldManager, state);
+        FollowPartnerSleep(state, valid, now);
         if (valid && (!g_worldState.valid || std::fabs(g_worldState.timeOfDay - state.timeOfDay) > 0.1f ||
                       g_worldState.weather != state.weather))
             Log("world sync: host time=%.3f relative=%.3f weather=%u transition=%u",
@@ -708,9 +785,19 @@ void UpdateWorldSync(UObject* pawn, double now) {
         return;
     }
     bool peerConnected = now - g_lastRecv <= kPeerTimeout;
-    if (!WorldSyncAllowed(g_worldManager)) return;
-    if (!peerConnected || !(g_peer.flags & kWorldState)) {
+    if (!WorldSyncAllowed(g_worldManager)) {
+        g_sleep = {};
+        return;
+    }
+    if (!peerConnected) {
+        g_sleep = {};
         RestoreWorldSnapshot();
+        g_hostWorld = {};
+        return;
+    }
+    // The host sends no world state during its own cinematics; keep the current sky until it resumes.
+    if (!(g_peer.flags & kWorldState)) {
+        if (g_worldRestore.state.valid) UpdateLocalSleep(now, g_hostWorld, false);
         return;
     }
     if (!g_worldRestore.state.valid || g_worldRestore.manager != g_worldManager) {
@@ -721,6 +808,8 @@ void UpdateWorldSync(UObject* pawn, double now) {
     }
     WorldSnapshot remote{true, g_peer.worldTimeOfDay, g_peer.worldRelativeTime,
                          g_peer.worldWeather, g_peer.worldTransitionRate};
+    g_hostWorld = remote;
+    if (UpdateLocalSleep(now, remote)) return;
     ApplyWorldSnapshot(g_worldManager, remote);
 }
 
@@ -1310,6 +1399,9 @@ void SendLocalState(UObject* pawn, double now) {
         p.worldRelativeTime = g_worldState.relativeTime;
         p.worldWeather = g_worldState.weather;
         p.worldTransitionRate = g_worldState.transitionRate;
+    } else if (!IsHost() && g_sleep.Active(now)) {
+        p.extra |= kSleeping;
+        p.worldTimeOfDay = g_sleep.time;
     }
     p.storyMission = g_mission.id;
     if (g_settings.friendlyFire) p.flags |= kFriendlyFire;
@@ -1949,23 +2041,38 @@ bool ProbePartnerStreaming() {
     return true;
 }
 
-// A free spot `distance` beside `center`, an actor standing there, at the same height above the floor: no wall in
-// between, a floor below and room for a player. Teleporting onto the partner's own position or straight up put a
-// guest inside a ceiling once.
+// A free spot `distance` beside `center` (a standing actor or an object on the floor) where a player's capsule
+// stands on the floor: no wall in between, a floor below and room for a player. Teleporting onto the partner's own
+// position or straight up put a guest inside a ceiling once. The capsule height is fixed: measuring it below the
+// center gave about 0 for a bedroll, and the capsule then sat in the floor.
 bool SpotBeside(const FVector& center, float yaw, FVector& out, float distance = 150, UObject* ignore = nullptr) {
+    constexpr float kStand = 100; // capsule half-height 90 plus clearance
     FVector floor{};
-    float height = TraceWorld({center.x, center.y, center.z + 40}, {center.x, center.y, center.z - 400}, &floor, false,
-                              ignore) == 1 ? center.z - floor.z : 100;
-    for (float turn : {90.f, -90.f, 180.f, 45.f, -45.f, 135.f, -135.f, 0.f}) {
-        float r = (yaw + turn) * 3.14159265f / 180;
-        FVector c{center.x + std::cos(r) * distance, center.y + std::sin(r) * distance, center.z};
-        if (TraceWorld({center.x, center.y, center.z + 40}, {c.x, c.y, c.z + 40}, nullptr, false, ignore) != 0) continue;
-        if (TraceWorld({c.x, c.y, c.z + 100}, {c.x, c.y, c.z - 400}, &floor, false, ignore) != 1) continue;
-        FVector at{c.x, c.y, floor.z + height + 5};
-        if (TraceWorld(at, {at.x, at.y, at.z + 1}, nullptr, true, ignore) != 0) continue;
-        out = at;
-        return true;
+    int walled = 0, floorless = 0, crowded = 0;
+    // Crowded places (an encampment's fast-travel spot) can leave no room at the first distance.
+    for (float reach : {distance, distance * 2, distance * 0.6f}) {
+        for (float turn : {90.f, -90.f, 180.f, 45.f, -45.f, 135.f, -135.f, 0.f}) {
+            float r = (yaw + turn) * 3.14159265f / 180;
+            FVector c{center.x + std::cos(r) * reach, center.y + std::sin(r) * reach, center.z};
+            if (TraceWorld({center.x, center.y, center.z + 40}, {c.x, c.y, c.z + 40}, nullptr, false, ignore) != 0) {
+                ++walled;
+                continue;
+            }
+            if (TraceWorld({c.x, c.y, c.z + 100}, {c.x, c.y, c.z - 400}, &floor, false, ignore) != 1) {
+                ++floorless;
+                continue;
+            }
+            FVector at{c.x, c.y, floor.z + kStand};
+            if (TraceWorld(at, {at.x, at.y, at.z + 1}, nullptr, true, ignore) != 0) {
+                ++crowded;
+                continue;
+            }
+            out = at;
+            return true;
+        }
     }
+    Log("spot beside: none within %.0f m of (%.0f %.0f %.0f): wall %d, no floor %d, no room %d", distance * 2 / 100,
+        center.x, center.y, center.z, walled, floorless, crowded);
     return false;
 }
 
@@ -2355,6 +2462,7 @@ void JoinLanSession(const session::LanHost& host);
 void RunMenuCommand(const ui::Command& command);
 bool PartnerConnected(double now);
 bool DebugFastTravel(const std::string& arg);
+bool DebugInteract(const std::string& arg);
 bool BlackScreenActive();
 void ProbeStory();
 void ProbeSaves();
@@ -2637,6 +2745,11 @@ void UpdateDebugTools(double now) {
         wchar_t arg[256]{};
         GetPrivateProfileStringW(L"Debug", L"Arg", L"", arg, 256, path.c_str());
         success = DebugFastTravel(Narrow(std::wstring(arg)));
+    }
+    else if (command == DebugCommand::interact) {
+        wchar_t arg[256]{};
+        GetPrivateProfileStringW(L"Debug", L"Arg", L"", arg, 256, path.c_str());
+        success = DebugInteract(Narrow(std::wstring(arg)));
     }
     else if (command == DebugCommand::moveBy) {
         wchar_t arg[256]{};
@@ -5352,8 +5465,11 @@ bool SpawnProxy(const FVector& at, double now) {
     g_proxy.health = -1;
     g_proxy.settleAt = now + 1.5;
     Call proxyFaction(pawn, "GetFactionType");
-    Log("enemies: partner stand-in %s player faction=%u set=%d now=%d brain stopped=%d pinned=%d", Name(pawn).c_str(),
-        playerFaction, factioned, proxyFaction.invoke() ? proxyFaction.get<uint8_t>("ReturnValue") : 255, stopped, pinned);
+    UObject* attackManager = Prop(pawn, "m_pBendAttackManager");
+    Log("enemies: partner stand-in %s player faction=%u set=%d now=%d brain stopped=%d pinned=%d attack manager %s",
+        Name(pawn).c_str(), playerFaction, factioned,
+        proxyFaction.invoke() ? proxyFaction.get<uint8_t>("ReturnValue") : 255, stopped, pinned,
+        IsLive(attackManager) ? Name(attackManager->cls).c_str() : "none");
     return true;
 }
 
@@ -5439,6 +5555,8 @@ void UpdatePartnerProxy(double now) {
             FVector p = loc.get<FVector>("ReturnValue");
             if (Distance(p, at) >= Distance(p, localAt) || Distance(p, at) > 4000) continue;
             auto controller = Prop(e.pawn, "Controller");
+            Call current(controller, "GetCurrentTargetPawn");
+            if (current.invoke() && current.get<UObject*>("ReturnValue") == g_proxy.pawn) continue;
             if (g_mission.flags & kMissionStealth) {
                 Call target(controller, "GetCurrentTargetPawn");
                 bool fighting = target.invoke() && target.get<UObject*>("ReturnValue") != nullptr;
@@ -5455,6 +5573,12 @@ void UpdatePartnerProxy(double now) {
     if (now >= g_proxy.nextReport) {
         g_proxy.nextReport = now + 15;
         int onProxy = 0, onHost = 0, total = 0, dead = 0;
+        float nearest = -1;
+        int awareness = -1;
+        FVector proxyAt{};
+        Call proxyWhere(g_proxy.pawn, "K2_GetActorLocation");
+        bool proxyKnown = IsLive(g_proxy.pawn) && proxyWhere.invoke();
+        if (proxyKnown) proxyAt = proxyWhere.get<FVector>("ReturnValue");
         for (const auto& e : g_enemySources) {
             if (e.friendly) continue;
             if (!IsLive(e.pawn) || !Alive(e.pawn)) {
@@ -5466,12 +5590,23 @@ void UpdatePartnerProxy(double now) {
             if (!target.invoke()) continue;
             ++total;
             auto t = target.get<UObject*>("ReturnValue");
-            onProxy += t == g_proxy.pawn;
-            onHost += t == g_pawn;
+            onProxy += t && t == g_proxy.pawn;
+            onHost += t && t == g_pawn;
+            Call loc(e.pawn, "K2_GetActorLocation");
+            if (t && t == g_proxy.pawn && proxyKnown && loc.invoke()) {
+                FVector p = loc.get<FVector>("ReturnValue");
+                float d = std::sqrt((p.x - proxyAt.x) * (p.x - proxyAt.x) + (p.y - proxyAt.y) * (p.y - proxyAt.y) +
+                                    (p.z - proxyAt.z) * (p.z - proxyAt.z));
+                if (nearest < 0 || d < nearest) {
+                    nearest = d;
+                    Call aware(controller, "GetAwarenessOfPawn");
+                    awareness = aware.set("PawnInQuestion", g_proxy.pawn).invoke() ? aware.get<uint8_t>("ReturnValue") : 255;
+                }
+            }
         }
         if (total || dead)
-            Log("enemies: %d living streamed enemies target the partner %d, the local player %d (%d dead)",
-                total, onProxy, onHost, dead);
+            Log("enemies: %d living streamed enemies target the partner %d (nearest %.0f cm, awareness %d), the local "
+                "player %d (%d dead)", total, onProxy, nearest, awareness, onHost, dead);
         if (g_proxy.stealthSkipped) {
             Log("enemies: stealth mission '%s': %u awareness updates for the partner withheld from enemies "
                 "that are not fighting", g_mission.code.c_str(), g_proxy.stealthSkipped);
@@ -5513,7 +5648,14 @@ void OnEnemySwing(UObject* notify, UObject* fn, void* parms) {
     FVector p = a.get<FVector>("ReturnValue"), q = b.get<FVector>("ReturnValue");
     float dx = p.x - q.x, dy = p.y - q.y, dz = p.z - q.z;
     float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-    if (distance > kProxySwingReach) return;
+    if (distance > kProxySwingReach) {
+        static double nextLog = 0;
+        if (Now() >= nextLog) {
+            nextLog = Now() + 5;
+            Log("enemies: %s swung at the partner from %.0f cm; out of reach", Name(pawn).c_str(), distance);
+        }
+        return;
+    }
     float damage = SwingDamage(pawn);
     SendPartnerStrike(damage, Now());
     Log("enemies: %s swung at the partner from %.0f cm; forwarded %.0f", Name(pawn).c_str(), distance, damage);
@@ -5858,9 +6000,50 @@ bool DebugFastTravel(const std::string& arg) {
     return DebugError("No fast-travel location matches the argument");
 }
 
+// The nearest interactable (bedroll, door, pickup) whose name contains `arg`: a far one is approached first, a
+// near one is used as if its hold prompt had completed.
+bool DebugInteract(const std::string& arg) {
+    static UObject* interactClass = FindClass("BendBasicInteract");
+    Call me(g_pawn, "K2_GetActorLocation");
+    if (!interactClass || !IsLive(g_pawn) || !me.invoke()) return DebugError("interact needs a gameplay pawn");
+    FVector at = me.get<FVector>("ReturnValue"), where{};
+    UObject* best = nullptr;
+    float bestDistance = 1e30f;
+    for (int32_t i = 0, count = ObjectCount(); i < count; ++i) {
+        auto o = ObjectAt(i);
+        if (!o || !o->cls || !o->outer || IsDefaultOrArchetype(o) || !ClassIsA(o->cls, interactClass) || !IsLive(o) ||
+            Name(o).find(arg) == std::string::npos) continue;
+        Call loc(o, "K2_GetActorLocation");
+        if (!loc.invoke()) continue;
+        auto p = loc.get<FVector>("ReturnValue");
+        float d = std::sqrt((p.x - at.x) * (p.x - at.x) + (p.y - at.y) * (p.y - at.y) + (p.z - at.z) * (p.z - at.z));
+        if (d < bestDistance) best = o, bestDistance = d, where = p;
+    }
+    if (!best) return DebugError("No interactable matches the argument");
+    uint8_t inside = 0, enabled = 0, interacting = 0;
+    GetProp(best, "InsideInteractRange", inside);
+    GetProp(best, "InteractCurrentlyEnabled", enabled);
+    GetProp(best, "Interacting", interacting);
+    Log("interact: %s %.1f m away at (%.0f %.0f %.0f) in range=%d enabled=%d interacting=%d", Name(best).c_str(),
+        bestDistance / 100, where.x, where.y, where.z, inside, enabled, interacting);
+    if (bestDistance > 250) {
+        FVector spot{where.x, where.y, where.z + 100};
+        if (!SpotBeside(where, 0, spot, 120)) Log("interact: no free spot beside it; standing on it");
+        Call(Prop(g_pawn, "CharacterMovement"), "StopMovementImmediately").invoke();
+        Call(g_pawn, "K2_SetActorLocation").set("NewLocation", spot).setBool("bSweep", false).setBool("bTeleport", true)
+            .invoke();
+        Log("interact: moved beside it; run interact again to use it");
+        return true;
+    }
+    bool used = Call(best, "OnInputSucceeded").invoke();
+    Log("interact: used %s (%d)", Name(best).c_str(), used);
+    return used || DebugError("OnInputSucceeded failed");
+}
+
 // Guest: travel along when the host fast travels away from them.
 struct RegroupState {
     bool travelling = false;
+    bool atSpot = false;
     double started = 0;
     TravelSpot spot;
     int follows = 0;
@@ -5883,10 +6066,17 @@ void UpdateRegroup(double now) {
         Call me(g_pawn, "K2_GetActorLocation");
         if (!IsLive(g_pawn) || !me.invoke()) return;
         auto at = me.get<FVector>("ReturnValue");
-        bool arrived = std::hypot(at.x - r.spot.local.x, at.y - r.spot.local.y) < 3000 && !BlackScreenActive();
-        if (!arrived && now - r.started > 90) {
+        bool there = std::hypot(at.x - r.spot.local.x, at.y - r.spot.local.y) < 3000;
+        bool black = BlackScreenActive();
+        bool arrived = there && !black;
+        // Encampments stream many sublevels; a second game on the same PC kept the black screen up for 2 min.
+        if (!arrived && now - r.started > 240) {
             r.travelling = false;
-            Log("regroup: fast travel did not arrive within 90 s");
+            Log("regroup: fast travel did not arrive within 240 s (at the spot=%d black screen=%d)", there, black);
+        }
+        if (there && black && !r.atSpot) {
+            r.atSpot = true;
+            Log("regroup: at the spot after %.1f s; waiting for the black screen to end", now - r.started);
         }
         if (!arrived || now - r.started < 3 || g_motion.Empty()) return;
         r.travelling = false;
@@ -5921,7 +6111,7 @@ void UpdateRegroup(double now) {
     FVector local{target.x - origin.x, target.y - origin.y, target.z - origin.z};
     auto spots = TravelSpots(local, origin);
     if (!spots.empty() && spots.front().distance < 8000 && EndPassenger(false) && RequestFastTravel(spots.front())) {
-        r = {true, now, spots.front(), r.follows};
+        r = {true, false, now, spots.front(), r.follows};
         Log("regroup: host fast travelled %.0f m to %s; following", regroup::Horizontal(g_regroup.From(), target) / 100,
             Name(spots.front().actor).c_str());
         ui::Notify("Theys Gone", "Travelling with " + g_remoteName);

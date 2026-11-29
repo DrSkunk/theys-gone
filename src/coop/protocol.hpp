@@ -7,7 +7,7 @@
 namespace coop {
 
 constexpr uint32_t kMagic = 0x4F434744; // "DGCO"
-constexpr uint16_t kProtocolVersion = 14;
+constexpr uint16_t kProtocolVersion = 15;
 
 enum StateFlags : uint16_t {
     kHasPawn = 1 << 0,
@@ -34,6 +34,7 @@ enum StateFlags : uint16_t {
 enum ExtraFlags : uint8_t {
     kLeaving = 1 << 0,    // goodbye: the sender is ending or leaving the session; flags must be 0 and nothing else applies
     kFlashlight = 1 << 1, // the sender's flashlight is on
+    kSleeping = 1 << 2,   // guest (v15): its bed fast-forwards the clock; worldTimeOfDay carries its time of day
 };
 
 struct SessionOptions {
@@ -110,7 +111,7 @@ inline bool DecodeState(const char* data, int len, StatePacket& out) {
         (out.flags & ~(kHasPawn | kInVehicle | kHasBike | kPassenger | kFriendlyFire |
                        kAcceptPassengers | kAlive | kSyncBikes | kWorldState | kSyncEnemies | kSeparated | kMenuPause |
                        kHostSave | kObjectiveSync | kFreeRoam | kPawnEnemies))) return false;
-    if (out.extra & ~(kLeaving | kFlashlight)) return false;
+    if (out.extra & ~(kLeaving | kFlashlight | kSleeping)) return false;
     if ((out.extra & kLeaving) && (out.flags != 0 || out.extra != kLeaving)) return false;
     const float values[] = {out.pos[0], out.pos[1], out.pos[2], out.yaw, out.pitch,
                             out.vel[0], out.vel[1], out.vel[2], out.bikePos[0], out.bikePos[1], out.bikePos[2],
@@ -121,6 +122,8 @@ inline bool DecodeState(const char* data, int len, StatePacket& out) {
     if (out.jacket > 6 || out.trousers > 6 || out.capColor > 6 || out.cap > 1 ||
         out.damage < 0 || out.damage > 1000 || out.health < 0 || out.health > 100000 || out.attackKind > 2 ||
         (out.actions & ~(kAiming | kCrouched | kReloading)) || out.weaponType > kWeaponMelee) return false;
+    if ((out.flags & kWorldState) && (out.extra & kSleeping)) return false;
+    if ((out.extra & kSleeping) && (out.worldTimeOfDay < 0 || out.worldTimeOfDay > 24)) return false;
     if ((out.flags & kWorldState) &&
         (out.worldTimeOfDay < 0 || out.worldTimeOfDay > 24 ||
          out.worldRelativeTime < 0 || out.worldRelativeTime > 1)) return false;
