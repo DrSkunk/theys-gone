@@ -31,6 +31,7 @@ they are not normal play.
 ```sh
 poetry install   # Python tooling; never create your own venv
 make test        # C++ protocol/motion/combat and Python unit tests
+make mutation    # rule twins: each disabled save/story/mission rule must fail the tests
 make build       # package/TheysGone.asi and branding pak
 make dist        # versioned zip and SHA-256
 git diff --check

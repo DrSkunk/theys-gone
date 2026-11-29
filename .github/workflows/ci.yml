@@ -31,6 +31,8 @@ jobs:
         run: poetry install --no-interaction
       - name: Run tests
         run: make test CXX=g++
+      - name: Run rule mutation twins
+        run: make mutation CXX=g++
 
   build:
     name: Build ASI

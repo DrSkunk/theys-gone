@@ -4,6 +4,8 @@
 #include <cstring>
 #include <string_view>
 
+#include "mutation.hpp"
+
 namespace coop {
 
 // Story progress, host to guest. The host's save is authoritative: the guest compares saved job and
@@ -54,6 +56,7 @@ struct StorySignature {
 // Open-world activities (infestations, ambush zones, NERO sites, hordes, encounter zones) activate and
 // reset with the player's position, so only their completion is story progress.
 inline bool IsWorldActivityJob(std::string_view name) {
+    if (COOP_MUTANT_IS(6)) return false;
     for (std::string_view prefix : {"IZ_", "NERO_", "Horde", "BZ_"})
         if (name.starts_with(prefix)) return true;
     return name.find("_AZ_") != std::string_view::npos;
@@ -132,6 +135,7 @@ inline bool StorySequenceIsNewer(uint32_t candidate, uint32_t previous) {
 }
 
 inline bool StoryPacketIsNewer(const StoryPacket& candidate, const StoryPacket& previous) {
+    if (COOP_MUTANT_IS(11)) return true;
     return candidate.session != previous.session || StorySequenceIsNewer(candidate.sequence, previous.sequence);
 }
 
@@ -174,17 +178,25 @@ inline bool DecodeObjectiveProgress(const char* data, int len, ObjectiveProgress
 // Guest decision: reload progress that is neither already verified nor being fetched.
 inline bool StoryNeedsResync(const StoryPacket& host, const StorySignature& mine, uint32_t lastResyncedSignature,
                              uint32_t pendingResyncSignature) {
+    if (COOP_MUTANT_IS(7)) return mine.valid && host.savedSignature && host.savedSignature != mine.hash;
     return mine.valid && host.savedSignature && host.savedSignature != mine.hash &&
            host.savedSignature != lastResyncedSignature && host.savedSignature != pendingResyncSignature;
 }
 
 // The joining player does not reload into the host's progress while the host runs a story mission.
-inline bool StoryResyncAllowed(uint8_t hostStoryMission) { return hostStoryMission == 0; }
+inline bool StoryResyncAllowed(uint8_t hostStoryMission) {
+    if (COOP_MUTANT_IS(8)) return true;
+    return hostStoryMission == 0;
+}
 
 // An in-place reload can keep landing on an older local checkpoint, so it is retried a few times only.
-inline bool AdoptedReloadAllowed(int attemptsSoFar) { return attemptsSoFar < kAdoptedReloadAttempts; }
+inline bool AdoptedReloadAllowed(int attemptsSoFar) {
+    if (COOP_MUTANT_IS(9)) return true;
+    return attemptsSoFar < kAdoptedReloadAttempts;
+}
 
 inline bool StoryResyncMatches(uint32_t expectedSignature, const StorySignature& loaded) {
+    if (COOP_MUTANT_IS(10)) return loaded.valid;
     return expectedSignature && loaded.valid && expectedSignature == loaded.hash;
 }
 

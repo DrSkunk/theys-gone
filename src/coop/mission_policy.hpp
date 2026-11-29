@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <string_view>
 
+#include "mutation.hpp"
+
 namespace coop {
 
 // What a story mission assumes about Deacon, keyed by the code in its BendMissionData asset name
@@ -138,6 +140,7 @@ inline std::string_view MissionCode(std::string_view assetName) {
 
 // Unknown or empty codes (DLC challenges, no mission) have no flags.
 inline uint16_t MissionFlags(std::string_view code) {
+    if (COOP_MUTANT_IS(12)) return 0;
     if (code.empty()) return 0;
     for (const auto& policy : kMissionPolicies)
         if (policy.code == code) return policy.flags;
@@ -146,12 +149,14 @@ inline uint16_t MissionFlags(std::string_view code) {
 
 // A driver offers the passenger seat to the partner only while no story character needs it.
 inline bool PassengerSeatOffered(bool allowPassengerSetting, uint16_t activeMissionFlags) {
+    if (COOP_MUTANT_IS(13)) return allowPassengerSetting;
     return allowPassengerSetting && !(activeMissionFlags & kMissionPillion);
 }
 
 // The partner's stand-in is normally announced to nearby enemies so they fight it. In stealth missions
 // that would alert enemies nobody has been seen by, so only enemies already fighting are told.
 inline bool ProxyAwarenessAllowed(uint16_t activeMissionFlags, bool enemyHasTarget) {
+    if (COOP_MUTANT_IS(14)) return true;
     return !(activeMissionFlags & kMissionStealth) || enemyHasTarget;
 }
 

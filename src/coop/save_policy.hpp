@@ -4,6 +4,8 @@
 #include <optional>
 #include <string>
 
+#include "mutation.hpp"
+
 // Pure path policy for the guest save sandbox (no Win32 dependencies so it can be unit-tested).
 namespace coop::savepolicy {
 
@@ -32,6 +34,7 @@ inline std::wstring LowerCopy(const std::wstring& value) {
 // Returns the path below "...\Saved\...\SaveGames\" (may be empty for the folder itself), or nothing
 // when the path is not inside a game SaveGames folder.
 inline std::optional<std::wstring> SaveGamesRelative(const std::wstring& path) {
+    if (COOP_MUTANT_IS(1)) return std::nullopt;
     std::wstring normal = Normalize(path), lower = LowerCopy(normal);
     size_t saved = lower.find(L"\\saved\\");
     if (saved == std::wstring::npos) return std::nullopt;
@@ -46,6 +49,7 @@ inline std::optional<std::wstring> SaveGamesRelative(const std::wstring& path) {
 
 // Relative components that could escape the sandbox are refused.
 inline bool SafeRelative(const std::wstring& relative) {
+    if (COOP_MUTANT_IS(2)) return true;
     if (!relative.empty() && (relative.front() == L'\\' || relative.find(L':') != std::wstring::npos)) return false;
     size_t start = 0;
     while (start <= relative.size()) {
@@ -63,6 +67,7 @@ inline std::wstring SandboxPath(const std::wstring& root, const std::wstring& re
 }
 
 inline bool IsWriteOpen(uint32_t access, uint32_t disposition) {
+    if (COOP_MUTANT_IS(3)) return false;
     constexpr uint32_t writeMask = kGenericAll | kGenericWrite | kWriteData | kAppendData | kWriteEa |
                                    kWriteAttributes | kDelete | kWriteDac | kWriteOwner;
     // OPEN_ALWAYS creates a missing file even with read-only access.
@@ -72,6 +77,7 @@ inline bool IsWriteOpen(uint32_t access, uint32_t disposition) {
 
 // Opening an existing file for modification must start from the original contents.
 inline bool NeedsCopyOnWrite(uint32_t disposition) {
+    if (COOP_MUTANT_IS(4)) return false;
     return disposition == kOpenExisting || disposition == kOpenAlways;
 }
 
@@ -81,6 +87,7 @@ inline constexpr double kSandboxReleaseSeconds = 3;
 // A guest in a session that shares the host's save needs an active sandbox; without one the session's
 // progress would be written into the guest's real saves, so the guest must leave.
 inline bool GuestMustLeaveUnprotected(bool hostSave, bool guest, bool sandboxActive) {
+    if (COOP_MUTANT_IS(5)) return false;
     return hostSave && guest && !sandboxActive;
 }
 

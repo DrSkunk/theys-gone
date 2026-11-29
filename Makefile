@@ -1,4 +1,4 @@
-.PHONY: test test-protocol inspect build dist
+.PHONY: test test-protocol mutation inspect build dist
 
 VERSION ?= $(shell tr -d '[:space:]' < version.txt)
 DIST := dist/TheysGone-$(VERSION)
@@ -10,6 +10,10 @@ test-protocol:
 	@bin=$$(mktemp /tmp/theys-gone-protocol.XXXXXX); \
 	trap 'rm -f "$$bin"' EXIT; \
 	$(CXX) -std=c++20 -Wall -Wextra -Werror tools/test_protocol.cpp -o "$$bin" && "$$bin"
+
+# Each rule twin disables one save, story or mission rule; the tests must fail for every twin.
+mutation:
+	CXX="$(CXX)" bash tools/mutation_twins.sh
 
 inspect:
 	@poetry run python tools/engine_discovery.py --exe "$(EXE)" --manifest "$(MANIFEST)" --inventory config/steam-19221447.json
