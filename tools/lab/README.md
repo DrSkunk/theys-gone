@@ -73,6 +73,42 @@ The game polls held keys, so use `hold` for game controls (`$L hold host e`
 mounts the bike, `$L hold guest F9` boards the partner's); `key` taps keys
 for menus.
 
+## Scenarios
+
+`scenario.py` (on the lab PC) or `labctl.py` (from the development
+machine, over SSH) runs a whole paired session and scores it PASS/FAIL from
+each game's `snapshot` JSON. Each run archives both logs, snapshots,
+screenshots and `results.json`, and checks that the base copy's saves are
+unchanged.
+
+```sh
+make build
+tools/lab/labctl.py run coop            # sync, upload package/TheysGone.asi, start
+tools/lab/labctl.py wait && tools/lab/labctl.py fetch
+```
+
+| Scenario | What it scores |
+|---|---|
+| `pair` | Both games reach gameplay, the guest joins the host's save |
+| `dropinout` | Join from the title, leave, own save again, hot rejoin, guest crash |
+| `coop` | Flashlights, time, weather, enemies, 100–800 m apart, a guest checkpoint reload, teleports, story |
+| `story` | A guest joins a host further ahead, inside the host's next mission trigger; the host starts that mission |
+| `catchup` | The host completes a job in free roam and the guest reloads onto its new save beside it; the guest waits while the host plays PBC2 into PBC3 |
+| `midjoin` | A guest joins while the host plays PBC2: it gets the host's open-world save, runs no mission copy and stays beside the host into PBC3 |
+| `travel` | The host fast travels: a guest nearby travels along and lands beside it with its bike; a guest 450 m away stays and teleports instead |
+| `edges` / `edges-late` | The host alone walks out in four directions to find where the play area ends (base or later save) |
+
+`story`, `catchup`, `midjoin`, `travel` and `edges-late` need a later save (`THEYS_GONE_LAB_LATE_SAVE`,
+default `tools/saves/deck-missionstart-823.sav`, not committed). On the
+base save the prologue's play area ends about 1100 m east of the start;
+walking past it reloads the checkpoint.
+
+Each run's archive holds both games' `TheysGone.log`, snapshots, screenshots
+and `results.json`, plus `<name>-wine.log` (Wine output) and any UE logs or
+crash folders. The shipping game writes no crash report of its own; the ASI
+logs faults as `fault: exception ... at <module>+<offset>` (see
+[Development](../../docs/DEVELOPMENT.md#build-and-test)).
+
 ## Limitations
 
 - The lab tests LAN UDP only. It cannot cover Steam transport work (lobbies,

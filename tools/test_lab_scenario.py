@@ -1,0 +1,64 @@
+import importlib.util
+import tempfile
+import unittest
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("scenario", Path(__file__).parent / "lab" / "scenario.py")
+scenario = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(scenario)
+
+
+class VerdictTests(unittest.TestCase):
+    def test_skip_or_no_checks_is_not_a_pass(self):
+        checks = scenario.Checks()
+        self.assertEqual(checks.verdict(), "INCOMPLETE")
+        checks.check("ran", True)
+        self.assertEqual(checks.verdict(), "PASS")
+        checks.skip("never ran", "no partner")
+        self.assertEqual(checks.verdict(), "INCOMPLETE")
+        checks.check("broke", False)
+        self.assertEqual(checks.verdict(), "FAIL")
+
+
+class SaveTreeTests(unittest.TestCase):
+    def test_reports_changed_added_and_removed_files(self):
+        before = {"a": "1", "b": "2", "c": "3"}
+        self.assertEqual(scenario.tree_changes(before, {"a": "1", "b": "9", "d": "4"}), ["b", "c", "d"])
+        self.assertEqual(scenario.tree_changes(before, dict(before)), [])
+
+
+class GuestStateTests(unittest.TestCase):
+    def test_settled_guest_needs_a_finished_adopted_load(self):
+        state = {"connected": True, "pawn": True, "health": 1.0,
+                 "save": {"adopted": True, "pinned": False, "loading": False, "verifying": False}}
+        self.assertTrue(scenario.settled_guest(state))
+        for key, value in (("pinned", True), ("loading", True), ("verifying", True), ("adopted", False)):
+            with self.subTest(key=key):
+                self.assertFalse(scenario.settled_guest({**state, "save": {**state["save"], key: value}}))
+        self.assertFalse(scenario.settled_guest({**state, "connected": False}))
+        self.assertFalse(scenario.settled_guest({**state, "health": 0}))
+
+
+class UseSaveTests(unittest.TestCase):
+    def test_save_replaces_every_save_but_the_profile_in_each_folder(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            late = root / "late.sav"
+            late.write_bytes(b"late")
+            lab = scenario.Lab.__new__(scenario.Lab)
+            lab.commands = open(root / "commands.log", "w", encoding="utf-8")
+            lab.saves = lambda name: root / "Saved"
+            for folder in (root / "Saved" / "76561197999558802" / "SaveGames", root / "Saved" / "SaveGames"):
+                folder.mkdir(parents=True)
+                for name in ("autosave01.sav", "slot01.sav", "profile.sav"):
+                    (folder / name).write_bytes(b"old")
+            lab.use_save("host", late)
+            lab.commands.close()
+            for folder in (root / "Saved" / "76561197999558802" / "SaveGames", root / "Saved" / "SaveGames"):
+                self.assertEqual(sorted(path.name for path in folder.iterdir()), ["profile.sav", "slot01.sav"])
+                self.assertEqual((folder / "slot01.sav").read_bytes(), b"late")
+                self.assertEqual((folder / "profile.sav").read_bytes(), b"old")
+
+
+if __name__ == "__main__":
+    unittest.main()

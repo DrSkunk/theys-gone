@@ -64,15 +64,21 @@ EOF
 }
 
 # Saves live under Saved/<SteamID64>; they load under any account, so an instance run by another account
-# gets a copy of the base copy's saves.
+# gets a copy of the base copy's saves. Without a signed-in Steam user the game reads Saved/SaveGames
+# instead, so that folder gets a copy too.
 seed_saves() {
     local dir="$1" account="$2" saved source
     saved="$dir/prefix/pfx/drive_c/users/steamuser/AppData/Local/BendGame/Saved"
-    [ -n "$account" ] && [ ! -d "$saved/$account" ] || return 0
     source="$(find "$saved" -mindepth 2 -maxdepth 2 -type d -name SaveGames -printf '%h\n' 2>/dev/null | head -1)"
     [ -n "$source" ] || return 0
-    cp -a --reflink=auto "$source" "$saved/$account"
-    echo "copied saves from $(basename "$source") for account $account"
+    if [ -n "$account" ] && [ ! -d "$saved/$account" ]; then
+        cp -a --reflink=auto "$source" "$saved/$account"
+        echo "copied saves from $(basename "$source") for account $account"
+    fi
+    if [ ! -d "$saved/SaveGames" ]; then
+        cp -a --reflink=auto "$source/SaveGames" "$saved/SaveGames"
+        echo "copied saves from $(basename "$source") for a game without a Steam user"
+    fi
 }
 
 cmd_create() {

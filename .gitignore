@@ -14,3 +14,5 @@ dist/
 .DS_Store
 apitoken
 sshpw
+lab-runs/
+*.sav
