@@ -175,9 +175,10 @@ with the host's missions.
    calls but still left the moved member 2937 cm from its target during the
    override and 3147 cm away afterward. This does not establish that native
    movement resumed, since the override never held the position.
-   *Next:* inspect manager-owned member state for a persistent native update
-   path; verify lifecycle and 100+ member performance. Continue checking
-   damage attribution and two-PC behavior.
+   *Next:* test `CrowdManagerActor.GenerateCrowdMember(Transform, Group)` at a
+   known remote position and whether group waypoint/POI controls can steer a
+   local horde. No reflected per-member position writer was found. Then verify
+   lifecycle, 100+ member performance, damage attribution and two-PC behavior.
    *Start:* `FinishEnemyScan` and `SharedEnemy` in `coop.cpp`,
    `src/coop/enemy.hpp` (`kEnemyMaxStreamed`, packets), `BendCrowdGroupHorde`
    and `HordeSwarmerPawn_C` in the reflection dump.

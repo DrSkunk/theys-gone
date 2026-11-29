@@ -26,7 +26,7 @@ Sections are not in chronological order. Index by date:
 | 2026-10-31 | Weapon-wheel and pause timing; Shared menu pause; Co-op review scenarios |
 | 2026-11-01 | Native host load and fast travel; Death, sleep and travel follow-up |
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
-| 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe |
+| 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -5107,3 +5107,27 @@ separate-PC behavior.
   Continue testing damage-source attribution and real-hit behavior.
 - **Cleanup:** disposable host and guest clones were destroyed. Archive:
   `<archive>/horde-20261129T174423/`.
+
+## Crowd placement and behavior API review (2026-11-29, one PC, guest)
+
+- **Question:** does the reflected crowd API expose a persistent per-member
+  transform writer, or only read, spawn and group-behavior operations?
+- **Evidence:** runtime reflection from the guest in
+  `<archive>/horde-20261129T170501/guest-reflection.txt`, protocol v15,
+  ASI SHA-256
+  `e90c3b4a91a7e41f7c3783846bb4d2b86fa7f946eb7866fbf1ec2b9cd56246d6`.
+- **Observed:**
+  - `BendCrowdFunctionLibrary` exposes member handle, location, transform and
+    alive-state readers, plus kill/destroy operations; no per-member
+    transform setter is reflected.
+  - `CrowdManagerActor` exposes `GenerateCrowdMember(Transform, Group)` and
+    group-level crowd settings. `BendCrowdGroup` exposes waypoint/POI
+    controls, while `BendCrowdController` exposes member possession and
+    transfer between controllers.
+- **Derived:** the reflected surface offers member creation and group-level
+  behavior control, not a persistent per-member position update. Whether a
+  generated member stays near its requested spawn transform, or group
+  waypoint control can track the host horde, remains untested.
+- **Next:** in the disposable lab, measure a manager-generated member at a
+  known position after native updates, then test group waypoint/POI steering
+  before designing networked horde mirroring.
