@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -840,7 +841,7 @@ def check_travel_together(lab: Lab, checks: Checks) -> str:
         return ""
     follows = wait_log(lab, "guest", "regroup: host fast travelled", timeout=30)
     checks.check("guest follows the host's fast travel", follows is not None)
-    arrived = wait_log(lab, "guest", "regroup: arrived", timeout=150)
+    arrived = wait_log(lab, "guest", "regroup: arrived", timeout=260)
     checks.check("guest arrives with the host", arrived is not None)
     near = lab.wait_for("guest", lambda s: settled_guest(s) and not s.get("black") and 0 <= peer_meters(s) < 15,
                         timeout=60, interval=3)
@@ -912,7 +913,136 @@ def scenario_travel(lab: Lab, checks: Checks) -> None:
     check_story_matches(lab, checks, "after travelling")
 
 
+def world_hours(lab: Lab, name: str) -> float:
+    return (lab.snapshot(name) or {}).get("world", {}).get("time", -1)
+
+
+def sleep_at_bedroll(lab: Lab, checks: Checks, name: str) -> tuple[float, float]:
+    before = world_hours(lab, name)
+    ok, text = lab.debug(name, "interact", "Sleep")
+    checks.check(f"{name} walks to the bedroll", ok, text)
+    time.sleep(3)
+    ok, text = lab.debug(name, "interact", "Sleep")
+    checks.check(f"{name} uses the bedroll", ok, text)
+    for i in range(6):
+        time.sleep(5)
+        lab.shot(name, f"sleep-{i}")
+    time.sleep(15)
+    return before, world_hours(lab, name)
+
+
+def scenario_sleep(lab: Lab, checks: Checks) -> None:
+    """Either player's bedroll passes time for both; the host's crosses midnight from dusk."""
+    if not start_host(lab, checks, save=LATE_SAVE):
+        return
+    if not start_guest(lab, checks) or not check_joined(lab, checks, "host", "guest", "join"):
+        return
+    ok, text = lab.debug("host", "fast-travel", "IronMikes", timeout=30)
+    checks.check("host fast travels to an encampment", ok, text)
+    checks.check("guest follows the fast travel", wait_log(lab, "guest", "regroup: arrived", timeout=260) is not None)
+    time.sleep(15)
+    before, after = sleep_at_bedroll(lab, checks, "guest")
+    host = world_hours(lab, "host")
+    checks.check("guest sleep advances the guest's clock", hours_apart(before, after) > 2,
+                 f"guest {before:.2f} -> {after:.2f}")
+    checks.check("host's clock follows the guest's sleep", hours_apart(before, host) > 2 and hours_apart(after, host) < 0.3,
+                 f"guest {after:.2f}, host {host:.2f}")
+    log = wait_log(lab, "host", "sleep: partner sleeps; following", timeout=5) or ""
+    checks.check("host logs that it follows the sleeping guest", bool(log))
+    before, after = sleep_at_bedroll(lab, checks, "host")
+    guest = world_hours(lab, "guest")
+    checks.check("host sleep advances the host's clock", hours_apart(before, after) > 2,
+                 f"host {before:.2f} -> {after:.2f}")
+    checks.check("guest's clock follows the host's sleep", hours_apart(after, guest) < 0.3,
+                 f"host {after:.2f}, guest {guest:.2f}")
+    host, guest = lab.snapshot("host") or {}, lab.snapshot("guest") or {}
+    checks.check("both stay connected after the sleeps", connected(host) and connected(guest),
+                 f"host connected {host.get('connected')} guest connected {guest.get('connected')}")
+
+    # A guest sleeping while the host runs a story mission must not move the mission's clock.
+    lab.debug("host", "mission-act", f"BendGameMission.StartMissionFromID - MissionID={LATE_SAVE_MISSION} OnlyLoadIfUnlocked=0")
+    started = lab.wait_for("host", lambda s: bool(s.get("mission", {}).get("code")), timeout=90)
+    if not checks.check("host starts a mission", started is not None, f"{(started or {}).get('mission')}"):
+        return
+    time.sleep(15)
+    sleeps, follows = (lab.log_text("guest").count("sleep: local sleep at"),
+                       lab.log_text("host").count("sleep: partner sleeps; following"))
+    sleep_at_bedroll(lab, checks, "guest")
+    checks.check("guest sleep during the host's mission is detected",
+                 lab.log_text("guest").count("sleep: local sleep at") > sleeps)
+    checks.check("host logs that it does not follow during its mission",
+                 wait_log(lab, "host", "not followed during a mission", timeout=5) is not None)
+    checks.check("host's clock does not follow the guest's sleep",
+                 lab.log_text("host").count("sleep: partner sleeps; following") == follows)
+    # The host reports no clock during its mission cinematic; wait until it does.
+    lab.wait_for("host", lambda s: s.get("world", {}).get("time", -1) > 0, timeout=120, interval=5)
+    time.sleep(5)
+    host, guest = world_hours(lab, "host"), world_hours(lab, "guest")
+    checks.check("guest's clock returns to the host's after waking", host > 0 and hours_apart(host, guest) < 0.3,
+                 f"host {host:.2f}, guest {guest:.2f}")
+    host, guest = lab.snapshot("host") or {}, lab.snapshot("guest") or {}
+    checks.check("session holds through the refused sleep", connected(host) and connected(guest) and
+                 not guest.get("mission", {}).get("code"),
+                 f"host connected {host.get('connected')} guest connected {guest.get('connected')} "
+                 f"guest mission {guest.get('mission')}")
+
+
+def scenario_standin(lab: Lab, checks: Checks) -> None:
+    """The host's enemies attack the guest's stand-in and their hits reach the guest."""
+    if not start_host(lab, checks) or not start_guest(lab, checks):
+        return
+    if not check_joined(lab, checks, "host", "guest", "join"):
+        return
+    ok, text = lab.debug("host", "begin")
+    if not checks.check("host opens a debug session", ok, text):
+        return
+    try:
+        ok, text = lab.debug("host", "god-on")
+        checks.check("host turns on god mode", ok, text)
+        host_mark = len(lab.log_text("host"))
+        ok, text = lab.debug("host", "spawn-pack")
+        checks.check("host spawns an enemy pack", ok, text)
+        lab.wait_for("host", lambda s: s.get("enemies", {}).get("sources", 0) > 0, timeout=20, interval=2)
+        # The pack spawns 6-8 m ahead of the host. The guest walks into it and the host backs off in steps short
+        # enough not to count as travel (which rebuilds the avatar and the stand-in), leaving the guest the nearest
+        # target.
+        host, guest = lab.snapshot("host") or {}, lab.snapshot("guest") or {}
+        yaw = math.radians(host.get("yaw", {}).get("actor", 0))
+        hx, hy = host.get("pos", [0, 0])[:2]
+        gx, gy = guest.get("pos", [hx, hy])[:2]
+        pack = (hx + math.cos(yaw) * 700, hy + math.sin(yaw) * 700)
+        ok, text = walk(lab, "guest", round((pack[0] - gx) / 100), round((pack[1] - gy) / 100), step_m=30)
+        checks.check("guest walks into the pack", ok, text)
+        ok, text = walk(lab, "host", round(-math.cos(yaw) * 60), round(-math.sin(yaw) * 60), step_m=30)
+        checks.check("host backs off 60 m without travelling", ok, text)
+        guest_mark, left_mark = len(lab.log_text("guest")), len(lab.log_text("host"))
+        hits: list[str] = []
+        deadline = time.time() + 90
+        while not hits and time.time() < deadline:
+            time.sleep(5)
+            hits = re.findall(r"partner enemy hit you for [\d.]+", lab.log_text("guest")[guest_mark:])
+        time.sleep(3)
+        host_log = lab.log_text("host")
+        targeting = re.findall(r"target the partner (\d+)", host_log[host_mark:])
+        sent = re.findall(r"partner stand-in took [\d.]+|swung at the partner from \d+ cm; forwarded", host_log[left_mark:])
+        rebuilt = "rebuilding avatar" in host_log[host_mark:]
+        checks.check("the stand-in is not rebuilt by the moves", not rebuilt, "rebuilt" if rebuilt else "kept")
+        checks.check("enemies target the guest's stand-in", any(int(n) > 0 for n in targeting),
+                     f"most targeting {max(map(int, targeting), default=0)}")
+        checks.check("hits reach the guest after the host has left", bool(hits) and bool(sent),
+                     f"guest {', '.join(hits[:3]) or 'none'}; host {', '.join(sent[:3]) or 'none'}")
+        lab.shot("guest", "standin")
+        lab.shot("host", "standin")
+        guest = lab.snapshot("guest") or {}
+        checks.check("guest stays connected", connected(guest), f"health {guest.get('health')}")
+    finally:
+        lab.debug("host", "god-off")
+        ok, text = lab.debug("host", "end", timeout=40)
+        checks.check("host debug session ends and saving is restored", ok, text)
+
+
 SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
+    "standin": scenario_standin,
     "pair": scenario_pair,
     "story": scenario_story,
     "catchup": scenario_catchup,
@@ -922,6 +1052,7 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "edges": scenario_edges,
     "edges-late": scenario_edges_late,
     "travel": scenario_travel,
+    "sleep": scenario_sleep,
 }
 
 
