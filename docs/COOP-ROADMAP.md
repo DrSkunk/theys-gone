@@ -327,16 +327,30 @@ with the host's missions.
    A direct-launch title baseline also crashed on the Steam IPC thread with
    the co-op ASI removed from its clone; the loader remained, so the cause
    is not isolated to a specific component.
-   *Next:* investigate the shutdown failures and obtain independent exit
-   verification before treating lab cleanup as reliable. Determine how to
-   observe and restore all POI controller state
-   before any further setter probes: static analysis shows that `GetPOI`
-   does not expose every field the setters can modify. Group POI mutation
-   probes are disabled until then. Investigate group waypoint steering
-   with the same safety requirement and validate the statically traced
-   crowd matrix table against live reflected transforms. No reflected
-   per-member position writer was found, and the table's role in simulation
-   is unknown ([getter trace](REPLICATION-RESEARCH.md#crowd-matrix-getter-trace-2026-11-29-static-analysis)).
+   A fresh supervised paired run, `horde-20261130T182212` (31 PASS,
+   3 FAIL, 5 SKIP), again showed 120 host natural crowd members and 0 on the
+   guest; the guest generated 120 locally. Both clients joined, rendered
+   avatars and matched story. Five horde-class pawn replicas preceded 101
+   forwarded hits, with no hit before the first replica, and one unstreamed
+   stand-in hit was blocked. The collision-supported manager spawn remained
+   102 cm from its target, but the component transform override missed by
+   3,082 cm. The host exited with Windows code 0 but had an OS-recorded
+   shutdown SIGSEGV; the guest's Windows code was also 0, with clean exit
+   still unverified. Guest-own and base saves matched their baselines, and
+   both clones were retained and archived intact
+   ([latest horde run](REPLICATION-RESEARCH.md#horde-revalidation-after-windows-exit-diagnostics-2026-11-30-one-pc-two-games-lan)).
+   `FinishEnemyScan` selects AI pawns, while the 120 crowd members are
+   reported through the separate crowd-group/member diagnostics. Increasing
+   the AI-pawn cap alone is therefore not a horde-replication fix.
+   *Next:* design a dedicated crowd-member stream and determine how the
+   guest can safely render and track moving members; do not mutate POI or
+   waypoint controller state until its pending fields and restoration are
+   understood. Keep clean shutdown as SKIP when no independent native-exit
+   proof exists, and continue treating the shutdown SIGSEGV cause as
+   unknown. Validate the statically traced crowd matrix table against live
+   reflected transforms; no reflected per-member position writer has been
+   found, and the table's role in simulation is unknown
+   ([getter trace](REPLICATION-RESEARCH.md#crowd-matrix-getter-trace-2026-11-29-static-analysis)).
    Then verify lifecycle,
    100+ member performance, damage attribution and two-PC behavior.
    *Start:* `FinishEnemyScan` and `SharedEnemy` in `coop.cpp`,

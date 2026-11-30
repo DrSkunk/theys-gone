@@ -27,7 +27,7 @@ Sections are not in chronological order. Index by date:
 | 2026-11-01 | Native host load and fast travel; Death, sleep and travel follow-up |
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
 | 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review; Native crowd manager spawn placement; Grounded crowd placement; Title sandbox diagnostics; Title sandbox failure regression; Crowd matrix getter trace; Hot-join adoption failure |
-| 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up; Horde POI actor and shutdown follow-up |
+| 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up; Horde POI actor and shutdown follow-up; Windows exit-code diagnostics and native teardown; Horde revalidation after Windows exit diagnostics |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -6291,3 +6291,49 @@ separate-PC behavior.
   control. The fault's cause and any relationship to the separate
   gamescope shutdown crash remain unknown. Only Proton Experimental was
   installed; no alternate runtime was installed or substituted.
+
+## Horde revalidation after Windows exit diagnostics (2026-11-30, one PC, two games, LAN)
+
+- **Builds:** the isolated executable SHA-256
+  `17c2fca01d566914147a6d4924d038cb1f5a822c2829e4c45862e2bf837730b3`
+  matches build 19221447 in the repository manifest. The ASI SHA-256 was
+  `fb60852845244d51fe9fda90a9fca1dd35d1d6ae9fe2a1a9d795a86a44d40eb3`.
+- **Run:** `horde-20261130T182212`, 592 seconds, **FAIL** (31 PASS,
+  3 FAIL, 5 SKIP). The two isolated LAN clients joined, rendered each
+  other's avatars and matched story signature `435582d4/70`.
+- **Natural horde:** after the host's two generator calls, its active crowd
+  group reported 120 members and the host saw 120 visible crowd members.
+  The guest saw zero. The guest then generated 120 local members; a later
+  read saw 121 after the separate manager-spawn probe. This still fails
+  host-to-guest natural-horde replication.
+- **Other enemy traffic:** the guest log recorded five `swarmer_horde_c`
+  enemy-pawn replicas and 101 forwarded hits, with no hit before the first
+  replica. One unstreamed stand-in hit was blocked. These checks passed but
+  do not mean the 120 crowd-managed horde members were replicated.
+- **Crowd probes:** read-only POI inspection passed; setter/rollback probes
+  remained disabled. A manager-spawned guest-local member stayed about
+  102 cm from its collision-supported target after native updates, with the
+  visible component matching the queried transform. The separate frame
+  override failed by 3,082 cm, so native movement resuming after that
+  override remained SKIP.
+- **Shutdown and saves:** both games were quit through their native menus
+  and stopped. The host Windows supervisor reported exit code 0, but the OS
+  recorded SIGSEGV (signal 11) for game PID 22817; host clean shutdown
+  failed. The guest supervisor also reported 0, with no OS crash record;
+  clean guest shutdown remained SKIP, not PASS. Both clones were retained.
+  The guest's own save tree and the isolated base copy's saves matched
+  their baselines. After verifying the lab was idle, the clones were moved
+  intact to
+  `~/TheysGone-lab/archive/retained-horde-host-20261130T182212/` and
+  `~/TheysGone-lab/archive/retained-horde-guest-20261130T182212/`.
+- **Static interpretation:** production `FinishEnemyScan` selects from the
+  AI-pawn scan (`g_enemyScan.pawns`); the horde diagnostic separately
+  observes crowd-group members and their mesh components. Raising the
+  ordinary pawn stream cap alone would not represent this 120-member
+  crowd. A separate crowd-member replication path and a safe way to render
+  and track its moving members on the guest are still needed. The POI
+  controller's pending state remains insufficiently understood, so no
+  mutation was attempted.
+- **Scope:** this was a paired one-PC LAN run, not a two-PC, Steam-transport
+  or three-player test. Archived evidence:
+  `~/TheysGone-lab/archive/horde-20261130T182212/`.
