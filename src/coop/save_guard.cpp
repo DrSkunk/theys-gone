@@ -56,6 +56,7 @@ uint64_t g_recoverySerial = 0;
 bool g_blocked = false;
 SRWLOCK g_lock = SRWLOCK_INIT;
 SRWLOCK g_transition = SRWLOCK_INIT;
+SRWLOCK g_overlay = SRWLOCK_INIT;
 std::set<std::wstring> g_deleted; // lower-case relative paths deleted during this session
 std::set<std::wstring> g_pinned;  // lower-case adopted names protected until the next load completes
 std::atomic<bool> g_installed{false}, g_active{false}, g_exclusive{false}, g_adopted{false};
@@ -84,6 +85,7 @@ struct Mapped {
     bool refused = false;
     std::wstring path;
     std::wstring relative;
+    bool discarded = false;
 };
 
 // Until SaveGuardEnable() the hooks are pure passthrough.
@@ -91,6 +93,22 @@ std::optional<std::wstring> Guarded(const std::wstring& path) {
     if (!g_active.load()) return std::nullopt;
     return SaveGamesRelative(path);
 }
+
+// Keep path mapping, the file operation, and its deletion bookkeeping in order for guarded paths.
+struct OverlayOperation {
+    explicit OverlayOperation(bool guarded) : guarded_(guarded) {
+        if (guarded_) AcquireSRWLockExclusive(&g_overlay);
+    }
+    ~OverlayOperation() {
+        DWORD error = GetLastError();
+        if (guarded_) ReleaseSRWLockExclusive(&g_overlay);
+        SetLastError(error);
+    }
+    OverlayOperation(const OverlayOperation&) = delete;
+    OverlayOperation& operator=(const OverlayOperation&) = delete;
+private:
+    bool guarded_;
+};
 
 bool Exists(const std::wstring& path) { return real.getFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
@@ -291,10 +309,9 @@ void NotePinnedRead(const Mapped& mapped, DWORD access, DWORD disposition, HANDL
 // missing path if the file was deleted this session, otherwise the original. In exclusive mode (after
 // adopting the host's saves) reads never fall back to the original, and writes to pinned adopted files
 // go to a discard folder.
-Mapped Map(const wchar_t* path, bool write, bool copyOnWrite) {
+Mapped Map(const wchar_t* path, const std::optional<std::wstring>& relative, bool write, bool copyOnWrite) {
     Mapped mapped;
     mapped.path = path;
-    auto relative = Guarded(path);
     if (!relative) return mapped;
     mapped.guarded = true;
     mapped.relative = *relative;
@@ -310,6 +327,7 @@ Mapped Map(const wchar_t* path, bool write, bool copyOnWrite) {
     }
     if (exclusive && !relative->empty() && Pinned(*relative)) {
         mapped.path = SandboxPath(g_discard, *relative);
+        mapped.discarded = true;
         return mapped;
     }
     if (exclusive) copyOnWrite = false;
@@ -318,30 +336,38 @@ Mapped Map(const wchar_t* path, bool write, bool copyOnWrite) {
     if (copyOnWrite && !relative->empty() && !Exists(sandbox) && !Deleted(*relative) && Exists(path) &&
         !CopyFileW(path, sandbox.c_str(), TRUE))
         Log("save guard: copy-on-write failed for SaveGames\\%s (error %lu)", Narrow(*relative).c_str(), GetLastError());
-    SetDeleted(*relative, false);
     mapped.path = sandbox;
     return mapped;
+}
+
+void CommitMappedWrite(const Mapped& mapped) {
+    if (mapped.guarded && !mapped.relative.empty() && !mapped.discarded)
+        SetDeleted(mapped.relative, false);
 }
 
 HANDLE CreateFileMapped(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
                         DWORD disposition, DWORD flags, HANDLE templateFile) {
     if (!name) return real.createFileW(name, access, share, security, disposition, flags, templateFile);
+    auto relative = Guarded(name);
+    OverlayOperation overlay(relative.has_value());
     bool write = IsWriteOpen(access, disposition);
-    auto mapped = Map(name, write, NeedsCopyOnWrite(disposition));
+    auto mapped = Map(name, relative, write, NeedsCopyOnWrite(disposition));
     if (mapped.refused) {
         SetLastError(ERROR_ACCESS_DENIED);
         return INVALID_HANDLE_VALUE;
     }
     if (mapped.guarded && write)
-        Note("write", mapped.relative, mapped.path.starts_with(g_discard) ? " (discarded, host save pinned)" : "");
+        Note("write", mapped.relative, mapped.discarded ? " (discarded, host save pinned)" : "");
     bool pinnedSaveRead = mapped.guarded && !write && !mapped.relative.empty() &&
                           LowerCopy(mapped.relative).ends_with(L".sav") &&
                           (access & (GENERIC_READ | FILE_READ_DATA)) != 0 && Pinned(mapped.relative);
     HANDLE file = real.createFileW(mapped.path.c_str(), access, share, security, disposition, flags, templateFile);
-    DWORD error = file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-    if (pinnedSaveRead) NotePinnedRead(mapped, access, disposition, file, error);
+    DWORD error = GetLastError();
+    if (file != INVALID_HANDLE_VALUE && write) CommitMappedWrite(mapped);
+    if (pinnedSaveRead)
+        NotePinnedRead(mapped, access, disposition, file, file == INVALID_HANDLE_VALUE ? error : ERROR_SUCCESS);
     Trace("open", mapped.path.c_str(), file == INVALID_HANDLE_VALUE ? -static_cast<long>(error) : 0);
-    if (file == INVALID_HANDLE_VALUE) SetLastError(error);
+    SetLastError(error);
     return file;
 }
 
@@ -400,6 +426,7 @@ BOOL WINAPI HookDeleteFileW(LPCWSTR name) {
     FileOperation operation;
     auto relative = name ? Guarded(name) : std::nullopt;
     if (!relative) return real.deleteFileW(name);
+    OverlayOperation overlay(true);
     if (g_blocked || !SafeRelative(*relative)) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
@@ -428,15 +455,17 @@ BOOL WINAPI HookDeleteFileW(LPCWSTR name) {
 
 BOOL WINAPI HookMoveFileW(LPCWSTR from, LPCWSTR to) {
     FileOperation operation;
-    auto fromRelative = from ? Guarded(from) : std::nullopt;
-    auto toRelative = to ? Guarded(to) : std::nullopt;
+    if (!from || !to) return real.moveFileW(from, to);
+    auto fromRelative = Guarded(from);
+    auto toRelative = Guarded(to);
     if (!fromRelative && !toRelative) return real.moveFileW(from, to);
+    OverlayOperation overlay(true);
     if ((fromRelative && !SafeRelative(*fromRelative)) || (toRelative && !SafeRelative(*toRelative))) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    auto source = Map(from, false, false);
-    auto target = toRelative ? Map(to, true, false) : Mapped{false, false, to, {}};
+    auto source = Map(from, fromRelative, false, false);
+    auto target = Map(to, toRelative, true, false);
     if (source.refused || target.refused) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
@@ -449,63 +478,89 @@ BOOL WINAPI HookMoveFileW(LPCWSTR from, LPCWSTR to) {
         ok = CopyFileW(source.path.c_str(), target.path.c_str(), TRUE);
     else
         ok = real.moveFileW(source.path.c_str(), target.path.c_str());
-    if (ok && fromRelative && !pinnedSource) SetDeleted(*fromRelative, true);
+    DWORD error = GetLastError();
+    if (ok) {
+        if (fromRelative && !pinnedSource) SetDeleted(*fromRelative, true);
+        CommitMappedWrite(target);
+    }
     Note("move", toRelative ? *toRelative : *fromRelative, ok ? "" : " (failed)");
+    SetLastError(error);
     return ok;
 }
 
 DWORD WINAPI HookGetFileAttributesW(LPCWSTR name) {
     FileOperation operation;
     if (!name) return real.getFileAttributesW(name);
-    auto mapped = Map(name, false, false);
+    auto relative = Guarded(name);
+    OverlayOperation overlay(relative.has_value());
+    auto mapped = Map(name, relative, false, false);
     if (mapped.refused) {
         SetLastError(ERROR_ACCESS_DENIED);
         return INVALID_FILE_ATTRIBUTES;
     }
     DWORD result = real.getFileAttributesW(mapped.path.c_str());
+    DWORD error = GetLastError();
     Trace("attributes", mapped.path.c_str(), static_cast<long>(result));
+    SetLastError(error);
     return result;
 }
 
 BOOL WINAPI HookGetFileAttributesExW(LPCWSTR name, GET_FILEEX_INFO_LEVELS level, LPVOID info) {
     FileOperation operation;
     if (!name) return real.getFileAttributesExW(name, level, info);
-    auto mapped = Map(name, false, false);
+    auto relative = Guarded(name);
+    OverlayOperation overlay(relative.has_value());
+    auto mapped = Map(name, relative, false, false);
     if (mapped.refused) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
     BOOL result = real.getFileAttributesExW(mapped.path.c_str(), level, info);
+    DWORD error = GetLastError();
     Trace("attributes-ex", mapped.path.c_str(), result);
+    SetLastError(error);
     return result;
 }
 
 BOOL WINAPI HookSetFileAttributesW(LPCWSTR name, DWORD attributes) {
     FileOperation operation;
     if (!name) return real.setFileAttributesW(name, attributes);
-    auto mapped = Map(name, true, true);
+    auto relative = Guarded(name);
+    OverlayOperation overlay(relative.has_value());
+    auto mapped = Map(name, relative, true, true);
     if (mapped.refused) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    return real.setFileAttributesW(mapped.path.c_str(), attributes);
+    BOOL result = real.setFileAttributesW(mapped.path.c_str(), attributes);
+    DWORD error = GetLastError();
+    if (result) CommitMappedWrite(mapped);
+    SetLastError(error);
+    return result;
 }
 
 BOOL WINAPI HookCreateDirectoryW(LPCWSTR name, LPSECURITY_ATTRIBUTES security) {
     FileOperation operation;
     if (!name) return real.createDirectoryW(name, security);
-    auto mapped = Map(name, true, false);
+    auto relative = Guarded(name);
+    OverlayOperation overlay(relative.has_value());
+    auto mapped = Map(name, relative, true, false);
     if (mapped.refused) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    return real.createDirectoryW(mapped.path.c_str(), security);
+    BOOL result = real.createDirectoryW(mapped.path.c_str(), security);
+    DWORD error = GetLastError();
+    if (result) CommitMappedWrite(mapped);
+    SetLastError(error);
+    return result;
 }
 
 BOOL WINAPI HookRemoveDirectoryW(LPCWSTR name) {
     FileOperation operation;
     auto relative = name ? Guarded(name) : std::nullopt;
     if (!relative) return real.removeDirectoryW(name);
+    OverlayOperation overlay(true);
     if (g_blocked || !SafeRelative(*relative)) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
@@ -519,7 +574,9 @@ HANDLE WINAPI HookFindFirstFileW(LPCWSTR pattern, LPWIN32_FIND_DATAW data) {
     if (!pattern) return real.findFirstFileW(pattern, data);
     std::wstring value = pattern;
     Trace("find", pattern, g_exclusive);
-    auto mapped = Map(pattern, false, false);
+    auto relative = Guarded(pattern);
+    OverlayOperation overlay(relative.has_value());
+    auto mapped = Map(pattern, relative, false, false);
     if (mapped.refused) {
         SetLastError(ERROR_ACCESS_DENIED);
         return INVALID_HANDLE_VALUE;
@@ -547,7 +604,8 @@ BOOL WINAPI HookSetFileInformationByHandle(HANDLE file, FILE_INFO_BY_HANDLE_CLAS
     std::wstring target(rename->FileName, chars);
     auto relative = Guarded(target);
     if (!relative) return real.setFileInformationByHandle(file, type, info, size);
-    auto mapped = Map(target.c_str(), true, false);
+    OverlayOperation overlay(true);
+    auto mapped = Map(target.c_str(), relative, true, false);
     if (mapped.refused) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
@@ -559,7 +617,11 @@ BOOL WINAPI HookSetFileInformationByHandle(HANDLE file, FILE_INFO_BY_HANDLE_CLAS
     replacement->FileNameLength = static_cast<DWORD>(mapped.path.size() * sizeof(wchar_t));
     std::memcpy(replacement->FileName, mapped.path.c_str(), (mapped.path.size() + 1) * sizeof(wchar_t));
     Note("rename", *relative);
-    return real.setFileInformationByHandle(file, type, buffer.data(), static_cast<DWORD>(buffer.size()));
+    BOOL result = real.setFileInformationByHandle(file, type, buffer.data(), static_cast<DWORD>(buffer.size()));
+    DWORD error = GetLastError();
+    if (result) CommitMappedWrite(mapped);
+    SetLastError(error);
+    return result;
 }
 
 // Replaces one KERNEL32 import of the game executable and returns the previous target.

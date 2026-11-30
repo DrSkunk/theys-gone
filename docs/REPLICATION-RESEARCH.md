@@ -5915,3 +5915,31 @@ separate-PC behavior.
   the candidate return path works in a fresh game. Both isolated game slots
   remain occupied, preventing the planned live regressions. The older guest
   reported no Steam user; this does not establish a second Steam account.
+
+## Deleted save names after failed operations (2026-11-30, one PC, synthetic Wine)
+
+- **Build:** baseline `46fbcc0`; candidate ASI SHA-256
+  `404e2a61b7aaa114281f9bb44c6d53acbae9e3d2e7e830a86237d8f3aa6a712a`.
+  The executable and guard DLL used synthetic files in a disposable Wine
+  prefix, not a game installation.
+- **Steps:** delete original save names through the guard, attempt operations
+  that fail, and check direct opens, attributes and exact-name enumeration.
+  Recreate names, move and rename into them, and overlap deletes with creates.
+- **Baseline:** FAIL. Following a failed open, move, attribute change or
+  rename-by-handle, each deleted original became visible again. The synthetic
+  original files remained unchanged.
+- **Candidate:** PASS in three runs. All five failed operations, including
+  directory creation, kept deleted names hidden; successful recreation,
+  directory creation and both rename forms worked. The tested failure errors
+  and `OPEN_ALWAYS`'s `ERROR_ALREADY_EXISTS` were preserved. Concurrent
+  delete/create calls overlapped 1,785–1,845 times per run; visibility matched
+  the sandbox after each round, including rounds ending with the file absent.
+  Synthetic originals remained unchanged. The other save-guard tests passed.
+- **Derived:** clearing deletion bookkeeping only after successful guarded
+  operations fixes the reproduced visibility defect in this fixture; guarded
+  path operations are serialized with their bookkeeping.
+- **Unknown:** native Windows, actual game behavior, unhooked file operations,
+  relative handle renames and pre-adoption wildcard listings. This is not a
+  gameplay or two-PC test.
+- **Cleanup:** the harness removed its synthetic test files. The two retained
+  games were not manipulated for this test.

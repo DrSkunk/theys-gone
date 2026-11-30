@@ -54,8 +54,10 @@ pre-opened real-save handles are denied, while sandbox and unrelated
 operations still work. A writable view opened before activation must prevent
 the original-save locks from being acquired; after unmapping, activation,
 copy-on-write and lock release must succeed. It checks external deletion and
-rollback after sandbox preparation fails. Malformed save folders and a missing
-`LOCALAPPDATA` must also block activation.
+rollback after sandbox preparation fails. It verifies that failed opens,
+moves, attribute changes, directory creation and handle renames do not reveal
+previously deleted files, including concurrent delete/recreate operations.
+Malformed save folders and a missing `LOCALAPPDATA` must also block activation.
 It does not use a game installation. Never run it in the default Wine prefix:
 
 ```sh
@@ -702,9 +704,12 @@ sandbox then refuses to start. Passed a one-PC lab run on 2026-11-06.
 
 - Writes are copy-on-write: modifying an existing save first copies the
   original into the sandbox.
-- Reads prefer the sandbox copy and fall back to the real file.
-- When the guard is active, deletes and moves are redirected; deleted names
-  are hidden for the rest of the session.
+- Reads prefer the sandbox copy and otherwise fall back to the real file,
+  unless the name was deleted or the host save was adopted.
+- Hooked file deletes and `MoveFileW` hide the original name from direct reads
+  and exact lookups until it is recreated. Pinned host saves stay visible.
+  Failed operations do not reveal a deleted name; wildcard listings have the
+  limitation below.
 - Writes, file-information changes and new mappings through handles to real
   saves are denied; this includes read-only mappings. Disk handles whose
   paths cannot be resolved are also denied for these operations.

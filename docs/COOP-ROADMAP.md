@@ -122,6 +122,10 @@ with the host's missions.
    could corrupt an adopted host save and a refused sandbox deletion was
    reported as successful. A later failed resync also left the previously
    adopted host save visible; recovery now quarantines it or blocks access.
+   Synthetic Wine tests also found that failed writes and renames could reveal
+   an original file deleted in the sandbox. The candidate keeps those names
+   hidden and serializes guarded deletion and recreation; real-game and native
+   Windows behavior remain unverified.
    Pre-opened real-save handles also permitted writes, truncation and new
    mappings; the hooks now deny these operations in synthetic Wine tests.
    The guard now attempts read-sharing locks on existing local saves; a

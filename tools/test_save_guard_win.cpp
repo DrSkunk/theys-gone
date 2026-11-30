@@ -98,6 +98,7 @@ extern "C" __declspec(dllexport) bool GuardFailResyncVerification() {
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -255,6 +256,181 @@ bool WriteFileContents(const fs::path& path, const char* value, DWORD size) {
     DWORD written = 0;
     bool ok = WriteFile(file, value, size, &written, nullptr) && written == size;
     CloseHandle(file);
+    return ok;
+}
+
+bool RenameByHandle(HANDLE file, const fs::path& target) {
+    std::wstring name = target.wstring();
+    size_t bytes = offsetof(FILE_RENAME_INFO, FileName) + (name.size() + 1) * sizeof(wchar_t);
+    std::vector<unsigned char> buffer(bytes);
+    auto info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+    info->FileNameLength = static_cast<DWORD>(name.size() * sizeof(wchar_t));
+    std::memcpy(info->FileName, name.c_str(), (name.size() + 1) * sizeof(wchar_t));
+    return SetFileInformationByHandle(file, FileRenameInfo, info, static_cast<DWORD>(bytes)) != 0;
+}
+
+bool TestDeletedOverlay(const fs::path& root) {
+    const auto folder = RealSave(root).parent_path();
+    const auto opened = folder / L"deleted-open.sav";
+    const auto moved = folder / L"deleted-move.sav";
+    const auto attributed = folder / L"deleted-attributes.sav";
+    const auto renamed = folder / L"deleted-rename.sav";
+    const auto directory = folder / L"deleted-directory.sav";
+    const auto concurrent = folder / L"deleted-concurrent.sav";
+    const auto source = root / L"rename-source";
+    const auto handleSource = root / L"rename-handle-source";
+    const auto missing = root / L"missing-source";
+    if (!WriteFileContents(opened, "original", 8) || !WriteFileContents(moved, "original", 8) ||
+        !WriteFileContents(attributed, "original", 8) || !WriteFileContents(renamed, "original", 8) ||
+        !WriteFileContents(directory, "original", 8) || !WriteFileContents(concurrent, "original", 8) ||
+        !WriteFileContents(source, "moved", 5) || !WriteFileContents(handleSource, "renamed", 7) || !GuardEnable()) {
+        std::cerr << "cannot create deleted overlay fixture\n";
+        return false;
+    }
+    auto hidden = [](const fs::path& path) {
+        std::string value;
+        if (ReadFileContents(path, value) || GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND)
+            return false;
+        WIN32_FILE_ATTRIBUTE_DATA attributes{};
+        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes) ||
+            GetLastError() != ERROR_FILE_NOT_FOUND)
+            return false;
+        WIN32_FIND_DATAW data{};
+        HANDLE found = FindFirstFileW(path.c_str(), &data);
+        if (found != INVALID_HANDLE_VALUE) {
+            FindClose(found);
+            return false;
+        }
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+    };
+
+    bool openDeleted = DeleteFileW(opened.c_str()) && hidden(opened);
+    HANDLE absent = CreateFileW(opened.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool openFailed = absent == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND;
+    if (absent != INVALID_HANDLE_VALUE) CloseHandle(absent);
+    bool hiddenAfterOpen = hidden(opened);
+
+    bool moveDeleted = DeleteFileW(moved.c_str()) && hidden(moved);
+    bool moveFailed = !MoveFileW(missing.c_str(), moved.c_str()) && GetLastError() == ERROR_FILE_NOT_FOUND;
+    bool hiddenAfterMove = hidden(moved);
+
+    bool attributesDeleted = DeleteFileW(attributed.c_str()) && hidden(attributed);
+    bool attributesFailed = !SetFileAttributesW(attributed.c_str(), FILE_ATTRIBUTE_READONLY) &&
+                            GetLastError() == ERROR_FILE_NOT_FOUND;
+    bool hiddenAfterAttributes = hidden(attributed);
+
+    bool renameDeleted = DeleteFileW(renamed.c_str()) && hidden(renamed);
+    bool renameFailed = !RenameByHandle(INVALID_HANDLE_VALUE, renamed) && GetLastError() == ERROR_INVALID_HANDLE;
+    bool hiddenAfterRename = hidden(renamed);
+
+    bool directoryDeleted = DeleteFileW(directory.c_str()) && hidden(directory);
+    auto shadow = root / L"sandbox" / directory.filename();
+    bool shadowCreated = WriteFileContents(shadow, "shadow", 6);
+    bool directoryFailed = !CreateDirectoryW(directory.c_str(), nullptr) && GetLastError() == ERROR_ALREADY_EXISTS;
+    bool shadowRemoved = DeleteFileW(shadow.c_str()) != 0;
+    bool hiddenAfterDirectory = hidden(directory);
+    bool directoryCreated = CreateDirectoryW(directory.c_str(), nullptr) != 0;
+    DWORD directoryAttributes = GetFileAttributesW(directory.c_str());
+    directoryCreated = directoryCreated && directoryAttributes != INVALID_FILE_ATTRIBUTES &&
+                       (directoryAttributes & FILE_ATTRIBUTE_DIRECTORY);
+
+    std::string value;
+    bool recreated = WriteFileContents(opened, "new", 3) && ReadFileContents(opened, value) && value == "new";
+    SetLastError(ERROR_SUCCESS);
+    HANDLE existing = CreateFileW(opened.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                  OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool existingReported = existing != INVALID_HANDLE_VALUE && GetLastError() == ERROR_ALREADY_EXISTS;
+    if (existing != INVALID_HANDLE_VALUE) CloseHandle(existing);
+    SetLastError(ERROR_SUCCESS);
+    bool nullSourceFailed = !MoveFileW(nullptr, opened.c_str()) && GetLastError() != ERROR_SUCCESS;
+    SetLastError(ERROR_SUCCESS);
+    bool nullTargetFailed = !MoveFileW(opened.c_str(), nullptr) && GetLastError() != ERROR_SUCCESS;
+    bool movedIn = MoveFileW(source.c_str(), moved.c_str()) && ReadFileContents(moved, value) && value == "moved";
+    HANDLE sourceHandle = CreateFileW(handleSource.c_str(), GENERIC_READ | DELETE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool renamedIn = sourceHandle != INVALID_HANDLE_VALUE && RenameByHandle(sourceHandle, renamed);
+    if (sourceHandle != INVALID_HANDLE_VALUE) CloseHandle(sourceHandle);
+    renamedIn = renamedIn && ReadFileContents(renamed, value) && value == "renamed";
+
+    bool initiallyDeleted = DeleteFileW(concurrent.c_str()) && hidden(concurrent);
+    std::atomic<int> overlaps{0}, created{0}, deleted{0};
+    int missingRounds = 0;
+    bool concurrentConsistent = true;
+    for (int round = 0; round < 12; ++round) {
+        std::atomic<bool> start{false}, opening{false}, deleting{false}, creatorFinished{false};
+        std::atomic<int> ready{0};
+        std::thread creator([&] {
+            ++ready;
+            while (!start) std::this_thread::yield();
+            for (int i = 0; i < 80; ++i) {
+                opening = true;
+                if (deleting) ++overlaps;
+                HANDLE file = CreateFileW(concurrent.c_str(), GENERIC_WRITE,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (file != INVALID_HANDLE_VALUE) {
+                    ++created;
+                    CloseHandle(file);
+                }
+                opening = false;
+                std::this_thread::yield();
+            }
+            creatorFinished = true;
+        });
+        std::thread remover([&] {
+            ++ready;
+            while (!start) std::this_thread::yield();
+            for (int i = 0; i < 80; ++i) {
+                deleting = true;
+                if (opening) ++overlaps;
+                if (DeleteFileW(concurrent.c_str())) ++deleted;
+                deleting = false;
+                std::this_thread::yield();
+            }
+            if (round == 0) {
+                while (!creatorFinished) std::this_thread::yield();
+                if (DeleteFileW(concurrent.c_str())) ++deleted;
+            }
+        });
+        while (ready != 2) std::this_thread::yield();
+        start = true;
+        creator.join();
+        remover.join();
+        bool sandboxExists = GuardProbeExists((root / L"sandbox" / concurrent.filename()).c_str());
+        if (!sandboxExists) ++missingRounds;
+        concurrentConsistent = concurrentConsistent &&
+                               (sandboxExists ? GetFileAttributesW(concurrent.c_str()) != INVALID_FILE_ATTRIBUTES
+                                              : hidden(concurrent));
+    }
+    bool concurrencyOk = initiallyDeleted && overlaps > 0 && created > 0 && deleted > 0 &&
+                         missingRounds > 0 && concurrentConsistent;
+    GuardRelease();
+    bool originalUnchanged = ReadFileContents(opened, value) && value == "original" &&
+                             ReadFileContents(moved, value) && value == "original" &&
+                             ReadFileContents(attributed, value) && value == "original" &&
+                             ReadFileContents(renamed, value) && value == "original" &&
+                             ReadFileContents(directory, value) && value == "original" &&
+                             ReadFileContents(concurrent, value) && value == "original";
+    bool removed = DeleteFileW(opened.c_str()) && DeleteFileW(moved.c_str()) && DeleteFileW(attributed.c_str()) &&
+                   DeleteFileW(renamed.c_str()) && DeleteFileW(directory.c_str()) && DeleteFileW(concurrent.c_str());
+    bool errorsPreserved = openFailed && moveFailed && attributesFailed && renameFailed && existingReported &&
+                           directoryFailed && nullSourceFailed && nullTargetFailed;
+    bool ok = openDeleted && openFailed && hiddenAfterOpen && moveDeleted && moveFailed && hiddenAfterMove &&
+              attributesDeleted && attributesFailed && hiddenAfterAttributes && renameDeleted && renameFailed &&
+              hiddenAfterRename && directoryDeleted && shadowCreated && shadowRemoved && hiddenAfterDirectory &&
+              directoryCreated && recreated && errorsPreserved && movedIn && renamedIn && concurrencyOk &&
+              originalUnchanged && removed;
+    std::cout << (ok ? "PASS" : "FAIL") << " deleted overlay: failed-open-hidden=" << hiddenAfterOpen
+              << " failed-move-hidden=" << hiddenAfterMove << " failed-attributes-hidden=" << hiddenAfterAttributes
+              << " failed-rename-hidden=" << hiddenAfterRename << " failed-directory-hidden=" << hiddenAfterDirectory
+              << " recreated=" << recreated << " directory-created=" << directoryCreated
+              << " errors-preserved=" << errorsPreserved << " moved-in=" << movedIn << " renamed-in=" << renamedIn
+              << " concurrent=" << concurrencyOk << " overlaps=" << overlaps << " missing-rounds=" << missingRounds
+              << " own-unchanged=" << originalUnchanged
+              << '\n';
     return ok;
 }
 
@@ -619,6 +795,7 @@ int wmain() {
         return 1;
     }
     bool ok = TestAdoption(root);
+    if (!TestDeletedOverlay(root)) ok = false;
     if (!TestFailedAdoption(root)) ok = false;
     if (!TestFailedResync(root, false)) ok = false;
     if (!TestFailedResync(root, true)) ok = false;
