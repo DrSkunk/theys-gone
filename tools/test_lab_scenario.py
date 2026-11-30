@@ -101,6 +101,52 @@ class CrowdTransformTests(unittest.TestCase):
         self.assertIsNone(scenario.crowd_poi_probe_target("no POI target"))
         self.assertIsNone(scenario.crowd_current_poi("horde-poi-current: none"))
 
+    def test_poi_probe_does_not_mutate_without_a_baseline(self):
+        lab = mock.Mock()
+        lab.log_text.return_value = ""
+        lab.debug.return_value = (True, "no centroid")
+        checks = scenario.Checks()
+        self.assertTrue(scenario.probe_horde_poi(lab, checks, "poi-set-actor"))
+        lab.debug.assert_called_once_with("guest", "wake-horde", "members")
+        self.assertEqual([item.state for item in checks.items], ["FAIL", "SKIP"])
+
+    def test_uncertain_poi_set_is_restored_before_any_further_probe(self):
+        lab = mock.Mock()
+        lab.log_text.side_effect = ["", "horde-members: visible centroid 120 at 0 0 0", ""]
+        lab.debug.side_effect = [(True, ""), (False, "readback uncertain"), (False, "restore failed")]
+        checks = scenario.Checks()
+        self.assertFalse(scenario.probe_horde_poi(lab, checks, "poi-set-actor"))
+        self.assertEqual([call.args[-1] for call in lab.debug.call_args_list],
+                         ["members", "poi-set-actor", "poi-restore"])
+        self.assertEqual(checks.verdict(), "FAIL")
+
+    def test_poi_set_timeout_still_attempts_restoration(self):
+        lab = mock.Mock()
+        lab.log_text.side_effect = ["", "horde-members: visible centroid 120 at 0 0 0", ""]
+        lab.debug.side_effect = [(True, ""), subprocess.TimeoutExpired("debug", 20), (True, "restored")]
+        checks = scenario.Checks()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            scenario.probe_horde_poi(lab, checks, "poi-set-actor")
+        self.assertEqual([call.args[-1] for call in lab.debug.call_args_list],
+                         ["members", "poi-set-actor", "poi-restore"])
+
+    def test_poi_probe_measures_and_restores_selected_actor(self):
+        lab = mock.Mock()
+        baseline = "horde-members: visible centroid 120 at 0 0 0\n"
+        selected = "horde-poi-probe: target actor Target at 1000 0 0\n"
+        moved = "horde-members: visible centroid 120 at 200 0 0\n"
+        lab.log_text.side_effect = ["", baseline, baseline, baseline + selected,
+                                    baseline + selected, baseline + selected + moved,
+                                    baseline + selected + moved,
+                                    baseline + selected + moved + "horde-poi-current: Target\n"]
+        lab.debug.side_effect = [(True, "")] * 5
+        checks = scenario.Checks()
+        with mock.patch.object(scenario.time, "sleep"):
+            self.assertTrue(scenario.probe_horde_poi(lab, checks, "poi-set-actor"))
+        self.assertEqual([call.args[-1] for call in lab.debug.call_args_list],
+                         ["members", "poi-set-actor", "members", "poi-info", "poi-restore"])
+        self.assertEqual(checks.verdict(), "PASS")
+
 
 class SaveTreeTests(unittest.TestCase):
     def test_reports_changed_added_and_removed_files(self):

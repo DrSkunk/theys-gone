@@ -297,13 +297,25 @@ with the host's missions.
    target, and rollback verified that state. The grounded manager spawn
    remained 103 cm from its target; the component transform override missed
    by 2,946 cm. Five replicas preceded 114 hit events, with none early, and
-   five unstreamed stand-in hits were blocked. Cleanup retained the guest:
-   its original save tree and the base save tree matched their baselines
-   while its process was still active, but after-exit hashes are unknown.
-   The lab must not start another run until this process has exited and
-   preflight is idle
+   five unstreamed stand-in hits were blocked. Cleanup retained the guest
+   after a quit hang. Following a user-initiated reboot, the lab was idle,
+   both the retained guest's original saves and the base saves still matched
+   their baselines, and the guest clone was moved to the lab archive
    ([POI steering follow-up](REPLICATION-RESEARCH.md#horde-poi-steering-follow-up-2026-11-30-one-pc-two-games-lan)).
-   *Next:* after lab recovery, test `SetPOIActor` and controller POI setters
+   A third run, `horde-20261130T154712` (28 PASS, 5 FAIL, 5 SKIP),
+   again showed 120 host members and 0 on the guest. The separately tested
+   group `SetPOIActor` also left the original POI in the immediate readback
+   after rollback; the component override missed by 3,090 cm. Five replicas
+   preceded 113 hit events, but the unstreamed-hit check was SKIP. The
+   guest stopped responding and disappeared without a normal-exit log.
+   During host shutdown the OS recorded a SIGSEGV on its Steam IPC thread,
+   despite the normal-exit log, so clean shutdown is not established for
+   either game.
+   Guest and base saves matched their baselines after the processes stopped,
+   and the guest clone was archived intact
+   ([actor setter run](REPLICATION-RESEARCH.md#horde-poi-actor-and-shutdown-follow-up-2026-11-30-one-pc-two-games-lan)).
+   *Next:* investigate the shutdown failures before treating lab cleanup as
+   reliable. Test controller POI setters
    individually, verify readback and rollback, then measure movement only for
    a setter that actually changes the target. Also test group waypoint
    steering and validate the statically traced

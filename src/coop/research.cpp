@@ -5047,6 +5047,7 @@ bool g_hordeSpawnProbeHandleResolved = false;
 std::vector<uint16_t> g_hordeSpawnProbeExistingHandles;
 UObject* g_hordePoiProbeGroup = nullptr;
 UObject* g_hordePoiProbePrevious = nullptr;
+bool g_hordePoiProbeActor = false;
 
 bool HordeMembers(UObject* localPawn, const FVector& me, const std::string& action, double now,
                   std::string& summary) {
@@ -5315,7 +5316,7 @@ void HordeTransformProbeTick(double now) {
     g_hordeTransformUntil = 0;
 }
 
-// wake-horde [info | generate N | manager N | place | place-ground | poi-info | poi-set | poi-restore | activate | frenzy | scan | hibernate N | members | move | promote | burn]:
+// wake-horde [info | generate N | manager N | place | place-ground | poi-info | poi-set | poi-set-actor | poi-restore | activate | frenzy | scan | hibernate N | members | move | promote | burn]:
 // the nearest non-global crowd group (horde groups first) with its generators and controller; generate asks its first generator for N
 // members 20 m ahead of the player that chase the player; manager asks the crowd manager for N members of the
 // group there; activate turns every generator on with a 300 m activation radius; frenzy sets the group's
@@ -5333,14 +5334,14 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, WorldTrac
         if (words >> c) count = std::max(1, std::min(60, c));
     }
     if (mode != "info" && mode != "generate" && mode != "manager" && mode != "place" && mode != "place-ground" &&
-        mode != "poi-info" && mode != "poi-set" && mode != "poi-restore" &&
+        mode != "poi-info" && mode != "poi-set" && mode != "poi-set-actor" && mode != "poi-restore" &&
         mode != "activate" && mode != "frenzy" &&
         mode != "scan" && mode != "hibernate" && mode != "members" && mode != "move" && mode != "promote" &&
         mode != "burn") {
-        summary = "mode must be info, generate, manager, place, place-ground, poi-info, poi-set, poi-restore, activate, frenzy, scan, hibernate, members, move, promote or burn";
+        summary = "mode must be info, generate, manager, place, place-ground, poi-info, poi-set, poi-set-actor, poi-restore, activate, frenzy, scan, hibernate, members, move, promote or burn";
         return false;
     }
-    if ((mode == "poi-set" || mode == "poi-restore") && !poiControlAllowed) {
+    if ((mode == "poi-set" || mode == "poi-set-actor" || mode == "poi-restore") && !poiControlAllowed) {
         summary = mode + " needs [Research] HordePoiControl=1 (isolated test copies only)";
         return false;
     }
@@ -5356,7 +5357,16 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, WorldTrac
         }
         UObject* groupToRestore = g_hordePoiProbeGroup;
         UObject* previous = g_hordePoiProbePrevious;
-        bool called = Call(groupToRestore, "SetPOI").set("InPOI", previous).invoke();
+        UObject* restoreArgument = g_hordePoiProbeActor ? previous->outer : previous;
+        if (!IsLive(restoreArgument) ||
+            (g_hordePoiProbeActor &&
+             (!IsA(restoreArgument, FindClass("BendCrowdPOI")) ||
+              PropOr<UObject*>(restoreArgument, "POIComponent", nullptr) != previous))) {
+            summary = "original POI actor is unavailable or changed; cannot restore";
+            return false;
+        }
+        bool called = Call(groupToRestore, g_hordePoiProbeActor ? "SetPOIActor" : "SetPOI")
+                          .set("InPOI", restoreArgument).invoke();
         Call readback(groupToRestore, "GetPOI");
         bool read = readback.invoke();
         UObject* observed = read ? readback.get<UObject*>("ReturnValue") : nullptr;
@@ -5367,6 +5377,7 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, WorldTrac
         if (restored) {
             g_hordePoiProbeGroup = nullptr;
             g_hordePoiProbePrevious = nullptr;
+            g_hordePoiProbeActor = false;
         }
         summary = restored ? "restored original group POI " + FullName(previous)
                            : "could not verify restoration of original group POI";
@@ -5374,7 +5385,8 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, WorldTrac
     }
     UObject* group = nullptr;
     float best = 1e30f;
-    if (mode == "place" || mode == "place-ground" || mode == "poi-info" || mode == "poi-set") {
+    if (mode == "place" || mode == "place-ground" || mode == "poi-info" || mode == "poi-set" ||
+        mode == "poi-set-actor") {
         for (auto generator : LiveOf("BendCrowdGenerator")) {
             UObject* owner = PropOr<UObject*>(generator, "Group", nullptr);
             if (!IsLive(owner)) owner = ResolveWeak(PropOr<uint64_t>(generator, "GroupPtr", 0));
@@ -5405,7 +5417,7 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, WorldTrac
         FullName(group).c_str(), best / 100, IntCall(group, "GetNumMembers"), IntCall(group, "GetNumMembersAlive"),
         IntCall(group, "GetNumMembersEverSpawned"), IntCall(group, "GetNumMembersDied"),
         IsLive(controller) ? FullName(controller).c_str() : "none", static_cast<int>(generators.size()));
-    if (mode == "poi-info" || mode == "poi-set") {
+    if (mode == "poi-info" || mode == "poi-set" || mode == "poi-set-actor") {
         Call current(group, "GetPOI");
         if (!current.invoke()) { summary = "could not read the group POI"; return false; }
         UObject* active = current.get<UObject*>("ReturnValue");
@@ -5446,6 +5458,13 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, WorldTrac
             summary = "cannot reversibly change a group without a live current POI";
             return false;
         }
+        bool actorMode = mode == "poi-set-actor";
+        UObject* previousActor = active->outer;
+        if (actorMode && (!IsLive(previousActor) || !IsA(previousActor, FindClass("BendCrowdPOI")) ||
+                          PropOr<UObject*>(previousActor, "POIComponent", nullptr) != active)) {
+            summary = "cannot restore the original POI through its actor";
+            return false;
+        }
         const Candidate* target = nullptr;
         for (const auto& candidate : candidates) {
             int slots = PropOr<int32_t>(candidate.component, "NumSlots", -1);
@@ -5459,12 +5478,14 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, WorldTrac
         }
         g_hordePoiProbeGroup = group;
         g_hordePoiProbePrevious = active;
-        bool called = Call(group, "SetPOI").set("InPOI", target->component).invoke();
+        g_hordePoiProbeActor = actorMode;
+        const char* setter = actorMode ? "SetPOIActor" : "SetPOI";
+        bool called = Call(group, setter).set("InPOI", actorMode ? target->actor : target->component).invoke();
         Call readback(group, "GetPOI");
         bool read = readback.invoke();
         UObject* observed = read ? readback.get<UObject*>("ReturnValue") : nullptr;
         if (!called || !read || observed != target->component) {
-            bool rolledBack = Call(group, "SetPOI").set("InPOI", active).invoke();
+            bool rolledBack = Call(group, setter).set("InPOI", actorMode ? previousActor : active).invoke();
             Call verifyRollback(group, "GetPOI");
             bool rollbackRead = verifyRollback.invoke();
             UObject* rollbackValue = rollbackRead ? verifyRollback.get<UObject*>("ReturnValue") : nullptr;
@@ -5476,9 +5497,10 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, WorldTrac
             if (rollbackVerified) {
                 g_hordePoiProbeGroup = nullptr;
                 g_hordePoiProbePrevious = nullptr;
+                g_hordePoiProbeActor = false;
             }
-            summary = rollbackVerified ? "SetPOI did not select the candidate; original POI restored"
-                                      : "SetPOI readback was uncertain; retry restoration with poi-restore";
+            summary = rollbackVerified ? std::string(setter) + " did not select the candidate; original POI restored"
+                                      : std::string(setter) + " readback was uncertain; retry restoration with poi-restore";
             return false;
         }
         Log("horde-poi-probe: group %s from %s to %s target %.0f %.0f %.0f, %.0f m from player",

@@ -27,7 +27,7 @@ Sections are not in chronological order. Index by date:
 | 2026-11-01 | Native host load and fast travel; Death, sleep and travel follow-up |
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
 | 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review; Native crowd manager spawn placement; Grounded crowd placement; Title sandbox diagnostics; Title sandbox failure regression; Crowd matrix getter trace; Hot-join adoption failure |
-| 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up |
+| 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up; Horde POI actor and shutdown follow-up |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -6117,6 +6117,15 @@ separate-PC behavior.
   Menu and normal close requests did not exit the guest. A window-manager
   close removed its visible game window while the game process remained
   running. No process was killed and no further scenario was started.
+- **Post-reboot recovery:** the user rebooted the lab PC. Preflight found no
+  visible game or active lab service; the stopped guest's 48 original files
+  and the base's 26 files matched their respective archived baselines. The
+  retained guest clone was moved, not deleted, to
+  `~/TheysGone-lab/archive/retained-horde-guest-20261130T151024/`.
+  This verifies the hashes after reboot, not a normal guest exit.
+- **Quit diagnosis:** the screenshot shows the native quit confirmation and
+  the runner sent Return, but the game did not exit or produce its normal
+  exit log. The screenshot and logs do not establish why shutdown hung.
 - **Derived and next:** natural horde replication and the component transform
   override remain unresolved; the measured damage-ordering guard passed this
   run. After the retained process is safely exited and lab preflight is idle,
@@ -6124,3 +6133,53 @@ separate-PC behavior.
   readback and verified rollback before measuring movement.
 - **Archive:** `~/TheysGone-lab/archive/horde-20261130T151024/`, including
   `results.json`, logs, snapshots and screenshots.
+
+## Horde POI actor and shutdown follow-up (2026-11-30, one PC, two games, LAN)
+
+- **Build:** ASI SHA-256
+  `d963185d3ae54d5d3a08946e408c3983589c25259223a697649320609abc5c54`.
+- **Setup:** the `horde` scenario used isolated clones, the later host save
+  and `[Research] HordePoiControl=2` to probe group `SetPOIActor` with a
+  live candidate actor and the original actor for rollback.
+- **Run:** `horde-20261130T154712`, FAIL (28 PASS, 5 FAIL, 5 SKIP). The
+  guest joined the host's save, both avatars rendered and story signatures
+  matched. The host displayed 120 nearby natural crowd members; the guest
+  displayed 0, then generated 120 locally.
+- **POI and movement:** `SetPOIActor` did not select the candidate in the
+  immediate `GetPOI` readback. The rollback call's immediate readback was
+  the original POI. The test did not measure steering. A grounded manager
+  spawn remained 101 cm from its requested target after native updates;
+  the component frame override missed by 3,090 cm, so movement resuming
+  after a held override was SKIP.
+- **Damage:** five horde replicas preceded 113 forwarded hits, with none
+  before the first replica. The unstreamed-hit guard check was SKIP because
+  no pre-stream hit occurred.
+- **Guest shutdown:** its `end` command logged restoration of debug saving
+  and damage state, then a first-chance access violation was logged in
+  `kernel32.dll` with a `ws2_32.dll` stack. The command returned no
+  acknowledgement, subsequent snapshots failed, and the guest process
+  disappeared without a normal-exit log. No native quit was verified.
+  The retained result mailbox still contains the prior `god-off` request,
+  even though the `end` result was logged; that log is emitted before the
+  acknowledgement file is written.
+  The logged ASI stack value points into its `.bss` data section, not
+  executable code; it does not identify a plugin call site. The fault
+  handler reports first-chance exceptions, so the log does not prove that
+  this exception caused the disappearance.
+- **Host shutdown:** the scenario observed the native quit confirmation and
+  a `process: exiting` log. The OS also recorded a SIGSEGV on that host
+  process's Steam IPC thread during shutdown. The runner scored host exit
+  PASS, but the log alone did not establish a clean process exit.
+- **Saves and recovery:** post-run preflight found no visible game or active
+  lab service. The retained guest's 48 original files and the isolated
+  base's 26 files matched their recorded baselines. The guest clone was
+  moved, not deleted, to
+  `~/TheysGone-lab/archive/retained-horde-guest-20261130T154712/`.
+  This is a post-disappearance hash check, not a verified normal guest exit.
+- **Unknown:** the cause of either shutdown failure, whether either POI
+  setter affects delayed controller state despite the immediate readback,
+  and two-PC behavior. Investigate shutdown before relying on repeatable
+  unattended lab runs.
+- **Archive:** `~/TheysGone-lab/archive/horde-20261130T154712/`, including
+  results, logs, snapshots and screenshots. OS coredump metadata identifies
+  the host process; it does not explain the guest's disappearance.

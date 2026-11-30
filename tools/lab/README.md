@@ -155,7 +155,7 @@ idle. Quit existing games through their menus before stopping their helpers.
 | `midjoin` | A guest joins while the host plays PBC2: it gets the host's open-world save, runs no mission copy and stays beside the host into PBC3 |
 | `travel` | The host fast travels: a guest nearby travels along and lands beside it with its bike; a guest 450 m away stays and teleports instead |
 | `standin` | The host (god mode) spawns a pack, the guest steps into it and the host backs off 60 m in 30 m steps; swings at the guest's stand-in must reach the guest after the host has left |
-| `horde` | The host wakes 100+ natural crowd members; the guest must display them and must not take damage before horde replicas arrive; if crowd replication is missing, probe guest-local generation, manager spawn at an isolated collision-traced point and component-transform persistence. To run the gated group-POI steering probe too, pass `--config Research.HordePoiControl=1` |
+| `horde` | The host wakes 100+ natural crowd members; the guest must display them and must not take damage before horde replicas arrive; if crowd replication is missing, probe guest-local generation, manager spawn at an isolated collision-traced point and component-transform persistence. Pass `--config Research.HordePoiControl=1` for the gated group component setter or `=2` for the actor setter; both require verified restoration |
 | `sleep` | At Iron Mike's, the guest's bedroll moves both clocks to dusk, then the host's moves both past midnight to morning (`interact` debug command) |
 | `edges` / `edges-late` | The host alone walks out in four directions to find where the play area ends (base or later save) |
 
