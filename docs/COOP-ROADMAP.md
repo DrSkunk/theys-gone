@@ -125,7 +125,10 @@ with the host's missions.
    Synthetic Wine tests also found that failed writes and renames could reveal
    an original file deleted in the sandbox. The candidate keeps those names
    hidden and serializes guarded deletion and recreation; real-game and native
-   Windows behavior remain unverified.
+   Windows behavior remain unverified. Renaming a sandbox copy through a
+   handle also revealed the original name; synthetic Wine tests now pass with
+   the source hidden, pinned host saves protected and relative destinations
+   resolved before guarding.
    Pre-opened real-save handles also permitted writes, truncation and new
    mappings; the hooks now deny these operations in synthetic Wine tests.
    The guard now attempts read-sharing locks on existing local saves; a

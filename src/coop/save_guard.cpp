@@ -273,24 +273,96 @@ void Trace(const char* operation, const wchar_t* path, long result) {
     Log("save guard trace: %s %s -> %ld", operation, Narrow(path ? path : L"(null)").c_str(), result);
 }
 
-bool RefuseOriginalHandle(HANDLE file, const char* operation) {
-    if (!g_active || GetFileType(file) != FILE_TYPE_DISK) return false;
+bool HandlePath(HANDLE file, std::wstring& path) {
     DWORD size = GetFinalPathNameByHandleW(file, nullptr, 0, FILE_NAME_NORMALIZED);
-    if (!size) {
+    if (!size) return false;
+    path.resize(size);
+    DWORD length = GetFinalPathNameByHandleW(file, path.data(), size, FILE_NAME_NORMALIZED);
+    if (!length || length >= size) {
+        if (length) SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    path.resize(length);
+    return true;
+}
+
+bool RefuseOriginalHandle(HANDLE file, const char* operation, std::wstring* resolvedPath = nullptr) {
+    if (resolvedPath) resolvedPath->clear();
+    if (!g_active || GetFileType(file) != FILE_TYPE_DISK) return false;
+    std::wstring path;
+    if (!HandlePath(file, path)) {
         Log("save guard: cannot identify a disk handle (error %lu); refusing %s", GetLastError(), operation);
         return true;
     }
-    std::wstring path(size, L'\0');
-    DWORD length = GetFinalPathNameByHandleW(file, path.data(), size, FILE_NAME_NORMALIZED);
-    if (!length || length >= size) {
-        DWORD error = length ? ERROR_INSUFFICIENT_BUFFER : GetLastError();
-        Log("save guard: cannot identify a disk handle (error %lu); refusing %s", error, operation);
-        return true;
-    }
-    path.resize(length);
+    if (resolvedPath) *resolvedPath = path;
     auto relative = Guarded(path);
     if (!relative) return false;
     Note(operation, *relative, " (refused, opened before sandbox)");
+    return true;
+}
+
+bool SandboxHandleRelative(const std::wstring& source, std::optional<std::wstring>& relative) {
+    if (source.empty()) return true;
+    HANDLE directory = real.createFileW(g_root.c_str(), FILE_READ_ATTRIBUTES,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (directory == INVALID_HANDLE_VALUE) {
+        Log("save guard: cannot identify the sandbox directory (error %lu); refusing rename", GetLastError());
+        return false;
+    }
+    std::wstring root;
+    bool resolved = HandlePath(directory, root);
+    DWORD error = GetLastError();
+    CloseHandle(directory);
+    if (!resolved) {
+        Log("save guard: cannot identify the sandbox directory (error %lu); refusing rename", error);
+        return false;
+    }
+    root = Normalize(root);
+    while (!root.empty() && root.back() == L'\\') root.pop_back();
+    std::wstring path = Normalize(source), rootLower = LowerCopy(root), pathLower = LowerCopy(path);
+    if (pathLower == rootLower)
+        relative = std::wstring();
+    else if (pathLower.size() > rootLower.size() && pathLower.starts_with(rootLower) &&
+             pathLower[rootLower.size()] == L'\\')
+        relative = path.substr(root.size() + 1);
+    if (relative && !SafeRelative(*relative)) {
+        Log("save guard: cannot resolve a safe sandbox rename source");
+        return false;
+    }
+    return true;
+}
+
+bool ResolveRenameTarget(const FILE_RENAME_INFO& rename, std::wstring& target, bool& resolved) {
+    if (!g_active || (!target.empty() && target.front() == L':')) return true;
+    auto path = std::filesystem::path(target);
+    if (path.is_absolute()) return true;
+    DWORD error = ERROR_SUCCESS;
+    if (rename.RootDirectory) {
+        std::wstring directory;
+        if (path.has_root_name() || path.has_root_directory())
+            error = ERROR_INVALID_PARAMETER;
+        else if (!HandlePath(rename.RootDirectory, directory))
+            error = GetLastError();
+        else
+            target = (std::filesystem::path(directory) / path).lexically_normal().wstring();
+    } else {
+        // Resolve once: another thread can change the process's current directory before the rename.
+        std::wstring full(32768, L'\0');
+        DWORD length = GetFullPathNameW(target.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr);
+        if (!length || length >= full.size())
+            error = length ? ERROR_FILENAME_EXCED_RANGE : GetLastError();
+        else {
+            full.resize(length);
+            target = std::move(full);
+        }
+    }
+    if (error != ERROR_SUCCESS) {
+        Log("save guard: cannot resolve a rename destination (error %lu); refusing rename", error);
+        SetLastError(error);
+        return false;
+    }
+    resolved = true;
     return true;
 }
 
@@ -590,21 +662,40 @@ HANDLE WINAPI HookFindFirstFileW(LPCWSTR pattern, LPWIN32_FIND_DATAW data) {
 
 BOOL WINAPI HookSetFileInformationByHandle(HANDLE file, FILE_INFO_BY_HANDLE_CLASS type, LPVOID info, DWORD size) {
     FileOperation operation;
-    if (RefuseOriginalHandle(file, "set file information")) {
+    bool renameType = type == FileRenameInfo || type == static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
+    OverlayOperation overlay(g_active && renameType);
+    std::wstring sourcePath;
+    if (RefuseOriginalHandle(file, "set file information", renameType ? &sourcePath : nullptr)) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    if ((type != FileRenameInfo && type != static_cast<FILE_INFO_BY_HANDLE_CLASS>(22)) || !info ||
-        size < offsetof(FILE_RENAME_INFO, FileName))
+    if (!renameType || !info || size < offsetof(FILE_RENAME_INFO, FileName))
         return real.setFileInformationByHandle(file, type, info, size);
     auto rename = static_cast<const FILE_RENAME_INFO*>(info);
     size_t chars = rename->FileNameLength / sizeof(wchar_t);
     if (offsetof(FILE_RENAME_INFO, FileName) + rename->FileNameLength > size)
         return real.setFileInformationByHandle(file, type, info, size);
+    std::optional<std::wstring> sourceRelative;
+    if (!SandboxHandleRelative(sourcePath, sourceRelative)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    if (sourceRelative && (g_blocked || sourceRelative->empty() || (g_exclusive && Pinned(*sourceRelative)))) {
+        Note("rename", *sourceRelative, " (refused, sandbox source protected)");
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     std::wstring target(rename->FileName, chars);
+    bool resolvedTarget = false;
+    if (!ResolveRenameTarget(*rename, target, resolvedTarget)) return FALSE;
     auto relative = Guarded(target);
-    if (!relative) return real.setFileInformationByHandle(file, type, info, size);
-    OverlayOperation overlay(true);
+    if (!relative && !resolvedTarget) {
+        BOOL result = real.setFileInformationByHandle(file, type, info, size);
+        DWORD error = GetLastError();
+        if (result && sourceRelative) SetDeleted(*sourceRelative, true);
+        SetLastError(error);
+        return result;
+    }
     auto mapped = Map(target.c_str(), relative, true, false);
     if (mapped.refused) {
         SetLastError(ERROR_ACCESS_DENIED);
@@ -616,10 +707,13 @@ BOOL WINAPI HookSetFileInformationByHandle(HANDLE file, FILE_INFO_BY_HANDLE_CLAS
     replacement->RootDirectory = nullptr;
     replacement->FileNameLength = static_cast<DWORD>(mapped.path.size() * sizeof(wchar_t));
     std::memcpy(replacement->FileName, mapped.path.c_str(), (mapped.path.size() + 1) * sizeof(wchar_t));
-    Note("rename", *relative);
+    if (relative) Note("rename", *relative);
     BOOL result = real.setFileInformationByHandle(file, type, buffer.data(), static_cast<DWORD>(buffer.size()));
     DWORD error = GetLastError();
-    if (result) CommitMappedWrite(mapped);
+    if (result) {
+        if (sourceRelative) SetDeleted(*sourceRelative, true);
+        CommitMappedWrite(mapped);
+    }
     SetLastError(error);
     return result;
 }

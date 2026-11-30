@@ -710,6 +710,10 @@ sandbox then refuses to start. Passed a one-PC lab run on 2026-11-06.
   and exact lookups until it is recreated. Pinned host saves stay visible.
   Failed operations do not reveal a deleted name; wildcard listings have the
   limitation below.
+- Renaming a sandbox copy through a handle hides its original name, inside or
+  out of SaveGames. Renaming a pinned host save or the sandbox root is denied.
+  Relative destinations, including `RootDirectory` forms, are resolved once
+  before guarding; unresolvable ones are refused.
 - Writes, file-information changes and new mappings through handles to real
   saves are denied; this includes read-only mappings. Disk handles whose
   paths cannot be resolved are also denied for these operations.

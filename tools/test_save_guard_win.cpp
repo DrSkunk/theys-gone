@@ -259,11 +259,12 @@ bool WriteFileContents(const fs::path& path, const char* value, DWORD size) {
     return ok;
 }
 
-bool RenameByHandle(HANDLE file, const fs::path& target) {
+bool RenameByHandle(HANDLE file, const fs::path& target, HANDLE directory = nullptr) {
     std::wstring name = target.wstring();
     size_t bytes = offsetof(FILE_RENAME_INFO, FileName) + (name.size() + 1) * sizeof(wchar_t);
     std::vector<unsigned char> buffer(bytes);
     auto info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+    info->RootDirectory = directory;
     info->FileNameLength = static_cast<DWORD>(name.size() * sizeof(wchar_t));
     std::memcpy(info->FileName, name.c_str(), (name.size() + 1) * sizeof(wchar_t));
     return SetFileInformationByHandle(file, FileRenameInfo, info, static_cast<DWORD>(bytes)) != 0;
@@ -431,6 +432,136 @@ bool TestDeletedOverlay(const fs::path& root) {
               << " concurrent=" << concurrencyOk << " overlaps=" << overlaps << " missing-rounds=" << missingRounds
               << " own-unchanged=" << originalUnchanged
               << '\n';
+    return ok;
+}
+
+bool TestSandboxHandleRename(const fs::path& root) {
+    const auto folder = RealSave(root).parent_path();
+    const auto source = folder / L"handle-source.sav";
+    const auto outsideSource = folder / L"handle-outside-source.sav";
+    const auto destination = folder / L"handle-destination.sav";
+    const auto occupied = folder / L"handle-occupied.sav";
+    const auto outside = root / L"handle-outside-destination";
+    const auto unrelated = root / L"sandbox-other";
+    const auto unrelatedDestination = root / L"unrelated-destination";
+    if (!WriteFileContents(source, "original", 8) || !WriteFileContents(outsideSource, "original", 8) ||
+        !WriteFileContents(unrelated, "original", 8) || !GuardEnable()) {
+        std::cerr << "cannot create sandbox handle rename fixture\n";
+        return false;
+    }
+    if (!WriteFileContents(root / L"sandbox" / occupied.filename(), "occupied", 8)) {
+        std::cerr << "cannot create occupied sandbox target\n";
+        GuardRelease();
+        return false;
+    }
+
+    auto openSource = [](const fs::path& path) {
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD written = 0;
+        if (file != INVALID_HANDLE_VALUE &&
+            (!WriteFile(file, "sandbox!", 8, &written, nullptr) || written != 8)) {
+            CloseHandle(file);
+            return INVALID_HANDLE_VALUE;
+        }
+        return file;
+    };
+    auto hidden = [](const fs::path& path) {
+        return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
+    };
+    std::string value;
+    HANDLE file = openSource(source);
+    bool failed = file != INVALID_HANDLE_VALUE && !RenameByHandle(file, occupied) &&
+                  (GetLastError() == ERROR_ALREADY_EXISTS || GetLastError() == ERROR_FILE_EXISTS);
+    bool sourcePreserved = ReadFileContents(source, value) && value == "sandbox!";
+    bool moved = file != INVALID_HANDLE_VALUE && RenameByHandle(file, destination);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    bool sourceHidden = hidden(source);
+    bool destinationVisible = ReadFileContents(destination, value) && value == "sandbox!";
+
+    file = openSource(outsideSource);
+    bool movedOut = file != INVALID_HANDLE_VALUE && RenameByHandle(file, outside);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    bool outsideSourceHidden = hidden(outsideSource);
+    bool outsideVisible = ReadFileContents(outside, value) && value == "sandbox!";
+
+    file = openSource(unrelated);
+    bool unrelatedMoved = file != INVALID_HANDLE_VALUE && RenameByHandle(file, unrelatedDestination);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    unrelatedMoved = unrelatedMoved && ReadFileContents(unrelatedDestination, value) && value == "sandbox!";
+
+    const unsigned char host[] = {'H', 'O', 'S', 'T'};
+    bool adopted = GuardAdopt(host, sizeof(host));
+    auto pinned = root / L"sandbox" / L"slot.sav";
+    file = CreateFileW(pinned.c_str(), GENERIC_READ | DELETE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool pinnedBlocked = file != INVALID_HANDLE_VALUE && !RenameByHandle(file, root / L"pinned-destination") &&
+                         GetLastError() == ERROR_ACCESS_DENIED;
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    bool pinnedIntact = ReadFileContents(pinned, value) && value == "HOST";
+    GuardRelease();
+    bool originalUnchanged = ReadFileContents(source, value) && value == "original" &&
+                             ReadFileContents(outsideSource, value) && value == "original" &&
+                             ReadFileContents(RealSave(root), value) && value == "own save";
+    bool removed = DeleteFileW(source.c_str()) && DeleteFileW(outsideSource.c_str());
+    bool ok = failed && sourcePreserved && moved && sourceHidden && destinationVisible &&
+              movedOut && outsideSourceHidden && outsideVisible && unrelatedMoved && adopted && pinnedBlocked &&
+              pinnedIntact && originalUnchanged && removed;
+    std::cout << (ok ? "PASS" : "FAIL") << " sandbox handle rename: failed-preserved=" << (failed && sourcePreserved)
+              << " moved=" << moved << " source-hidden=" << sourceHidden << " destination-visible=" << destinationVisible
+              << " moved-out=" << movedOut << " outside-source-hidden=" << outsideSourceHidden
+              << " outside-visible=" << outsideVisible << " unrelated=" << unrelatedMoved
+              << " pinned-protected=" << (adopted && pinnedBlocked && pinnedIntact)
+              << " own-unchanged=" << originalUnchanged << '\n';
+    return ok;
+}
+
+bool TestRelativeHandleRename(const fs::path& root) {
+    const auto folder = RealSave(root).parent_path();
+    const auto dirSource = root / L"relative-directory-source";
+    const auto cwdSource = root / L"relative-cwd-source";
+    const auto dirTarget = folder / L"relative-directory.sav";
+    const auto cwdTarget = folder / L"relative-cwd.sav";
+    std::error_code error;
+    auto oldDirectory = fs::current_path(error);
+    HANDLE directory = CreateFileW(folder.c_str(), FILE_LIST_DIRECTORY,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                   OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (error || directory == INVALID_HANDLE_VALUE || !WriteFileContents(dirSource, "directory", 9) ||
+        !WriteFileContents(cwdSource, "cwd", 3) || !SetCurrentDirectoryW(folder.c_str()) || !GuardEnable()) {
+        std::cerr << "cannot create relative handle rename fixture\n";
+        if (directory != INVALID_HANDLE_VALUE) CloseHandle(directory);
+        if (!error) SetCurrentDirectoryW(oldDirectory.c_str());
+        return false;
+    }
+
+    auto rename = [](const fs::path& source, const wchar_t* name, HANDLE relativeTo) {
+        HANDLE file = CreateFileW(source.c_str(), GENERIC_READ | DELETE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        bool moved = file != INVALID_HANDLE_VALUE && RenameByHandle(file, name, relativeTo);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        return moved;
+    };
+    std::string value;
+    bool dirMoved = rename(dirSource, L"relative-directory.sav", directory);
+    bool dirVisible = ReadFileContents(dirTarget, value) && value == "directory";
+    bool dirProtected = !GuardProbeExists(dirTarget.c_str());
+    bool cwdMoved = rename(cwdSource, L"relative-cwd.sav", nullptr);
+    bool cwdVisible = ReadFileContents(cwdTarget, value) && value == "cwd";
+    bool cwdProtected = !GuardProbeExists(cwdTarget.c_str());
+    bool restored = SetCurrentDirectoryW(oldDirectory.c_str()) != 0;
+    CloseHandle(directory);
+    GuardRelease();
+    bool originalsMissing = !GuardProbeExists(dirTarget.c_str()) && !GuardProbeExists(cwdTarget.c_str());
+    bool ok = dirMoved && dirVisible && dirProtected && cwdMoved && cwdVisible && cwdProtected &&
+              restored && originalsMissing;
+    std::cout << (ok ? "PASS" : "FAIL") << " relative handle rename: directory=" << dirMoved
+              << " directory-visible=" << dirVisible << " directory-protected=" << dirProtected
+              << " cwd=" << cwdMoved << " cwd-visible=" << cwdVisible << " cwd-protected=" << cwdProtected
+              << " restored=" << restored << " originals-missing=" << originalsMissing << '\n';
     return ok;
 }
 
@@ -796,6 +927,8 @@ int wmain() {
     }
     bool ok = TestAdoption(root);
     if (!TestDeletedOverlay(root)) ok = false;
+    if (!TestSandboxHandleRename(root)) ok = false;
+    if (!TestRelativeHandleRename(root)) ok = false;
     if (!TestFailedAdoption(root)) ok = false;
     if (!TestFailedResync(root, false)) ok = false;
     if (!TestFailedResync(root, true)) ok = false;

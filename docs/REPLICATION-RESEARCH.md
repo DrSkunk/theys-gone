@@ -5943,3 +5943,28 @@ separate-PC behavior.
   gameplay or two-PC test.
 - **Cleanup:** the harness removed its synthetic test files. The two retained
   games were not manipulated for this test.
+
+## Sandbox sources after handle renames (2026-11-30, one PC, synthetic Wine)
+
+- **Build:** baseline `d5a9e20`; candidate ASI SHA-256
+  `cec9a2125cfc9bfc0e1ac8ecf27ea2a0491bac80af675758bfc42add93b846b0`.
+  The same disposable Wine prefix and synthetic files were used, not a game
+  installation.
+- **Steps:** open a sandbox copy of an original save, rename it by handle
+  within SaveGames and out of it, attempt a failing rename onto an existing
+  file, and try to rename a pinned adopted save. Rename by handle with
+  `RootDirectory` and with a name relative to the current directory.
+- **Baseline:** FAIL. After both successful renames, the original source name
+  became visible again (`source-hidden=0`, `outside-source-hidden=0`).
+- **Candidate:** PASS in three runs of all 13 save-guard cases. Sources stay
+  hidden after successful renames; a failed rename keeps the source; unrelated
+  sandbox files and the guest's own save are unaffected; the pinned save is
+  refused. Both relative forms reached the guarded destination, and no real
+  original destination was created.
+- **Derived:** the hook now marks a sandbox source deleted only after a
+  successful rename, and resolves relative destinations once to avoid races
+  with later current-directory changes.
+- **Unknown:** native Windows, actual game behavior and unhooked native APIs.
+  This is not a gameplay or two-PC test.
+- **Cleanup:** the harness removed its synthetic files; the retained games
+  were not manipulated.
