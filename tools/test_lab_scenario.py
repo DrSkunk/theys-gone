@@ -82,6 +82,35 @@ class CrashRecordTests(unittest.TestCase):
         self.assertTrue(detail)
 
 
+class ExitReportTests(unittest.TestCase):
+    def test_only_complete_fresh_matching_reports_prove_an_exit(self):
+        token = "12345678-1234-1234-1234-123456789abc"
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(scenario, "LAB", Path(temp)):
+            directory = Path(temp) / "host"
+            directory.mkdir()
+            token_path = directory / "exit-token"
+            report_path = directory / f"exit-{token}.txt"
+            self.assertIsNone(scenario.game_exit_report("host", 0)[0])
+            token_path.write_text(token + "\n", encoding="ascii")
+            for content, expected in (
+                (f"theys-gone-exit-v1 {token} 123 0\n", 0),
+                (f"theys-gone-exit-v1 {token} 123 3221225477\n", 3221225477),
+                (f"theys-gone-exit-v1 {token} 123 0", None),
+                ("theys-gone-exit-v1 wrong-token 123 0\n", None),
+                (f"theys-gone-exit-v1 {token} 0 0\n", None),
+                (f"theys-gone-exit-v1 {token} 123 4294967296\n", None),
+                (f"theys-gone-exit-v1 {token} 123 " + "9" * 5000 + "\n", None),
+            ):
+                with self.subTest(content=content[:100]):
+                    report_path.write_text(content, encoding="ascii")
+                    code, detail = scenario.game_exit_report("host", 0)
+                    self.assertEqual(code, expected)
+                    self.assertTrue(detail)
+            report_path.write_text(f"theys-gone-exit-v1 {token} 123 0\n", encoding="ascii")
+            os.utime(token_path, (1, 1))
+            self.assertIsNone(scenario.game_exit_report("host", 2)[0])
+
+
 class GuardBurstTests(unittest.TestCase):
     def test_control_requires_actual_health_loss(self):
         prefix = "enemies: partner enemy hit you for 10.0: health "
@@ -520,12 +549,17 @@ class TitleSafetyTests(unittest.TestCase):
 
 class LabStopTests(unittest.TestCase):
     def run_lab(self, command, pgrep_status, service_state, service_status=0, game_args=None, ps_status=0,
-                service_directory=None, directory_status=0):
+                service_directory=None, directory_status=0, exit_report=None):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             instance = root / "host"
             instance.mkdir()
             (instance / "sentinel").write_text("keep", encoding="utf-8")
+            if exit_report is not None:
+                token = "12345678-1234-1234-1234-123456789abc"
+                (instance / "exit-token").write_text(token + "\n", encoding="ascii")
+                if exit_report:
+                    (instance / f"exit-{token}.txt").write_text("published", encoding="ascii")
             executable = root / "host" / "game" / "BendGame" / "Binaries" / "Win64" / "DaysGone.exe"
             if game_args is None:
                 game_args = "Z:" + str(executable).replace("/", "\\")
@@ -571,6 +605,14 @@ class LabStopTests(unittest.TestCase):
         exited, calls, _ = self.run_lab("stop", 1, "inactive")
         self.assertEqual(exited.returncode, 0, exited.stderr)
         self.assertNotIn("--user stop", calls)
+
+    def test_stop_waits_for_the_supervisor_to_publish_before_stopping_helpers(self):
+        for report in (False, True):
+            with self.subTest(report=report):
+                result, calls, retained = self.run_lab("stop", 1, "active", exit_report=report)
+                self.assertEqual(result.returncode == 0, report, result.stderr)
+                self.assertEqual("--user stop" in calls, report)
+                self.assertTrue(retained)
 
     def test_stop_refuses_a_service_for_another_or_uncheckable_instance(self):
         for directory, status in (("/another-lab/host", 0), ("", 0), ("", 1)):
@@ -660,7 +702,7 @@ cmd_enter guest "$ENTER_TIMEOUT"
 
 
 class LabCleanupTests(unittest.TestCase):
-    def run_scenario(self, guest_stopped, guest_verified=None, crashed_instance=None):
+    def run_scenario(self, guest_stopped, guest_verified=None, crashed_instance=None, exit_code=None):
         if guest_verified is None:
             guest_verified = guest_stopped
         with tempfile.TemporaryDirectory() as temp:
@@ -693,6 +735,7 @@ class LabCleanupTests(unittest.TestCase):
                   mock.patch.object(scenario.Lab, "quit_via_menu", fake_quit),
                   mock.patch.object(scenario.Lab, "sh", fake_sh),
                   mock.patch.object(scenario.time, "sleep"),
+                  mock.patch.object(scenario, "game_exit_report", return_value=(exit_code, "supervisor evidence")),
                   mock.patch.object(scenario, "game_coredumps",
                                     side_effect=lambda name, started: (
                                         ([(6532, 11)], "") if name == crashed_instance else ([], "")
@@ -748,6 +791,24 @@ class LabCleanupTests(unittest.TestCase):
         self.assertNotIn(("destroy", "host"), calls)
         self.assertNotIn(("destroy", "guest"), calls)
 
+    def test_windows_zero_exit_never_proves_clean_native_teardown(self):
+        for crashed in (None, "host"):
+            with self.subTest(crashed=crashed):
+                code, result, _, calls = self.run_scenario(True, crashed_instance=crashed, exit_code=0)
+                states = {item["name"]: item["state"] for item in result["checks"]}
+                self.assertEqual(code, 1 if crashed else 2)
+                self.assertEqual(states["host clean shutdown"], "FAIL" if crashed else "SKIP")
+                self.assertEqual(states["guest clean shutdown"], "SKIP")
+                self.assertNotIn(("destroy", "host"), calls)
+
+    def test_nonzero_supervised_exit_fails_and_retains_clones(self):
+        code, result, _, calls = self.run_scenario(True, exit_code=1)
+        states = {item["name"]: item["state"] for item in result["checks"]}
+        self.assertEqual(code, 1)
+        self.assertEqual(states["host clean shutdown"], "FAIL")
+        self.assertEqual(states["host clone destroyed"], "SKIP")
+        self.assertNotIn(("destroy", "host"), calls)
+
     def test_create_does_not_remove_a_preexisting_instance(self):
         lab = scenario.Lab.__new__(scenario.Lab)
         lab.sh = mock.Mock(side_effect=RuntimeError("instance already exists"))
@@ -797,6 +858,21 @@ class LabScreenshotTests(unittest.TestCase):
 
 
 class LabDeploymentTests(unittest.TestCase):
+    def test_opt_in_uploads_supervisor_and_passes_its_remote_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            asi, supervisor = root / "mod.asi", root / "exit-supervisor.exe"
+            asi.write_bytes(b"mod")
+            supervisor.write_bytes(b"supervisor")
+            args = SimpleNamespace(scenario="shutdown", build=False, asi=asi, config=[],
+                                   exit_supervisor=supervisor)
+            with mock.patch.object(labctl, "upload") as upload:
+                labctl.cmd_run(args)
+            files = upload.call_args.args[0]
+            self.assertEqual(files["lab/exit-supervisor.exe"], b"supervisor")
+            self.assertIn('THEYS_GONE_LAB_EXIT_SUPERVISOR="$tools/lab/exit-supervisor.exe"',
+                          upload.call_args.kwargs["after"])
+
     def exercise_upload(self, state, *, service_status=0, lock_status=0):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -862,7 +938,7 @@ class LabDeploymentTests(unittest.TestCase):
                 def local_remote(command, *, data=None, capture=False, check=True):
                     return subprocess.run(["bash", "-c", command], input=data, capture_output=True, check=check, env=env)
 
-                args = SimpleNamespace(scenario="pair", build=False, asi=asi, config=[])
+                args = SimpleNamespace(scenario="pair", build=False, asi=asi, config=[], exit_supervisor=None)
                 with (mock.patch.object(labctl, "TOOLS", str(tools)), mock.patch.object(labctl, "REPO", root),
                       mock.patch.object(labctl, "SYNCED", {"lab/scenario.py": "scenario.py"}),
                       mock.patch.object(labctl, "remote", local_remote)):

@@ -1,4 +1,4 @@
-.PHONY: test test-protocol test-save-guard-build mutation inspect build dist
+.PHONY: test test-protocol test-save-guard-build lab-exit-supervisor-build mutation inspect build dist
 
 VERSION ?= $(shell tr -d '[:space:]' < version.txt)
 DIST := dist/TheysGone-$(VERSION)
@@ -20,6 +20,11 @@ test-save-guard-build:
 		-Wl,--out-implib,"$(SAVE_GUARD_TEST_DIR)/libsaveguard-test.a" -o "$(SAVE_GUARD_TEST_DIR)/saveguard-test.dll"
 	$(WIN_CXX) -std=c++20 -O2 -Wall -Wextra -Werror -static -municode tools/test_save_guard_win.cpp \
 		"$(SAVE_GUARD_TEST_DIR)/libsaveguard-test.a" -o "$(SAVE_GUARD_TEST_DIR)/saveguard-test.exe"
+
+lab-exit-supervisor-build:
+	mkdir -p build/lab-exit-supervisor
+	$(WIN_CXX) -std=c++20 -O2 -Wall -Wextra -Werror -static -municode -mwindows \
+		tools/lab/exit_supervisor.cpp -lshell32 -o build/lab-exit-supervisor/exit-supervisor.exe
 
 # Each rule twin disables one save, story or mission rule; the tests must fail for every twin.
 mutation:

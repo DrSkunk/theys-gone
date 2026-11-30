@@ -117,13 +117,34 @@ that Return was sent at the visible quit confirmation, the processes stopped
 and the plugin logged process detach; it does not rule out a crash during
 shutdown. The runner also queries `journalctl` for this run's game coredumps
 in each lab service. A reported crash fails the run and retains the clone.
-Missing or inaccessible records do not prove a clean exit, so the clean
-shutdown check is SKIP and the run cannot PASS until an independent exit
-verification exists. The runner retains those clones rather than destroying
+Missing or inaccessible records do not prove a clean exit. The clean shutdown
+check remains SKIP without independent native-exit proof, and the run cannot
+PASS. The runner retains those clones rather than destroying
 them; after verifying the processes have stopped, move them intact into the
 lab archive before a new scenario reuses their names. The journal check is
 best-effort: a report can be delayed or unavailable, and a crash need not
 produce a coredump.
+
+For opt-in Windows exit-code diagnostics, build and supply the supervisor:
+
+```sh
+make lab-exit-supervisor-build
+tools/lab/labctl.py run shutdown --exit-supervisor build/lab-exit-supervisor/exit-supervisor.exe
+```
+
+For direct `lab.sh` use, set `THEYS_GONE_LAB_EXIT_SUPERVISOR` to that binary's
+absolute path on the lab PC. Normal launches are unchanged without the opt-in.
+The supervisor launches the game with the existing environment and working
+directory, waits without terminating it, and atomically publishes its Windows
+exit code with a fresh per-launch token. The runner rejects stale, incomplete
+or mismatched reports; a nonzero game exit or OS game crash fails the run.
+`stop` waits for a supervised launch's final report before stopping helpers.
+A zero Windows exit does **not** prove clean native teardown: an isolated
+title-screen run recorded zero despite an OS-reported game SIGSEGV. Clean
+shutdown therefore remains SKIP without independent native-exit proof, and
+clones remain retained. Archive them intact before reusing a name. The
+supervisor's synthetic Proton controls do not establish Steam transport or
+gameplay compatibility.
 
 Title-join scenarios first reach the title without joining, wait for their own
 startup writes to settle, and record a save baseline before joining over LAN.
@@ -148,6 +169,7 @@ idle. Quit existing games through their menus before stopping their helpers.
 
 | Scenario | What it scores |
 |---|---|
+| `shutdown` | One isolated game reaches the native title and quits through its menu; no gameplay or co-op is exercised |
 | `pair` | The title CO-OP menu and normal status are visible, both games reach gameplay, and the guest joins the host's save |
 | `saveguard` | A forced sandbox failure blocks the join, shows a persistent title warning and leaves the guest's own saves unchanged |
 | `guard-burst` | A loopback fake host queues a first state and enemy strike together; a separate-save control proves the strike works, then a forced sandbox failure must block it |

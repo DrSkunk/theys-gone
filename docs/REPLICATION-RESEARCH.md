@@ -6246,3 +6246,48 @@ separate-PC behavior.
   supervision under Proton remains **unverified**, as does its effect on
   Steam and the game. The lab must continue to report clean exits as SKIP
   and retain clones until independently verified.
+
+## Windows exit-code diagnostics and native teardown (2026-11-30)
+
+- **Synthetic Proton controls:** removing the runtime-wide preload and using
+  GDB only on the verified synthetic child produced an OS-confirmed native
+  SIGSEGV. The Windows parent recorded exit code 1. The actual opt-in lab
+  supervisor then recorded 0 for normal return, 37 for explicit error and 1
+  for the same fatal-native-fault control. No game was signalled. Gamescope
+  itself segfaulted on exit in these synthetic controls, independently of
+  the reported Windows child code.
+- **Live title-only run:** `shutdown-20261130T170210` used one isolated game
+  with ASI SHA-256
+  `fb60852845244d51fe9fda90a9fca1dd35d1d6ae9fe2a1a9d795a86a44d40eb3`.
+  The game reached its native title, the runner observed and confirmed
+  Quit to Desktop, and the game and service stopped. No gameplay, joining,
+  horde mutation or paired co-op was exercised.
+- **Contradiction:** the Windows supervisor recorded exit code **0**, and the
+  ASI logged `process: exiting`, but the OS recorded game PID 18540 receiving
+  SIGSEGV on thread `IPC:CSteamEngin` during shutdown. A zero Windows exit
+  therefore does **not** establish clean native teardown. The run was
+  **FAIL**, with 4 PASS, 1 FAIL and 1 SKIP; the crash-record check prevented
+  the Windows zero from masking the crash.
+- **Correction and scope:** the runner never promotes a zero Windows code to
+  a clean-shutdown PASS, including when there is no OS crash record. Missing
+  native-exit proof remains SKIP; nonzero Windows codes and OS game crashes
+  fail the run. The new supervisor is opt-in diagnostics, not a clean-exit
+  verifier or a fix for the crash.
+- **Saves and recovery:** the title-only clone's guarded saves and the base
+  copy's saves matched their baselines after exit. The clone was retained,
+  logs and reports were archived outside the repository, and preflight was
+  idle. The game was not killed.
+- **No-co-op-ASI baseline:** a separate `shutdown-clean` clone moved only its
+  copied `TheysGone.asi` out of the loader's directory, used the normal direct
+  launch without the Windows supervisor, and reached the native title.
+  Screenshots verified the selected Quit row and its confirmation before
+  Return was sent. The game stopped, but the OS again recorded SIGSEGV on
+  `IPC:CSteamEngin` (game PID 19727). Complete title-save and base-save trees
+  matched their pre-quit baselines afterward. No gameplay or co-op ran, and
+  the clone was retained without killing the game.
+- **Derived, not a cause:** the co-op ASI and Windows supervisor are not
+  required to reproduce this title-shutdown crash. The ASI loader and
+  branding pak remained in that baseline; this was not a fully stock-game
+  control. The fault's cause and any relationship to the separate
+  gamescope shutdown crash remain unknown. Only Proton Experimental was
+  installed; no alternate runtime was installed or substituted.

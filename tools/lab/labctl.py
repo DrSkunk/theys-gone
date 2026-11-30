@@ -88,11 +88,15 @@ def cmd_run(args) -> None:
     asi = Path(args.asi)
     files = {target: (REPO / source).read_bytes() for target, source in SYNCED.items()}
     files["TheysGone-current.asi"] = asi.read_bytes()
+    supervisor = ""
+    if args.exit_supervisor:
+        files["lab/exit-supervisor.exe"] = args.exit_supervisor.read_bytes()
+        supervisor = '-E THEYS_GONE_LAB_EXIT_SUPERVISOR="$tools/lab/exit-supervisor.exe" '
     out = f'"$HOME/TheysGone-lab/scenario-{name}.out"'
     config = f"-E THEYS_GONE_LAB_CONFIG={shlex.quote(' '.join(args.config))} " if args.config else ""
     launch = (f"python3 {TOOLS}/lab/scenario.py preflight; "
               f"systemctl --user reset-failed {UNIT} 2>/dev/null || true; "
-              f"systemd-run --user --unit={UNIT} --collect {config}-p StandardOutput=truncate:{out} "
+              f"systemd-run --user --unit={UNIT} --collect {config}{supervisor}-p StandardOutput=truncate:{out} "
               f"-p StandardError=append:{out} python3 {TOOLS}/lab/scenario.py run {shlex.quote(name)} "
               f"--asi {TOOLS}/TheysGone-current.asi; echo started {shlex.quote(name)}: {out}")
     try:
@@ -193,6 +197,8 @@ def main(argv: list[str] | None = None) -> None:
     run.add_argument("scenario", type=scenario_name)
     run.add_argument("--asi", default=str(REPO / "package" / "TheysGone.asi"))
     run.add_argument("--build", action="store_true", help="make build first")
+    run.add_argument("--exit-supervisor", type=Path,
+                     help="opt-in Windows exit supervisor built by make lab-exit-supervisor-build")
     run.add_argument("--config", nargs="*", default=[], metavar="KEY=VALUE",
                      help="extra TheysGone.ini keys for every instance (THEYS_GONE_LAB_CONFIG)")
     sub.add_parser("status")

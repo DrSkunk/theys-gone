@@ -318,7 +318,15 @@ with the host's missions.
    The runner now checks OS crash records and retains clones for reported
    crashes or unverified clean exits; absent records do not establish clean
    shutdown, which is reported as SKIP. The check matched the host crash
-   retrospectively, but has not been validated in a new live run.
+   retrospectively and in an isolated title-only live run.
+   That title-only run reproduced a game shutdown SIGSEGV
+   despite both a zero Windows supervisor exit code and the detach log.
+   Windows exit supervision is now available as opt-in diagnostics, but
+   zero must not count as clean native teardown
+   ([title shutdown evidence](REPLICATION-RESEARCH.md#windows-exit-code-diagnostics-and-native-teardown-2026-11-30)).
+   A direct-launch title baseline also crashed on the Steam IPC thread with
+   the co-op ASI removed from its clone; the loader remained, so the cause
+   is not isolated to a specific component.
    *Next:* investigate the shutdown failures and obtain independent exit
    verification before treating lab cleanup as reliable. Determine how to
    observe and restore all POI controller state

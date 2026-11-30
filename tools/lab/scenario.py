@@ -147,6 +147,28 @@ def game_coredumps(name: str, started: float) -> tuple[list[tuple[int, int]] | N
     return crashes, detail
 
 
+def game_exit_report(name: str, started: float) -> tuple[int | None, str]:
+    directory = LAB / name
+    try:
+        token_path = directory / "exit-token"
+        token_text = token_path.read_text(encoding="ascii")
+        if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n", token_text):
+            return None, "invalid exit supervision token"
+        if token_path.stat().st_mtime < started:
+            return None, "exit supervision token predates this run"
+        token = token_text.rstrip("\n")
+        text = (directory / f"exit-{token}.txt").read_text(encoding="ascii")
+    except (OSError, UnicodeError) as error:
+        return None, f"cannot read exit supervision evidence: {error}"
+    match = re.fullmatch(rf"theys-gone-exit-v1 {re.escape(token)} ([0-9]{{1,10}}) ([0-9]{{1,10}})\n", text)
+    if not match:
+        return None, "invalid or mismatched exit supervision report"
+    pid, code = map(int, match.groups())
+    if not 0 < pid <= 0xffffffff or not 0 <= code <= 0xffffffff:
+        return None, "exit supervision PID or code is out of range"
+    return code, f"Windows supervisor observed PID {pid} exit code {code} (0x{code:08x})"
+
+
 def screenshot_text(path: Path, *, splash: bool = False) -> str:
     if not path.is_file() or not path.stat().st_size:
         raise RuntimeError(f"no screenshot at {path}")
@@ -554,6 +576,9 @@ class Lab:
                 if wine.exists():
                     lines = wine.read_text(encoding="utf-8", errors="replace").splitlines()[-400:]
                     (self.out / f"{name}-wine.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+                for evidence in [LAB / name / "exit-token", *(LAB / name).glob("exit-*.txt")]:
+                    if evidence.exists():
+                        shutil.copy2(evidence, self.out / f"{name}-{evidence.name}")
                 for log in sorted((LAB / name / SAVED / "Logs").glob("*.log")):
                     shutil.copy2(log, self.out / f"{name}-ue-{log.name}")
                 crashes = LAB / name / SAVED / "Crashes"
@@ -565,7 +590,7 @@ class Lab:
             if not stopped.get(name):
                 reason = "game exit or lab cleanup was not verified"
             elif name in crashed:
-                reason = "OS crash recorded"
+                reason = "abnormal exit or OS crash recorded"
             else:
                 reason = "clean process exit not verified"
             checks.skip(f"{name} clone destroyed", f"{reason}; clone retained")
@@ -722,6 +747,16 @@ def check_joined(lab: Lab, checks: Checks, host: str, guest: str, label: str, st
     lab.shot(host, label)
     lab.shot(guest, label)
     return True
+
+
+def scenario_shutdown(lab: Lab, checks: Checks) -> None:
+    """One disposable game reaches its native title, then cleanup verifies menu quit and exit."""
+    lab.create("shutdown", Transport="menu", PeerHost="", Discovery="0", PlayerName="Lab")
+    lab.sh("start", "shutdown")
+    title, detail = lab.reveal_title("shutdown", timeout=300)
+    if checks.check("game reaches its native title", title is not None, detail):
+        lab.settle_saves("shutdown")
+        lab.guard_saves("shutdown")
 
 
 def scenario_pair(lab: Lab, checks: Checks) -> None:
@@ -2276,6 +2311,7 @@ def scenario_horde(lab: Lab, checks: Checks) -> None:
 
 
 SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
+    "shutdown": scenario_shutdown,
     "horde": scenario_horde,
     "standin": scenario_standin,
     "pair": scenario_pair,
@@ -2331,14 +2367,23 @@ def run(name: str, asi: Path, archive: Path) -> int:
             time.sleep(5)
         for instance in lab.instances:
             records, detail = game_coredumps(instance, started)
+            code, evidence = game_exit_report(instance, started)
             if records:
                 crashed.add(instance)
                 reason = "; ".join(f"OS recorded PID {pid}, signal {sig}" for pid, sig in records)
                 if detail:
                     reason += f"; additional journal errors: {detail}"
+                if code is not None:
+                    reason += f"; {evidence}"
                 checks.check(f"{instance} clean shutdown", False, reason)
+            elif code is not None and code != 0:
+                crashed.add(instance)
+                checks.check(f"{instance} clean shutdown", False, evidence)
             else:
                 reason = "clean process exit is not verified"
+                reason += f"; {evidence}"
+                if code == 0:
+                    reason += "; Windows zero exit does not rule out a native teardown crash"
                 if detail:
                     reason += f"; {detail}"
                 else:

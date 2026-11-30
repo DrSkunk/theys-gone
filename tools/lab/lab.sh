@@ -188,7 +188,8 @@ cmd_deploy() {
 
 # start <name> [--steam-home DIR]
 cmd_start() {
-    local name="${1:?instance name}" dir steam_home="" inner state
+    local name="${1:?instance name}" dir steam_home="" inner state token
+    local supervisor="${THEYS_GONE_LAB_EXIT_SUPERVISOR:-}"
     shift
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -202,6 +203,7 @@ cmd_start() {
     require_game_exited "$name"
     state="$(service_state "$name")"
     [[ "$state" == inactive || "$state" == failed ]] || die "$name's lab service is already running"
+    [ -z "$supervisor" ] || [ -f "$supervisor" ] || die "no exit supervisor at $supervisor"
     if [ -n "$steam_home" ]; then
         seed_saves "$dir" "$(steam_account "$steam_home/.local/share/Steam")"
     else
@@ -210,7 +212,18 @@ cmd_start() {
     : > "$dir/gamescope.log"
     local launch=(env STEAM_COMPAT_DATA_PATH="$dir/prefix" STEAM_COMPAT_APP_ID=$APP_ID SteamAppId=$APP_ID
                   SteamGameId=$APP_ID WINEDLLOVERRIDES=version=native,builtin)
-    local game=("$RUNTIME" --verb=waitforexitandrun -- "$PROTON" run "$(win64 "$name")/DaysGone.exe")
+    local executable=("$(win64 "$name")/DaysGone.exe")
+    rm -f "$dir/exit-token"
+    if [ -n "$supervisor" ]; then
+        token="$(cat /proc/sys/kernel/random/uuid)"
+        [[ "$token" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+            die "cannot generate exit supervision token"
+        install -m 0755 "$supervisor" "$dir/exit-supervisor.exe"
+        printf '%s\n' "$token" > "$dir/exit-token"
+        local child="${executable[0]}" report="$dir/exit-$token.txt"
+        executable=("$dir/exit-supervisor.exe" "Z:${child//\//\\}" "Z:${report//\//\\}" "$token")
+    fi
+    local game=("$RUNTIME" --verb=waitforexitandrun -- "$PROTON" run "${executable[@]}")
     local scope=(gamescope --backend headless -w "$WIDTH" -h "$HEIGHT" -W "$WIDTH" -H "$HEIGHT" --)
     if [ -z "$steam_home" ]; then
         # Uses the desktop's own Steam client and account.
@@ -245,7 +258,7 @@ cmd_start() {
 }
 
 cmd_stop() {
-    local name="${1:?instance name}" state working_directory
+    local name="${1:?instance name}" state working_directory token dir
     require_game_exited "$name"
     state="$(service_state "$name")"
     if [[ "$state" != inactive && "$state" != failed ]]; then
@@ -254,6 +267,13 @@ cmd_stop() {
         [[ "$working_directory" == "$(win64 "$name")" ]] ||
             die "$name's lab service belongs to a different instance; refusing to stop it"
         require_game_exited "$name"
+        dir="$(dir_of "$name")"
+        if [ -e "$dir/exit-token" ]; then
+            token="$(cat "$dir/exit-token")"
+            [[ "$token" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+                die "invalid exit supervision token for $name"
+            [ -f "$dir/exit-$token.txt" ] || die "waiting for $name's exit supervisor report"
+        fi
         systemctl --user stop "$(unit_of "$name")" || die "cannot stop $name's lab service"
         state="$(service_state "$name")"
         [[ "$state" == inactive || "$state" == failed ]] || die "$name's lab service did not exit"
