@@ -6069,13 +6069,21 @@ separate-PC behavior.
   Alt+F4 and the advertised `WM_DELETE_WINDOW` protocol were each sent to the
   isolated game window. Neither exited the process. The lab's `stop` command
   correctly refused to stop the active game; no process was killed and no
-  further game instance was launched. The clone remains at
-  `~/TheysGone-lab/host`, with its lab service active.
+  further game instance was launched at that time.
 - **Save safety:** a read-only comparison after the close attempts found all
   26 isolated base save files matched the run baseline. The failed scenario
   could not verify the clone's exit or final clone-save state.
-- **Unknown:** why this fresh host clone remained on a black screen before
-  gameplay, whether it will recover to a usable menu, and whether mission
-  story synchronization works in this run.
-- **Archive:** `~/TheysGone-lab/archive/story-20261130T123847/`. The retained
-  clone is intentionally not removed while its game process remains active.
+- **Recovery:** the user rebooted Cachy. After reboot, no game process or lab
+  service remained and the base save tree still matched. The interrupted
+  clone was moved, not deleted, to
+  `~/TheysGone-lab/archive/retained-story-host-20261130T123847/`.
+- **Retry:** `story-20261130T130719`, PASS (32/32), on a fresh clone. The guest
+  loaded the host's later story, did not start a copy of PBC2, and stayed
+  connected when the host started it. After leaving, the guest continued its
+  own story. Guest and base saves were unchanged; both games exited through
+  native menus.
+- **Unknown:** why the first fresh host clone remained on a black screen
+  before gameplay. The successful retry does not establish two-PC or Steam
+  transport behavior.
+- **Archives:** `~/TheysGone-lab/archive/story-20261130T123847/` and
+  `~/TheysGone-lab/archive/story-20261130T130719/`.

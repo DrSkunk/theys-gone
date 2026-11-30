@@ -31,9 +31,12 @@ or Steam.
 
 Fresh one-PC LAN regressions on 2026-11-30: `coop` passed 57/57 checks,
 covering both flashlights, weather/time, debug-spawned enemies, separation up
-to 800 m, checkpoint reload and teleports. `dropinout` passed all 31
-non-crash checks, but is **INCOMPLETE** because its two crash-injection checks
-were skipped for safety. See the [research log](REPLICATION-RESEARCH.md#drop-inout-and-broad-co-op-revalidation-2026-11-30-one-pc-two-games-lan).
+to 800 m, checkpoint reload and teleports. `story` passed 32/32 checks:
+the host started PBC2 while the guest remained connected without running its
+own copy, then the guest returned to its own story after leaving. `dropinout`
+passed all 31 non-crash checks, but is **INCOMPLETE** because its two
+crash-injection checks were skipped for safety. See the
+[research log](REPLICATION-RESEARCH.md#drop-inout-and-broad-co-op-revalidation-2026-11-30-one-pc-two-games-lan).
 
 Important limits for players:
 
