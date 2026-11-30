@@ -29,6 +29,12 @@ or Steam.
 | Loading and travel | automated (fast-travel regroup, one PC, LAN) | One-PC tests covered a native host autosave load and host death from debug-spawned enemies: the guest stayed connected and the marker returned. Fast travel used to leave the guest 446–466 m behind. A guest within 400 m of the host now follows a host fast travel (`FollowTravel=1`): in the `travel` scenario (2026-11-29, one PC, LAN, 31 of 31) it arrived 1.5 m from the host with its bike and the host's time of day, and a guest 450 m away stayed and teleported 1765 m to the host, landing beside it after 48 s once the terrain streamed in. At an encampment (Iron Mike's) the guest's black screen lasted 80–130 s on one PC; the guest now waits up to 240 s and is then placed beside the host (`sleep` scenario). Other host jumps only show an F7 notice. Teleports place the guest beside the partner on open ground (one put the guest in a ceiling before). The map's own fast travel, its fuel cost, travel during missions and two PCs are untested. |
 | Sleep | automated (one PC, LAN) | The `sleep` scenario (2026-11-29, three PASS runs) uses a bedroll at Iron Mike's: the guest's sleep moved both clocks from about 12:00 to 18:00, then the host's moved both past midnight to 07:00. Before the fix, world sync reverted the guest's fast-forward every 0.5 s. A guest sleeping while the host plays a story mission (PBC2, from its opening cinematic) is not followed: the host keeps the mission's time and the guest returns to it on waking. Two PCs and Steam are untested. |
 
+Fresh one-PC LAN regressions on 2026-11-30: `coop` passed 57/57 checks,
+covering both flashlights, weather/time, debug-spawned enemies, separation up
+to 800 m, checkpoint reload and teleports. `dropinout` passed all 31
+non-crash checks, but is **INCOMPLETE** because its two crash-injection checks
+were skipped for safety. See the [research log](REPLICATION-RESEARCH.md#drop-inout-and-broad-co-op-revalidation-2026-11-30-one-pc-two-games-lan).
+
 Important limits for players:
 
 - A guest whose save sandbox cannot start leaves the session (one-PC lab run),
@@ -117,8 +123,8 @@ with the host's missions.
    failed because OCR data was missing. With OCR configured, a fresh one-game
    fake-host run passed 23 checks, including protected return to the title and
    recovery of the original story identity; the fake host served a copy of the
-   guest's own save, so paired recovery remains unverified. Synthetic Wine
-   tests also found concurrent writes
+   guest's own save, so that run alone did not establish paired recovery.
+   Synthetic Wine tests also found concurrent writes
    could corrupt an adopted host save and a refused sandbox deletion was
    reported as successful. A later failed resync also left the previously
    adopted host save visible; recovery now quarantines it or blocks access.
@@ -140,14 +146,21 @@ with the host's missions.
    loaded later story progress but failed returning to the title; its synthetic
    bundle lacked `mainmenu.sav`, and the game repeatedly created load-failure
    dialogs. Copying that file into the disposable sandbox stopped the repeated
-   callbacks in a short trace, but did not establish recovery. A candidate
-   switches to protected guest-save reads before an automatic return; it needs
-   a new live run. Pending writes, files outside the enumerated trees and native
-   Windows behavior remain unverified.
+   callbacks in a short trace, but did not establish recovery. At that time,
+   the candidate switching to protected guest-save reads before an automatic
+   return still needed live verification. On 2026-11-30,
+   `guard-join-divergent` passed 18/18 checks,
+   loading later story progress and recovering the guest's exact prior story.
+   Paired `save-recovery` passed 26/26 checks, and
+   `save-recovery-autolan` passed 24/24; both preserved the guest and base
+   saves and exited through native menus. These are one-PC LAN results, not
+   two-PC or Steam-transport evidence. Pending writes, files outside the
+   enumerated trees and native Windows behavior remain unverified.
    Automatic LAN joining previously kept its session after a host goodbye,
    preventing guard release at the title. It now leaves when the sandbox is
-   active; the retention rule has a unit test but needs a live run.
-   Successful adoption with the changed guard still needs paired-game testing.
+   active; the 2026-11-30 paired run verified goodbye, title return, and
+   recovery of the guest's own save. This still needs two-PC and Steam
+   transport testing.
    The native pause-menu return while playing a borrowed save does not use
    the automatic-return recovery path and needs separate validation.
    Steam and two PCs have not tested the new title warning or these recovery paths.
@@ -265,7 +278,16 @@ with the host's missions.
    113 cm from the requested point, with a matching visible component; it
    remained 101 cm away about three seconds later
    ([grounded run](REPLICATION-RESEARCH.md#grounded-crowd-placement-2026-11-29-one-pc-two-games-lan)).
-   This is not horde replication.
+   The 2026-11-30 `horde` run again showed 120 host natural crowd members and
+   0 on the guest; the guest generated 120 local members. A manager-spawned
+   member remained 101 cm from a collision-supported target after native
+   updates, with its visible component matching the queried transform. The
+   frame-driven component override still missed by 2,986 cm and the native
+   movement-resume check was SKIP. Five horde replicas preceded 83 forwarded
+   hit events, with none before the first replica; a pre-stream stand-in hit
+   was blocked. The run failed overall on natural horde replication and the
+   transform override; this is not horde replication
+   ([2026-11-30 revalidation](REPLICATION-RESEARCH.md#horde-revalidation-after-save-recovery-2026-11-30-one-pc-two-games-lan)).
    *Next:* test group waypoint/POI steering and validate the statically traced
    crowd matrix table against live reflected transforms. No reflected
    per-member position writer was found, and the table's role in simulation

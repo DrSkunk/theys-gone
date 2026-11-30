@@ -27,7 +27,7 @@ Sections are not in chronological order. Index by date:
 | 2026-11-01 | Native host load and fast travel; Death, sleep and travel follow-up |
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
 | 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review; Native crowd manager spawn placement; Grounded crowd placement; Title sandbox diagnostics; Title sandbox failure regression; Crowd matrix getter trace; Hot-join adoption failure |
-| 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure |
+| 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -5968,3 +5968,114 @@ separate-PC behavior.
   This is not a gameplay or two-PC test.
 - **Cleanup:** the harness removed its synthetic files; the retained games
   were not manipulated.
+
+## Save recovery after retained-game shutdown (2026-11-30, one PC, LAN)
+
+- **Build:** ASI SHA-256
+  `cec9a2125cfc9bfc0e1ac8ecf27ea2a0491bac80af675758bfc42add93b846b0`.
+  The scenarios used isolated lab clones, not a game installation.
+- **Lab recovery:** two retained clones had no pawn or usable menu. After
+  explicit approval, Alt+F4 was sent to each clone's private game display.
+  Both game processes exited; each 48-file guest save tree matched its
+  archived baseline before and after exit. A stale guest clone was destroyed
+  only after that verification. This was not a verified native menu exit.
+- **Divergent fake-host run:** `guard-join-divergent-20261130T112918`,
+  PASS (18/18). The guest loaded later fake-host story progress, left, and
+  recovered its exact prior story progress. Guest saves and the base copy
+  remained unchanged.
+- **Paired recovery setup attempt:** `save-recovery-20261130T113410`,
+  FAIL (5 PASS, 1 FAIL). No guest game started: the stale `guest` clone
+  occupied the required path. The host exited through its native menu and
+  the base copy remained unchanged. After verifying and removing the exited
+  stale clone, the scenario was retried.
+- **Paired recovery retry:** `save-recovery-20261130T113840`, PASS (26/26).
+  The guest joined the host's later save, both players rendered each other,
+  story progress matched during the session, and the guest recovered its
+  exact prior story progress after leaving. Guest and base saves were
+  unchanged; both games exited through their native menus.
+- **Automatic LAN recovery:** `save-recovery-autolan-20261130T114957`,
+  PASS (24/24). An offline guest started its own save, joined the later host
+  save, received the host's goodbye, and recovered its exact prior story
+  progress. Guest and base saves were unchanged; both games exited through
+  their native menus.
+- **Unknown:** these are one-PC LAN tests, not two-PC or Steam-transport
+  evidence. The first paired recovery attempt was a lab setup failure, not a
+  gameplay result.
+- **Archives:** all run evidence is retained under
+  `~/TheysGone-lab/archive/` on the lab PC.
+
+## Horde revalidation after save recovery (2026-11-30, one PC, two games, LAN)
+
+- **Build:** ASI SHA-256
+  `cec9a2125cfc9bfc0e1ac8ecf27ea2a0491bac80af675758bfc42add93b846b0`.
+- **Run:** `horde-20261130T120156`, FAIL (33 PASS, 2 FAIL, 1 SKIP).
+  Both isolated games joined the host's later save, rendered each other,
+  exited through native menus, and left the guest and base save trees
+  unchanged.
+- **Natural horde:** the host displayed 120 nearby crowd members; the guest
+  displayed 0. The guest independently generated 120 local members. The
+  natural crowd still does not replicate.
+- **Local placement and movement:** a manager-spawned member appeared on
+  collision-supported ground; the reported API position stayed 101 cm from
+  the requested point after native updates, with a matching visible
+  component. The component frame override still failed, with 2,986 cm
+  position error; native movement after the override was SKIP because the
+  override did not hold.
+- **Damage ordering:** five horde replicas preceded 83 forwarded hit events;
+  none preceded the first replica. One unstreamed stand-in hit was blocked;
+  no hit reached the guest before any horde replica.
+- **Derived:** the guest-side native crowd can be generated and a single
+  manager-spawned member can be placed near a supported ground point, but
+  this does not replicate the host's natural crowd or establish persistent
+  crowd movement. The damage-ordering guard passed this run's measured case.
+- **Unknown:** multi-run reliability, broader concurrent-attacker timing,
+  two-PC behavior, horde lifecycle/performance at scale, and a working
+  per-member movement method.
+- **Archive:** `~/TheysGone-lab/archive/horde-20261130T120156/`, including
+  `results.json`, logs, snapshots and screenshots.
+
+## Drop-in/out and broad co-op revalidation (2026-11-30, one PC, two games, LAN)
+
+- **Build:** ASI SHA-256
+  `cec9a2125cfc9bfc0e1ac8ecf27ea2a0491bac80af675758bfc42add93b846b0`.
+- **Drop-in/out:** `dropinout-20261130T121405`, INCOMPLETE (31 PASS,
+  2 SKIP). The guest joined from the title, left and returned to its own save,
+  hot-rejoined from gameplay, and kept its saves unchanged. Both games exited
+  through native menus and the base copy stayed unchanged. The two skipped
+  checks would require intentionally crashing the guest; the lab does not do
+  that, so this is not reported as PASS.
+- **Broad co-op:** `coop-20261130T122543`, PASS (57/57). Both flashlights
+  synchronized on and off in both directions; time and weather followed the
+  host; eight debug-spawned enemies replicated and engaged the guest through
+  its stand-in. The session stayed connected at 101, 400 and 800 m, through a
+  guest checkpoint reload, and after teleports in both directions. Story
+  signatures matched throughout. Both games exited through native menus;
+  guest and base saves were unchanged.
+- **Limits:** one-PC LAN only. This does not establish Steam transport,
+  two-PC behavior, natural enemy replication or crash recovery.
+- **Archives:** `~/TheysGone-lab/archive/dropinout-20261130T121405/` and
+  `~/TheysGone-lab/archive/coop-20261130T122543/`, including results, logs,
+  snapshots and screenshots.
+
+## Story scenario startup failure (2026-11-30, one PC)
+
+- **Build:** ASI SHA-256
+  `cec9a2125cfc9bfc0e1ac8ecf27ea2a0491bac80af675758bfc42add93b846b0`.
+- **Run:** `story-20261130T123847`, FAIL. The host never reached gameplay and
+  stopped answering the initial debug snapshot. The captured game display was
+  black; the plugin log reached name/class initialization and Steam/UDP
+  startup, then ended without a gameplay controller or crash report.
+- **Recovery attempt:** Escape did not change the display. After approval,
+  Alt+F4 and the advertised `WM_DELETE_WINDOW` protocol were each sent to the
+  isolated game window. Neither exited the process. The lab's `stop` command
+  correctly refused to stop the active game; no process was killed and no
+  further game instance was launched. The clone remains at
+  `~/TheysGone-lab/host`, with its lab service active.
+- **Save safety:** a read-only comparison after the close attempts found all
+  26 isolated base save files matched the run baseline. The failed scenario
+  could not verify the clone's exit or final clone-save state.
+- **Unknown:** why this fresh host clone remained on a black screen before
+  gameplay, whether it will recover to a usable menu, and whether mission
+  story synchronization works in this run.
+- **Archive:** `~/TheysGone-lab/archive/story-20261130T123847/`. The retained
+  clone is intentionally not removed while its game process remains active.
