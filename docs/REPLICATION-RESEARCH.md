@@ -27,7 +27,7 @@ Sections are not in chronological order. Index by date:
 | 2026-11-01 | Native host load and fast travel; Death, sleep and travel follow-up |
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
 | 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review; Native crowd manager spawn placement; Grounded crowd placement; Title sandbox diagnostics; Title sandbox failure regression; Crowd matrix getter trace; Hot-join adoption failure |
-| 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure |
+| 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -6087,3 +6087,40 @@ separate-PC behavior.
   transport behavior.
 - **Archives:** `~/TheysGone-lab/archive/story-20261130T123847/` and
   `~/TheysGone-lab/archive/story-20261130T130719/`.
+
+## Horde POI steering follow-up (2026-11-30, one PC, two games, LAN)
+
+- **Build:** ASI SHA-256
+  `c1f15b23a1017e0d055688ec0af36ea8c783e449eed62f71b28585dd3b55c3a4`.
+- **Run:** `horde-20261130T151024`, FAIL (30 PASS, 5 FAIL, 4 SKIP).
+- **Natural horde:** the host displayed 122 nearby crowd members; the guest
+  displayed 0. The guest generated 120 local members, confirming local
+  generation but not replication of the host's crowd.
+- **POI probe:** with `[Research] HordePoiControl=1`, the group-level
+  `SetPOI` call did not change `GetPOI` to the selected candidate. The
+  immediate readback stayed on the original POI, and rollback readback
+  verified that original state. No steering/movement measurement followed
+  because the setter did not select the target. This does not establish that
+  the group setter is the only viable POI API.
+- **Placement and transform:** a manager-spawned member was 108 cm from the
+  collision-supported target after spawning and 103 cm after native updates;
+  its visible component matched the queried transform. The frame-driven
+  component override still missed by 2,946 cm, so native movement resuming
+  after a held override was SKIP.
+- **Damage ordering:** five horde replicas preceded 114 forwarded hit events,
+  with none before the first replica. Five unstreamed stand-in hits were
+  blocked.
+- **Cleanup and saves:** the host exited through its native menu. The guest
+  did not exit, so its clone was retained. The guest's original save tree and
+  the isolated base save tree both matched their archived baselines while the
+  guest process remained active; this is not an after-exit verification.
+  Menu and normal close requests did not exit the guest. A window-manager
+  close removed its visible game window while the game process remained
+  running. No process was killed and no further scenario was started.
+- **Derived and next:** natural horde replication and the component transform
+  override remain unresolved; the measured damage-ordering guard passed this
+  run. After the retained process is safely exited and lab preflight is idle,
+  test `SetPOIActor` and controller POI setters individually, requiring
+  readback and verified rollback before measuring movement.
+- **Archive:** `~/TheysGone-lab/archive/horde-20261130T151024/`, including
+  `results.json`, logs, snapshots and screenshots.

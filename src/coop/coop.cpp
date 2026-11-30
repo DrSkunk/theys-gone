@@ -2715,8 +2715,12 @@ void UpdateDebugTools(double now) {
             wchar_t arg[128]{};
             GetPrivateProfileStringW(L"Debug", L"Arg", L"", arg, 128, path.c_str());
             success = command == DebugCommand::spawnHorde ? research::SpawnHorde(g_pawn, Narrow(std::wstring(arg)), summary)
-                                                          : research::WakeHorde(g_pawn, Narrow(std::wstring(arg)), now,
-                                                                                TraceWorld, summary);
+                                                          : research::WakeHorde(
+                                                                g_pawn, Narrow(std::wstring(arg)), now, TraceWorld,
+                                                                GetPrivateProfileIntW(
+                                                                    L"Research", L"HordePoiControl", 0,
+                                                                    (g_basePath + L".ini").c_str()) != 0,
+                                                                summary);
         }
         Log("research: %s: %s", text.c_str(), summary.c_str());
         if (!success) DebugError(summary.c_str());

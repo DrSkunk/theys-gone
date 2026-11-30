@@ -84,6 +84,23 @@ class CrowdTransformTests(unittest.TestCase):
         self.assertIsNone(scenario.crowd_transform_displacement(before, different_component))
         self.assertIsNone(scenario.crowd_transform_displacement(before, None))
 
+    def test_reads_crowd_centroid_and_reversible_poi_target(self):
+        centroid_log = "horde-members: visible centroid 120 at 100.0 -200 300"
+        target_log = (
+            "horde-poi-probe: target actor NewPOI at 400.0 500 -600"
+        )
+        current_log = (
+            "horde-poi: group current POI BendCrowdPOIComponent /Game/Map/OldPOI.POI Component\n"
+            "horde-poi-current: NewPOI"
+        )
+
+        self.assertEqual(scenario.crowd_visible_centroid(centroid_log), (120, (100.0, -200.0, 300.0)))
+        self.assertEqual(scenario.crowd_poi_probe_target(target_log), ("NewPOI", (400.0, 500.0, -600.0)))
+        self.assertEqual(scenario.crowd_current_poi(current_log), "NewPOI")
+        self.assertIsNone(scenario.crowd_visible_centroid("no centroid"))
+        self.assertIsNone(scenario.crowd_poi_probe_target("no POI target"))
+        self.assertIsNone(scenario.crowd_current_poi("horde-poi-current: none"))
+
 
 class SaveTreeTests(unittest.TestCase):
     def test_reports_changed_added_and_removed_files(self):

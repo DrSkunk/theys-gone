@@ -159,8 +159,9 @@ bool AssetReferences(const std::string& name, std::string& summary);
 bool SpawnTypes(std::string& summary);
 bool SpawnHorde(ue::UObject* localPawn, const std::string& arg, std::string& summary);
 using WorldTrace = int (*)(const ue::FVector&, const ue::FVector&, ue::FVector*, bool, ue::UObject*);
-// wake-horde: inspect or generate members; place-ground uses the game's existing collision trace.
-bool WakeHorde(ue::UObject* localPawn, const std::string& arg, double now, WorldTrace trace, std::string& summary);
+// wake-horde: inspect or generate members; POI mutation is opt-in and reversible.
+bool WakeHorde(ue::UObject* localPawn, const std::string& arg, double now, WorldTrace trace,
+               bool poiControlAllowed, std::string& summary);
 void HordeTransformProbeTick(double now);
 // close-tutorial: closes an open tutorial popup (it pauses the game), as its Continue button does.
 bool CloseTutorial(std::string& summary);

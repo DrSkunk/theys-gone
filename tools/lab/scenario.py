@@ -2077,6 +2077,37 @@ def crowd_transform_displacement(
     return math.dist(before[2], after[2])
 
 
+def crowd_visible_centroid(log: str) -> tuple[int, tuple[float, float, float]] | None:
+    matches = re.findall(
+        r"horde-members: visible centroid (\d+) at (-?\d+(?:\.\d+)?) "
+        r"(-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?)",
+        log,
+    )
+    if not matches:
+        return None
+    count, *coordinates = matches[-1]
+    return int(count), tuple(map(float, coordinates))
+
+
+def crowd_poi_probe_target(log: str) -> tuple[str, tuple[float, float, float]] | None:
+    matches = re.findall(
+        r"horde-poi-probe: target actor (\S+) at "
+        r"(-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?)",
+        log,
+    )
+    if not matches:
+        return None
+    component, *coordinates = matches[-1]
+    return component, tuple(map(float, coordinates))
+
+
+def crowd_current_poi(log: str) -> str | None:
+    matches = re.findall(r"horde-poi-current: (\S+)", log)
+    if not matches or matches[-1] == "none":
+        return None
+    return matches[-1]
+
+
 def scenario_horde(lab: Lab, checks: Checks) -> None:
     """Wake a natural horde on the host and verify its members are represented on the guest."""
     if not start_host(lab, checks, save=LATE_SAVE) or not start_guest(lab, checks):
@@ -2132,6 +2163,48 @@ def scenario_horde(lab: Lab, checks: Checks) -> None:
             if guest_count >= 100:
                 poi_ok, poi_text = lab.debug("guest", "wake-horde", "poi-info")
                 checks.check("guest inspects the local horde's POIs", poi_ok, poi_text)
+                if "research.hordepoicontrol=1" not in {entry.lower() for entry in EXTRA_CONFIG}:
+                    checks.skip("guest group-level POI steering is reversible and moves the crowd",
+                                "run with --config Research.HordePoiControl=1")
+                else:
+                    baseline_mark = len(lab.log_text("guest"))
+                    baseline_ok, baseline_text = lab.debug("guest", "wake-horde", "members")
+                    baseline = crowd_visible_centroid(lab.log_text("guest")[baseline_mark:])
+                    sampled = baseline_ok and baseline is not None and baseline[0] >= 100
+                    checks.check("guest samples its local crowd before POI steering", sampled,
+                                 f"{baseline[0]} visible members at {baseline[1]}" if baseline else baseline_text)
+                    poi_mark = len(lab.log_text("guest"))
+                    changed, text = lab.debug("guest", "wake-horde", "poi-set")
+                    checks.check("guest group POI setter selects a reversible target", changed, text)
+                    if changed or "retry restoration with poi-restore" in text:
+                        try:
+                            target = crowd_poi_probe_target(lab.log_text("guest")[poi_mark:])
+                            checks.check("guest records the selected POI target", target is not None,
+                                         target[0] if target else "no target readback")
+                            time.sleep(10)
+                            after_mark = len(lab.log_text("guest"))
+                            read, text = lab.debug("guest", "wake-horde", "members")
+                            after = crowd_visible_centroid(lab.log_text("guest")[after_mark:])
+                            measured = read and after is not None and after[0] >= 100 and target is not None
+                            if measured:
+                                before_distance = math.dist(baseline[1], target[1]) if baseline else None
+                                after_distance = math.dist(after[1], target[1])
+                                improvement = before_distance - after_distance if before_distance is not None else None
+                                checks.check("group POI steering moves the crowd toward its target",
+                                             improvement is not None and improvement >= 100,
+                                             f"{improvement:.0f} cm closer; centroid {after[1]}")
+                            else:
+                                checks.check("group POI steering moves the crowd toward its target", False,
+                                             text or "missing centroid or selected target")
+                            verify_mark = len(lab.log_text("guest"))
+                            verified, text = lab.debug("guest", "wake-horde", "poi-info")
+                            current = crowd_current_poi(lab.log_text("guest")[verify_mark:])
+                            checks.check("group POI target survives native updates",
+                                         verified and target is not None and current == target[0],
+                                         current or text)
+                        finally:
+                            restored, text = lab.debug("guest", "wake-horde", "poi-restore")
+                            checks.check("guest restores the group's original POI", restored, text)
                 spawn_mark = len(lab.log_text("guest"))
                 placed, text = lab.debug("guest", "wake-horde", "place-ground")
                 checks.check("guest asks the manager to place a member on collision-supported ground", placed, text)

@@ -94,6 +94,10 @@ stop leftover gamescope or sandbox helpers; `destroy` also refuses a running
 or uncheckable instance. Service names are shared across lab roots, so `stop`
 also refuses a service belonging to a different clone. A pre-existing clone
 is never removed automatically by a new scenario.
+If the native quit flow and a normal window-close request do not exit the
+game, retain the clone and do not kill the process. A closed display window
+does not prove the game exited; verify process exit and idle preflight before
+starting another scenario.
 If cleanup sees the native `LOAD FAILED` dialog, it sends no confirmation
 and retains the running clone. The game can stack repeated failure dialogs, so
 inspect the clone before starting another test.
@@ -151,7 +155,7 @@ idle. Quit existing games through their menus before stopping their helpers.
 | `midjoin` | A guest joins while the host plays PBC2: it gets the host's open-world save, runs no mission copy and stays beside the host into PBC3 |
 | `travel` | The host fast travels: a guest nearby travels along and lands beside it with its bike; a guest 450 m away stays and teleports instead |
 | `standin` | The host (god mode) spawns a pack, the guest steps into it and the host backs off 60 m in 30 m steps; swings at the guest's stand-in must reach the guest after the host has left |
-| `horde` | The host wakes 100+ natural crowd members; the guest must display them and must not take damage before horde replicas arrive; if crowd replication is missing, probe guest-local generation, manager spawn at an isolated collision-traced point and component-transform persistence |
+| `horde` | The host wakes 100+ natural crowd members; the guest must display them and must not take damage before horde replicas arrive; if crowd replication is missing, probe guest-local generation, manager spawn at an isolated collision-traced point and component-transform persistence. To run the gated group-POI steering probe too, pass `--config Research.HordePoiControl=1` |
 | `sleep` | At Iron Mike's, the guest's bedroll moves both clocks to dusk, then the host's moves both past midnight to morning (`interact` debug command) |
 | `edges` / `edges-late` | The host alone walks out in four directions to find where the play area ends (base or later save) |
 

@@ -291,7 +291,22 @@ with the host's missions.
    was blocked. The run failed overall on natural horde replication and the
    transform override; this is not horde replication
    ([2026-11-30 revalidation](REPLICATION-RESEARCH.md#horde-revalidation-after-save-recovery-2026-11-30-one-pc-two-games-lan)).
-   *Next:* test group waypoint/POI steering and validate the statically traced
+   A second gated run, `horde-20261130T151024` (30 PASS, 5 FAIL, 4 SKIP),
+   again showed 122 host natural members and 0 on the guest; the guest
+   generated 120 locally. Group `SetPOI` left `GetPOI` on its original
+   target, and rollback verified that state. The grounded manager spawn
+   remained 103 cm from its target; the component transform override missed
+   by 2,946 cm. Five replicas preceded 114 hit events, with none early, and
+   five unstreamed stand-in hits were blocked. Cleanup retained the guest:
+   its original save tree and the base save tree matched their baselines
+   while its process was still active, but after-exit hashes are unknown.
+   The lab must not start another run until this process has exited and
+   preflight is idle
+   ([POI steering follow-up](REPLICATION-RESEARCH.md#horde-poi-steering-follow-up-2026-11-30-one-pc-two-games-lan)).
+   *Next:* after lab recovery, test `SetPOIActor` and controller POI setters
+   individually, verify readback and rollback, then measure movement only for
+   a setter that actually changes the target. Also test group waypoint
+   steering and validate the statically traced
    crowd matrix table against live reflected transforms. No reflected
    per-member position writer was found, and the table's role in simulation
    is unknown ([getter trace](REPLICATION-RESEARCH.md#crowd-matrix-getter-trace-2026-11-29-static-analysis)).
