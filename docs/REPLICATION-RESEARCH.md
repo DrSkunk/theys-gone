@@ -6176,9 +6176,9 @@ separate-PC behavior.
 - **Runner follow-up, not a live run:** the new journal query matched this
   host SIGSEGV retrospectively and returned no guest record. The runner now
   fails and retains a clone for a reported game crash; absent or unavailable
-  reports leave clean shutdown unverified (SKIP). Crash reports may arrive
-  late or be absent, so the query cannot prove a clean exit. Its behavior
-  during a new scenario has not been live-tested.
+  reports leave clean shutdown unverified (SKIP) and the clone retained.
+  Crash reports may arrive late or be absent, so the query cannot prove a
+  clean exit. Its behavior during a new scenario has not been live-tested.
 - **Saves and recovery:** post-run preflight found no visible game or active
   lab service. The retained guest's 48 original files and the isolated
   base's 26 files matched their recorded baselines. The guest clone was
@@ -6205,6 +6205,10 @@ separate-PC behavior.
   The roles of those other fields and the setters' later effects have not
   been verified live. The two preceding runs established only the reported
   immediate readbacks, not complete rollback.
+- **Further static trace:** at RVA `0x4c0127`, another controller path tests
+  bit 0 of `0x5b1`, reads the value at `0x590` and byte at `0x5a9`, then
+  calls `0x4c67c0` with those values. This supports a deferred reuse of
+  separate state; the conditions and effects have not been verified live.
 - **Safety:** group POI mutation and restoration commands are disabled,
   including when the former `HordePoiControl` option is present. The lab
   scenario records steering as SKIP and does not issue those commands.
@@ -6212,3 +6216,15 @@ separate-PC behavior.
 - **Next:** understand and independently observe the complete state and
   restoration mechanism before attempting another isolated mutation; also
   investigate the abnormal shutdowns before relying on unattended runs.
+
+## Synthetic exit-supervisor probe (one PC, no game)
+
+- On a disposable Wine 11.22 prefix, a synthetic Windows parent launched a
+  synthetic child and read its process exit code. Normal return produced 0,
+  an explicit error return produced 37, and an OS `SIGKILL` delivered only to
+  the verified synthetic child produced 1. No game process was signalled.
+- Sending `SIGSEGV` to the sleeping synthetic child did not reproduce the
+  host's fatal crash: the child continued and returned its planned code. An
+  attempt to force a native fault did not reach the fault. The experiment
+  therefore does not prove that a supervisor can detect the host's shutdown
+  crash, or that introducing one would preserve Steam/Proton behavior.

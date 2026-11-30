@@ -119,8 +119,11 @@ shutdown. The runner also queries `journalctl` for this run's game coredumps
 in each lab service. A reported crash fails the run and retains the clone.
 Missing or inaccessible records do not prove a clean exit, so the clean
 shutdown check is SKIP and the run cannot PASS until an independent exit
-verification exists. The journal check is best-effort: a report can be delayed
-or unavailable, and a crash need not produce a coredump.
+verification exists. The runner retains those clones rather than destroying
+them; after verifying the processes have stopped, move them intact into the
+lab archive before a new scenario reuses their names. The journal check is
+best-effort: a report can be delayed or unavailable, and a crash need not
+produce a coredump.
 
 Title-join scenarios first reach the title without joining, wait for their own
 startup writes to settle, and record a save baseline before joining over LAN.

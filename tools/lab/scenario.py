@@ -543,9 +543,7 @@ class Lab:
                 checks.check(f"{name} game and lab service stopped", False, str(error))
         return stopped
 
-    def archive_and_destroy(self, stopped: dict[str, bool], checks: "Checks",
-                            crashed: set[str]) -> None:
-        retained = []
+    def archive_and_retain(self, stopped: dict[str, bool], checks: "Checks", crashed: set[str]) -> None:
         for name in self.instances:
             try:
                 for suffix in ("log", "ini"):
@@ -563,26 +561,14 @@ class Lab:
                     shutil.copytree(crashes, self.out / f"{name}-crashes", dirs_exist_ok=True)
             except OSError as error:
                 checks.check(f"{name} diagnostics archived", False, str(error))
-                retained.append(name)
                 continue
             if not stopped.get(name):
-                checks.skip(f"{name} clone destroyed", "game exit or lab cleanup was not verified; clone retained")
-                retained.append(name)
-                continue
-            if name in crashed:
-                checks.skip(f"{name} clone destroyed", "OS crash recorded; clone retained for inspection")
-                retained.append(name)
-                continue
-            try:
-                result = self.sh("destroy", name, check=False, timeout=120)
-                destroyed = result.returncode == 0
-                checks.check(f"{name} clone destroyed", destroyed, (result.stderr or result.stdout).strip()[-400:])
-            except (OSError, subprocess.SubprocessError) as error:
-                destroyed = False
-                checks.check(f"{name} clone destroyed", False, str(error))
-            if not destroyed:
-                retained.append(name)
-        self.instances = retained
+                reason = "game exit or lab cleanup was not verified"
+            elif name in crashed:
+                reason = "OS crash recorded"
+            else:
+                reason = "clean process exit not verified"
+            checks.skip(f"{name} clone destroyed", f"{reason}; clone retained")
 
 
 def connected(state: dict) -> bool:
@@ -2365,7 +2351,7 @@ def run(name: str, asi: Path, archive: Path) -> int:
                 checks.check(label, not changes, ", ".join(changes[:5]))
             else:
                 checks.skip(label, "game exit or lab cleanup was not verified")
-        lab.archive_and_destroy(stopped, checks, crashed)
+        lab.archive_and_retain(stopped, checks, crashed)
         changes = tree_changes(before, hash_tree(base_saves))
         base_check = ("base copy saves unchanged (no scenario games started)" if preflight_blocked
                       else "base copy saves unchanged after exit")

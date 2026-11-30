@@ -712,7 +712,7 @@ class LabCleanupTests(unittest.TestCase):
         self.assertEqual(states["base copy saves unchanged after exit"], "SKIP")
         self.assertEqual(states["guest clone destroyed"], "SKIP")
         self.assertNotIn(("destroy", "guest"), calls)
-        self.assertIn(("destroy", "host"), calls)
+        self.assertNotIn(("destroy", "host"), calls)
         self.assertIn("guest", baselines["guarded"])
 
     def test_unverified_exit_is_retained_even_if_helpers_are_stopped(self):
@@ -724,7 +724,7 @@ class LabCleanupTests(unittest.TestCase):
         self.assertEqual(states["guest clone destroyed"], "SKIP")
         self.assertNotIn(("destroy", "guest"), calls)
 
-    def test_stopped_games_have_final_hashes_checked_before_destroy(self):
+    def test_stopped_games_have_final_hashes_checked_but_unverified_clones_are_retained(self):
         code, result, baselines, calls = self.run_scenario(True)
         states = {item["name"]: item["state"] for item in result["checks"]}
         self.assertEqual(code, 2)
@@ -732,8 +732,10 @@ class LabCleanupTests(unittest.TestCase):
         self.assertEqual(states["host clean shutdown"], "SKIP")
         self.assertEqual(states["guest's own saves unchanged after exit"], "PASS")
         self.assertEqual(states["base copy saves unchanged after exit"], "PASS")
-        self.assertIn(("destroy", "guest"), calls)
-        self.assertIn(("destroy", "host"), calls)
+        self.assertEqual(states["guest clone destroyed"], "SKIP")
+        self.assertEqual(states["host clone destroyed"], "SKIP")
+        self.assertNotIn(("destroy", "guest"), calls)
+        self.assertNotIn(("destroy", "host"), calls)
         self.assertTrue(baselines["base"])
 
     def test_reported_crash_fails_and_preserves_even_a_stopped_clone(self):
@@ -744,7 +746,7 @@ class LabCleanupTests(unittest.TestCase):
         self.assertEqual(states["host clean shutdown"], "FAIL")
         self.assertEqual(states["host clone destroyed"], "SKIP")
         self.assertNotIn(("destroy", "host"), calls)
-        self.assertIn(("destroy", "guest"), calls)
+        self.assertNotIn(("destroy", "guest"), calls)
 
     def test_create_does_not_remove_a_preexisting_instance(self):
         lab = scenario.Lab.__new__(scenario.Lab)
