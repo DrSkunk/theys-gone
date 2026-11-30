@@ -15,13 +15,15 @@ touching the desktop or a real install, so paired co-op tests can be scripted.
   headless`. Each instance gets its own Xwayland display (`key` sends
   `xdotool` keys to it only) and gamescope socket (`shot` takes a screenshot
   with `gamescopectl`).
-- **Second Steam account.** With `--steam-home DIR`, the instance and a
+- **Second Steam client.** With `--steam-home DIR`, the instance and a
   second Steam client run together in a bubblewrap sandbox with a private
   `/tmp`, `/dev/shm` and IPC namespace, so that client and the desktop's run
   side by side. Sign that client in once with `steam-login DIR`; the window
   opens on the desktop. Without `--steam-home` an instance uses the desktop's
-  Steam client. One Steam account cannot run two copies of the game: the
-  second one hangs before Steam registers it.
+  Steam client. A second game can hang before Steam registers it. The existing
+  LAN lab has used the same account in both clients: the guest reached gameplay
+  but reported no Steam user. Testing a Steam guest requires a separate
+  authenticated account.
 
 ## Creating the base copy
 
@@ -42,7 +44,7 @@ where clones will be made.
 ## Requirements
 
 gamescope 3.16 or newer, `gamescopectl`, `xdotool`, `bwrap`, systemd user
-services, `flock`, Steam with Proton Experimental and Steam Linux Runtime 4
+services, `pgrep`, `flock`, Steam with Proton Experimental and Steam Linux Runtime 4
 (`THEYS_GONE_STEAM`, `THEYS_GONE_PROTON` and `THEYS_GONE_RUNTIME` override
 their paths). Automated scenario cleanup and screenshot text checks also
 require Tesseract with English `eng.traineddata` and ImageMagick (`magick` or
@@ -52,6 +54,11 @@ Two instances at 1280×720 used about 4.6 GB of video memory.
 
 `labctl.py sync` and `run` refuse to replace the lab tools while a scenario is
 active; deployments and scenario starts are serialized with a lock.
+Before starting a scenario, the runner also refuses if a Days Gone process is
+visible or any lab service is active, including services for other lab roots.
+An uncheckable process or service state blocks the run. `labctl.py preflight`
+performs the same idle check after `sync`; it does not check GPU capacity or
+Steam authentication, and another process may start after the check.
 
 ## Paired session
 
@@ -59,7 +66,7 @@ active; deployments and scenario starts are serialized with a lock.
 L=tools/lab/lab.sh
 export THEYS_GONE_LAB_BASE=/path/to/isolated-copy
 S=/path/to/second-steam-home            # any empty folder for the second account
-$L steam-login "$S"                     # once: sign in to the second account
+$L steam-login "$S"                     # once: sign in to the second client
 for n in host guest; do $L create $n; $L deploy $n package/TheysGone.asi; done
 $L config host Transport=udp PeerHost= Port=27777 PeerPort=27777 DebugTools=1 Discovery=0 PlayerName=Host
 $L config guest Transport=udp PeerHost=127.0.0.1 Port=27778 PeerPort=27777 DebugTools=1 Discovery=0 PlayerName=Guest
@@ -112,11 +119,17 @@ lobby is not friends-visible; explicit scenario or `--config` values can
 override this.
 
 ```sh
+tools/lab/labctl.py sync
+tools/lab/labctl.py preflight           # check for existing games and helpers
 make build
 tools/lab/labctl.py run coop            # sync, upload package/TheysGone.asi, start
 tools/lab/labctl.py wait                # exits nonzero for FAIL or INCOMPLETE
 tools/lab/labctl.py fetch               # retrieve the archive even after a failure
 ```
+
+`run` checks again before launching its service. A directly invoked
+`scenario.py run` records INCOMPLETE without starting a clone if the lab is not
+idle. Quit existing games through their menus before stopping their helpers.
 
 | Scenario | What it scores |
 |---|---|
@@ -165,9 +178,9 @@ logs faults as `fault: exception ... at <module>+<offset>` (see
 - Lab runs are one-PC paired tests, not two-PC tests. Record each run in the
   [research log](../../docs/REPLICATION-RESEARCH.md) and status changes in
   the [co-op roadmap](../../docs/COOP-ROADMAP.md).
-- The game still needs a Steam client per account; the sandboxed client does
-  not expose itself to the mod's Steam transport, which is why paired lab
-  sessions use `Transport=udp`.
+- In the same-account LAN lab the sandboxed guest reported no Steam user.
+  Steam transport through a separately authenticated sandboxed client remains
+  unverified; paired lab sessions use `Transport=udp`.
 - The splash needs a key press per instance; `enter` uses Down rather than
   confirming a menu row, and stops if Continue or a fresh gameplay status
   cannot be verified.
@@ -181,6 +194,6 @@ logs faults as `fault: exception ... at <module>+<offset>` (see
 - Saves live under `Saved/<SteamID64>`. `start` copies the base copy's saves
   for the account that will run the instance, read from that client's
   `loginusers.vdf`.
-- The desktop's Steam client and the sandboxed one must be signed in to
-  different accounts; check after a reboot, since the desktop client may
-  auto-login to the other one.
+- An authenticated Steam guest needs a different account in the sandboxed
+  client; check after a reboot, since the desktop client may auto-login to
+  the other one.

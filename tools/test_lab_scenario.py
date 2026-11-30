@@ -122,6 +122,65 @@ class SaveTreeTests(unittest.TestCase):
         self.assertIn("guest", lab.guarded)
 
 
+class LabPreflightTests(unittest.TestCase):
+    @staticmethod
+    def result(status, stdout="", stderr=""):
+        return subprocess.CompletedProcess([], status, stdout=stdout, stderr=stderr)
+
+    def test_idle_requires_no_visible_game_or_active_lab_service(self):
+        cases = (
+            ([self.result(1), self.result(0)], True),
+            ([self.result(0, "123\n")], False),
+            ([self.result(1), self.result(0, "theys-gone-lab-guest.service active running\n")], False),
+        )
+        for replies, expected in cases:
+            with self.subTest(replies=replies), mock.patch.object(scenario.subprocess, "run", side_effect=replies):
+                idle, detail = scenario.lab_idle()
+                self.assertEqual(idle, expected, detail)
+
+    def test_uncheckable_game_or_service_state_blocks_the_lab(self):
+        cases = (
+            [self.result(2, stderr="pgrep failed")],
+            [self.result(1, stdout="unexpected process")],
+            [self.result(1), self.result(1, stderr="systemctl failed")],
+            [OSError("missing pgrep")],
+            [self.result(1), subprocess.TimeoutExpired("systemctl", 10)],
+        )
+        for replies in cases:
+            with self.subTest(replies=replies), mock.patch.object(scenario.subprocess, "run", side_effect=replies):
+                idle, detail = scenario.lab_idle()
+                self.assertFalse(idle)
+                self.assertIn("cannot check", detail)
+
+    def test_blocked_scenario_never_creates_or_touches_a_clone(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            base, lab_root, archive = root / "base", root / "lab", root / "archive"
+            (base / scenario.SAVED).mkdir(parents=True)
+            (base / scenario.SAVED / "base.sav").write_bytes(b"base")
+            retained = lab_root / "guest" / "sentinel"
+            retained.parent.mkdir(parents=True)
+            retained.write_text("keep", encoding="utf-8")
+            asi = root / "mod.asi"
+            asi.write_bytes(b"mod")
+            probe = mock.Mock()
+            with (mock.patch.object(scenario, "BASE", base), mock.patch.object(scenario, "LAB", lab_root),
+                  mock.patch.object(scenario, "lab_idle", return_value=(False, "game is running")),
+                  mock.patch.dict(scenario.SCENARIOS, {"preflight-test": probe}),
+                  mock.patch.object(scenario.Lab, "sh") as shell):
+                code = scenario.run("preflight-test", asi, archive)
+            out = next(archive.glob("preflight-test-*"))
+            result = json.loads((out / "results.json").read_text(encoding="utf-8"))
+            states = {item["name"]: item["state"] for item in result["checks"]}
+            self.assertEqual(code, 2)
+            self.assertEqual(result["verdict"], "INCOMPLETE")
+            self.assertEqual(states["lab preflight"], "SKIP")
+            self.assertEqual(states["base copy saves unchanged (no scenario games started)"], "PASS")
+            self.assertEqual(retained.read_text(encoding="utf-8"), "keep")
+            probe.assert_not_called()
+            shell.assert_not_called()
+
+
 class TitleSafetyTests(unittest.TestCase):
     def test_quit_row_must_be_the_last_row_of_the_active_main_page(self):
         state = "ui-probe: main-menu state cursor=3 max=3 options=3 mainPageActive=true firstLabel=CONTINUE\n"
@@ -555,6 +614,7 @@ class LabCleanupTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, status, stdout="", stderr="still running" if status else "")
 
             with (mock.patch.object(scenario, "BASE", base), mock.patch.object(scenario, "LAB", lab_root),
+                  mock.patch.object(scenario, "lab_idle", return_value=(True, "idle")),
                   mock.patch.dict(scenario.SCENARIOS, {"cleanup-test": fake_scenario}),
                   mock.patch.object(scenario.Lab, "quit_via_menu", fake_quit),
                   mock.patch.object(scenario.Lab, "sh", fake_sh)):
@@ -682,6 +742,44 @@ class LabDeploymentTests(unittest.TestCase):
 
     def test_stopped_scenario_allows_deployment_and_launch(self):
         self.assertEqual(self.exercise_upload("inactive"), (True, b"new version", True))
+
+    def test_run_does_not_launch_a_service_when_preflight_is_blocked(self):
+        for preflight_status in (0, 2):
+            with self.subTest(preflight_status=preflight_status), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                tools, bin_dir = root / "tools", root / "bin"
+                bin_dir.mkdir()
+                (root / "scenario.py").write_text("test", encoding="utf-8")
+                asi = root / "mod.asi"
+                asi.write_bytes(b"mod")
+                scripts = {
+                    "systemctl": 'if [ "$2" = show ]; then echo inactive; fi\nexit 0',
+                    "flock": "exit 0",
+                    "python3": 'exit "$LAB_PREFLIGHT_STATUS"',
+                    "systemd-run": 'touch "$LAB_LAUNCHED"\nexit 0',
+                }
+                for name, body in scripts.items():
+                    stub = bin_dir / name
+                    stub.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                    stub.chmod(0o755)
+                launched = root / "launched"
+                env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                       "LAB_PREFLIGHT_STATUS": str(preflight_status), "LAB_LAUNCHED": str(launched)}
+
+                def local_remote(command, *, data=None, capture=False, check=True):
+                    return subprocess.run(["bash", "-c", command], input=data, capture_output=True, check=check, env=env)
+
+                args = SimpleNamespace(scenario="pair", build=False, asi=asi, config=[])
+                with (mock.patch.object(labctl, "TOOLS", str(tools)), mock.patch.object(labctl, "REPO", root),
+                      mock.patch.object(labctl, "SYNCED", {"lab/scenario.py": "scenario.py"}),
+                      mock.patch.object(labctl, "remote", local_remote)):
+                    if preflight_status:
+                        with self.assertRaises(SystemExit) as error:
+                            labctl.cmd_run(args)
+                        self.assertEqual(error.exception.code, preflight_status)
+                    else:
+                        labctl.cmd_run(args)
+                self.assertEqual(launched.exists(), preflight_status == 0)
 
     def test_scenario_names_cannot_escape_the_remote_command(self):
         self.assertEqual(labctl.scenario_name("edges-late"), "edges-late")

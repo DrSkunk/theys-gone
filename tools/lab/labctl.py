@@ -6,6 +6,7 @@ The SSH command comes from THEYS_GONE_LAB_SSH (default "ssh"); THEYS_GONE_LAB_HO
 SSH connection's stdin and stdout. See the lab README for the remote host's requirements.
 
   labctl.py sync                         copy lab scripts, debug_control.py and fake_peer.py to the lab PC
+  labctl.py preflight                    check for running games or lab services
   labctl.py run <scenario> [--asi F]     sync, upload the build and start the scenario as a user unit
   labctl.py status | wait [--timeout S]  the running scenario's progress
   labctl.py fetch [--dest DIR] [RUN]     copy an archived run (default: the latest) here
@@ -76,6 +77,10 @@ def cmd_sync(_args) -> None:
     print(f"synced {', '.join(SYNCED)}")
 
 
+def cmd_preflight(_args) -> None:
+    sys.exit(remote(f"python3 {TOOLS}/lab/scenario.py preflight", check=False).returncode)
+
+
 def cmd_run(args) -> None:
     name = scenario_name(args.scenario)
     if args.build:
@@ -85,11 +90,15 @@ def cmd_run(args) -> None:
     files["TheysGone-current.asi"] = asi.read_bytes()
     out = f'"$HOME/TheysGone-lab/scenario-{name}.out"'
     config = f"-E THEYS_GONE_LAB_CONFIG={shlex.quote(' '.join(args.config))} " if args.config else ""
-    launch = (f"systemctl --user reset-failed {UNIT} 2>/dev/null || true; "
+    launch = (f"python3 {TOOLS}/lab/scenario.py preflight; "
+              f"systemctl --user reset-failed {UNIT} 2>/dev/null || true; "
               f"systemd-run --user --unit={UNIT} --collect {config}-p StandardOutput=truncate:{out} "
               f"-p StandardError=append:{out} python3 {TOOLS}/lab/scenario.py run {shlex.quote(name)} "
               f"--asi {TOOLS}/TheysGone-current.asi; echo started {shlex.quote(name)}: {out}")
-    upload(files, after=launch)
+    try:
+        upload(files, after=launch)
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
 
 
 def scenario_name(value: str) -> str:
@@ -179,6 +188,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("sync")
+    sub.add_parser("preflight")
     run = sub.add_parser("run")
     run.add_argument("scenario", type=scenario_name)
     run.add_argument("--asi", default=str(REPO / "package" / "TheysGone.asi"))

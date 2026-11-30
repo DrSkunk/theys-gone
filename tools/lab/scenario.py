@@ -7,6 +7,7 @@ and a results.json under the archive directory. The base copy's saves are hashed
 change fails the run.
 
   scenario.py list
+  scenario.py preflight
   scenario.py run <scenario> --asi TheysGone.asi [--archive DIR]
 """
 from __future__ import annotations
@@ -88,6 +89,27 @@ def hash_tree(root: Path) -> dict[str, str]:
 
 def tree_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:
     return sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
+
+
+def lab_idle() -> tuple[bool, str]:
+    try:
+        games = subprocess.run(["pgrep", "-x", "DaysGone.exe"], capture_output=True, text=True, timeout=10)
+        if games.returncode == 0:
+            return False, "Days Gone is already running; quit it through its menu before starting a scenario"
+        if games.returncode != 1 or games.stdout.strip():
+            return False, f"cannot check running games (pgrep status {games.returncode}): {games.stderr.strip()}"
+        services = subprocess.run(
+            ["systemctl", "--user", "list-units", "theys-gone-lab-*.service", "--all", "--type=service",
+             "--state=active,activating,deactivating,reloading,refreshing", "--no-legend", "--plain", "--no-pager"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if services.returncode:
+            return False, f"cannot check lab services (systemctl status {services.returncode}): {services.stderr.strip()}"
+        if services.stdout.strip():
+            return False, "a lab service is still active; stop its helpers only after its game has exited"
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, f"cannot check lab availability: {error}"
+    return True, "no visible Days Gone process or active lab service"
 
 
 def screenshot_text(path: Path, *, splash: bool = False) -> str:
@@ -2260,12 +2282,18 @@ def run(name: str, asi: Path, archive: Path) -> int:
     lab.base_hashes = before
     lab.record_baselines()
     started = time.time()
+    preflight_blocked = False
     try:
         if not base_saves.is_dir():
             raise RuntimeError("base copy save directory is missing")
         if not any(Path(path).suffix.lower() == ".sav" for path in before):
             raise RuntimeError("base copy save directory contains no saves")
-        SCENARIOS[name](lab, checks)
+        idle, detail = lab_idle()
+        if idle:
+            SCENARIOS[name](lab, checks)
+        else:
+            preflight_blocked = True
+            checks.skip("lab preflight", detail)
     except Exception as error:  # a crashed scenario must still archive and clean up
         checks.check("scenario completes without errors", False, repr(error))
     finally:
@@ -2279,12 +2307,14 @@ def run(name: str, asi: Path, archive: Path) -> int:
                 checks.skip(label, "game exit or lab cleanup was not verified")
         lab.archive_and_destroy(stopped, checks)
         changes = tree_changes(before, hash_tree(base_saves))
+        base_check = ("base copy saves unchanged (no scenario games started)" if preflight_blocked
+                      else "base copy saves unchanged after exit")
         if not base_saves.is_dir():
             checks.check("base copy save directory exists", False)
         elif changes or all(stopped.values()):
-            checks.check("base copy saves unchanged after exit", not changes, ", ".join(changes[:5]))
+            checks.check(base_check, not changes, ", ".join(changes[:5]))
         else:
-            checks.skip("base copy saves unchanged after exit", "at least one game exit or lab cleanup was not verified")
+            checks.skip(base_check, "at least one game exit or lab cleanup was not verified")
         lab.commands.close()
     verdict = checks.verdict()
     (out / "results.json").write_text(json.dumps({
@@ -2299,6 +2329,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list")
+    sub.add_parser("preflight")
     runner = sub.add_parser("run")
     runner.add_argument("scenario", choices=sorted(SCENARIOS))
     runner.add_argument("--asi", type=Path, required=True)
@@ -2308,6 +2339,10 @@ def main(argv: list[str] | None = None) -> int:
         for key, function in SCENARIOS.items():
             print(f"{key:12} {(function.__doc__ or '').strip()}")
         return 0
+    if args.command == "preflight":
+        idle, detail = lab_idle()
+        print(f"{'IDLE' if idle else 'BLOCKED'}: {detail}")
+        return 0 if idle else 2
     if not args.asi.is_file():
         parser.error(f"no file {args.asi}")
     return run(args.scenario, args.asi.resolve(), args.archive)

@@ -108,8 +108,10 @@ stopping at the cheapest level that proves the change:
 
 Higher levels are needed when a change touches the engine or the network;
 a passing unit test does not prove gameplay. The lab needs Linux on btrfs or
-XFS, gamescope and a second Steam account. On Windows or macOS the in-game
-options are a single game, `fake_peer.py` or two PCs.
+XFS, gamescope and a second isolated Steam client. A Steam guest test also
+needs a separate authenticated account; the existing same-account LAN guest
+has no Steam user. On Windows or macOS the in-game options are a single game,
+`fake_peer.py` or two PCs.
 
 Prefer a scripted lab scenario with a PASS/FAIL result over a manual
 playtest; a run nobody can repeat is weak evidence. Two-PC live runs are

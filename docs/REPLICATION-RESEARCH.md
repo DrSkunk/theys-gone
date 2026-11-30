@@ -5895,10 +5895,23 @@ separate-PC behavior.
   the title widget was collapsed and outside the viewport. The older game's
   native reload call was invoked, and its log reported `returned=0`, but its
   state did not change. A single non-confirming pause key on that verified
-  black screen showed no menu.
+  black screen showed no menu. The divergent game likewise remained black
+  without a menu after a non-confirming pause key. Its trace recorded a pause
+  input and an `IsPauseBlockedByHUD` call, but not the call's return value.
+  A subsequent native reload was invoked and logged `returned=0`; the game
+  remained without a pawn or title menu. A 6.1-second trace showed no
+  `GoToMainMenu` or `OnLoadFailure` calls. The return value alone does not
+  establish whether the game rejected the reload.
 - **Safety:** both games remain running. Each guest's 48 files and the
   isolated base's 26 files still match their recorded hashes. No native exit
-  or after-exit check is established, so neither clone was destroyed.
+  or after-exit check is established, so neither clone was destroyed. The GPU
+  had about 1.5 GiB free with both running; no third game was started.
+- **Lab preflight:** with those games running, `labctl.py preflight` and
+  `labctl.py run guard-join-divergent` both exited 2 before starting a
+  scenario service. A direct `scenario.py run` recorded INCOMPLETE with a
+  skipped preflight and no scenario game started; the existing two game
+  processes remained running. This checks refusal, not gameplay or recovery.
 - **Unknown:** how to recover either game to a native quit menu and whether
-  the candidate return path works in a fresh game. Both Steam accounts remain
-  occupied, preventing the planned live regressions.
+  the candidate return path works in a fresh game. Both isolated game slots
+  remain occupied, preventing the planned live regressions. The older guest
+  reported no Steam user; this does not establish a second Steam account.

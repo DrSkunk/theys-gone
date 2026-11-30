@@ -5,7 +5,7 @@
 # so tests never write to the base copy or to a player's install and saves. Every instance runs in
 # its own headless gamescope, which gives it a private X display for input and a gamescope socket
 # for screenshots; nothing appears on the desktop. An instance can also run inside a bubblewrap
-# sandbox with its own Steam client (a second Steam account), so two games can run side by side.
+# sandbox with its own Steam client, so two games can run side by side.
 #
 # Usage: lab.sh <command> [args]   (run lab.sh help)
 set -euo pipefail
