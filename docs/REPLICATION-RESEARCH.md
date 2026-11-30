@@ -6170,6 +6170,9 @@ separate-PC behavior.
   a `process: exiting` log. The OS also recorded a SIGSEGV on that host
   process's Steam IPC thread during shutdown. The runner scored host exit
   PASS, but the log alone did not establish a clean process exit.
+  A subsequent read-only GDB inspection of the retained core could not read
+  the faulting instruction or unwind its stack, so it did not identify a
+  call site or establish the cause.
 - **Saves and recovery:** post-run preflight found no visible game or active
   lab service. The retained guest's 48 original files and the isolated
   base's 26 files matched their recorded baselines. The guest clone was
