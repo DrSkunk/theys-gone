@@ -33,6 +33,55 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(checks.verdict(), "FAIL")
 
 
+class CrashRecordTests(unittest.TestCase):
+    def test_reads_matching_crash_records_without_claiming_clean_exit(self):
+        response = subprocess.CompletedProcess(
+            [], 0, stdout='{"COREDUMP_PID":"6532","COREDUMP_SIGNAL":"11","COREDUMP_TIMESTAMP":"1235000000"}\n',
+            stderr=""
+        )
+        with mock.patch.object(scenario.subprocess, "run", return_value=response) as run:
+            records, detail = scenario.game_coredumps("host", 1234.5)
+        self.assertEqual(records, [(6532, 11)])
+        self.assertEqual(detail, "")
+        args = run.call_args.args[0]
+        self.assertIn("--boot", args)
+        self.assertIn("--since=@1234", args)
+        self.assertIn("COREDUMP_COMM=DaysGone.exe", args)
+        self.assertIn("COREDUMP_USER_UNIT=theys-gone-lab-host.service", args)
+
+    def test_missing_unavailable_or_malformed_crash_records_are_not_clean_exit_proof(self):
+        responses = [
+            subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+            subprocess.CompletedProcess([], 1, stdout="", stderr="journal unavailable"),
+            subprocess.CompletedProcess([], 0, stdout='{"COREDUMP_PID":"6532"}\n', stderr=""),
+        ]
+        with mock.patch.object(scenario.subprocess, "run", side_effect=responses):
+            self.assertEqual(scenario.game_coredumps("host", 1), ([], ""))
+            for _ in range(2):
+                records, detail = scenario.game_coredumps("host", 1)
+                self.assertIsNone(records)
+                self.assertTrue(detail)
+
+    def test_report_for_crash_before_run_started_is_ignored(self):
+        response = subprocess.CompletedProcess(
+            [], 0, stdout='{"COREDUMP_PID":"99","COREDUMP_SIGNAL":"11","COREDUMP_TIMESTAMP":"1233000000"}\n',
+            stderr=""
+        )
+        with mock.patch.object(scenario.subprocess, "run", return_value=response):
+            self.assertEqual(scenario.game_coredumps("host", 1234.5), ([], ""))
+
+    def test_bad_record_does_not_hide_a_reported_crash(self):
+        response = subprocess.CompletedProcess(
+            [], 1,
+            stdout='not json\n{"COREDUMP_PID":"6532","COREDUMP_SIGNAL":"11","COREDUMP_TIMESTAMP":"2000000"}\n',
+            stderr="error"
+        )
+        with mock.patch.object(scenario.subprocess, "run", return_value=response):
+            records, detail = scenario.game_coredumps("host", 1)
+        self.assertEqual(records, [(6532, 11)])
+        self.assertTrue(detail)
+
+
 class GuardBurstTests(unittest.TestCase):
     def test_control_requires_actual_health_loss(self):
         prefix = "enemies: partner enemy hit you for 10.0: health "
@@ -611,7 +660,7 @@ cmd_enter guest "$ENTER_TIMEOUT"
 
 
 class LabCleanupTests(unittest.TestCase):
-    def run_scenario(self, guest_stopped, guest_verified=None):
+    def run_scenario(self, guest_stopped, guest_verified=None, crashed_instance=None):
         if guest_verified is None:
             guest_verified = guest_stopped
         with tempfile.TemporaryDirectory() as temp:
@@ -642,7 +691,12 @@ class LabCleanupTests(unittest.TestCase):
                   mock.patch.object(scenario, "lab_idle", return_value=(True, "idle")),
                   mock.patch.dict(scenario.SCENARIOS, {"cleanup-test": fake_scenario}),
                   mock.patch.object(scenario.Lab, "quit_via_menu", fake_quit),
-                  mock.patch.object(scenario.Lab, "sh", fake_sh)):
+                  mock.patch.object(scenario.Lab, "sh", fake_sh),
+                  mock.patch.object(scenario.time, "sleep"),
+                  mock.patch.object(scenario, "game_coredumps",
+                                    side_effect=lambda name, started: (
+                                        ([(6532, 11)], "") if name == crashed_instance else ([], "")
+                                    ))):
                 code = scenario.run("cleanup-test", asi, archive)
             out = next(archive.glob("cleanup-test-*"))
             results = json.loads((out / "results.json").read_text(encoding="utf-8"))
@@ -653,7 +707,7 @@ class LabCleanupTests(unittest.TestCase):
         code, result, baselines, calls = self.run_scenario(False)
         states = {item["name"]: item["state"] for item in result["checks"]}
         self.assertEqual(code, 1)
-        self.assertEqual(states["guest exits through the game menu"], "FAIL")
+        self.assertEqual(states["guest quit requested and game stopped"], "FAIL")
         self.assertEqual(states["guest's own saves unchanged after exit"], "SKIP")
         self.assertEqual(states["base copy saves unchanged after exit"], "SKIP")
         self.assertEqual(states["guest clone destroyed"], "SKIP")
@@ -665,7 +719,7 @@ class LabCleanupTests(unittest.TestCase):
         code, result, _, calls = self.run_scenario(True, guest_verified=False)
         states = {item["name"]: item["state"] for item in result["checks"]}
         self.assertEqual(code, 1)
-        self.assertEqual(states["guest exits through the game menu"], "FAIL")
+        self.assertEqual(states["guest quit requested and game stopped"], "FAIL")
         self.assertEqual(states["guest's own saves unchanged after exit"], "SKIP")
         self.assertEqual(states["guest clone destroyed"], "SKIP")
         self.assertNotIn(("destroy", "guest"), calls)
@@ -673,12 +727,24 @@ class LabCleanupTests(unittest.TestCase):
     def test_stopped_games_have_final_hashes_checked_before_destroy(self):
         code, result, baselines, calls = self.run_scenario(True)
         states = {item["name"]: item["state"] for item in result["checks"]}
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 2)
+        self.assertEqual(states["guest clean shutdown"], "SKIP")
+        self.assertEqual(states["host clean shutdown"], "SKIP")
         self.assertEqual(states["guest's own saves unchanged after exit"], "PASS")
         self.assertEqual(states["base copy saves unchanged after exit"], "PASS")
         self.assertIn(("destroy", "guest"), calls)
         self.assertIn(("destroy", "host"), calls)
         self.assertTrue(baselines["base"])
+
+    def test_reported_crash_fails_and_preserves_even_a_stopped_clone(self):
+        code, result, _, calls = self.run_scenario(True, crashed_instance="host")
+        states = {item["name"]: item["state"] for item in result["checks"]}
+        self.assertEqual(code, 1)
+        self.assertEqual(states["host quit requested and game stopped"], "PASS")
+        self.assertEqual(states["host clean shutdown"], "FAIL")
+        self.assertEqual(states["host clone destroyed"], "SKIP")
+        self.assertNotIn(("destroy", "host"), calls)
+        self.assertIn(("destroy", "guest"), calls)
 
     def test_create_does_not_remove_a_preexisting_instance(self):
         lab = scenario.Lab.__new__(scenario.Lab)

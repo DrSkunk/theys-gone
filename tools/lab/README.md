@@ -115,7 +115,12 @@ the games exit. If exit or cleanup cannot be verified, the run cannot pass and
 the affected clone is retained for inspection. A quit check's PASS establishes
 that Return was sent at the visible quit confirmation, the processes stopped
 and the plugin logged process detach; it does not rule out a crash during
-shutdown. Inspect OS crash records separately when evaluating clean exit.
+shutdown. The runner also queries `journalctl` for this run's game coredumps
+in each lab service. A reported crash fails the run and retains the clone.
+Missing or inaccessible records do not prove a clean exit, so the clean
+shutdown check is SKIP and the run cannot PASS until an independent exit
+verification exists. The journal check is best-effort: a report can be delayed
+or unavailable, and a crash need not produce a coredump.
 
 Title-join scenarios first reach the title without joining, wait for their own
 startup writes to settle, and record a save baseline before joining over LAN.

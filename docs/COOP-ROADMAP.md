@@ -315,8 +315,13 @@ with the host's missions.
    Guest and base saves matched their baselines after the processes stopped,
    and the guest clone was archived intact
    ([actor setter run](REPLICATION-RESEARCH.md#horde-poi-actor-and-shutdown-follow-up-2026-11-30-one-pc-two-games-lan)).
-   *Next:* investigate the shutdown failures before treating lab cleanup as
-   reliable. Determine how to observe and restore all POI controller state
+   The runner now checks OS crash records and retains a clone for a reported
+   game crash; absent records do not establish clean shutdown, which is
+   reported as SKIP. The check matched the host crash retrospectively, but
+   has not been validated in a new live run.
+   *Next:* investigate the shutdown failures and obtain independent exit
+   verification before treating lab cleanup as reliable. Determine how to
+   observe and restore all POI controller state
    before any further setter probes: static analysis shows that `GetPOI`
    does not expose every field the setters can modify. Group POI mutation
    probes are disabled until then. Investigate group waypoint steering

@@ -112,6 +112,41 @@ def lab_idle() -> tuple[bool, str]:
     return True, "no visible Days Gone process or active lab service"
 
 
+def game_coredumps(name: str, started: float) -> tuple[list[tuple[int, int]] | None, str]:
+    args = [
+        "journalctl", "--boot", "--no-pager", "--output=json",
+        "--output-fields=COREDUMP_PID,COREDUMP_SIGNAL,COREDUMP_TIMESTAMP", f"--since=@{int(started)}",
+        "COREDUMP_COMM=DaysGone.exe", f"COREDUMP_USER_UNIT=theys-gone-lab-{name}.service",
+    ]
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, f"cannot read OS crash records: {error}"
+    crashes = []
+    errors = []
+    if result.returncode:
+        errors.append(f"journalctl exited {result.returncode}")
+    for line in result.stdout.splitlines():
+        try:
+            record = json.loads(line)
+            pid = int(record["COREDUMP_PID"])
+            signal = int(record["COREDUMP_SIGNAL"])
+            timestamp = int(record["COREDUMP_TIMESTAMP"])
+            if pid <= 0 or signal <= 0 or timestamp <= 0:
+                raise ValueError("invalid PID, signal or timestamp")
+            if timestamp < int(started) * 1_000_000:
+                continue
+            crashes.append((pid, signal))
+        except (ValueError, KeyError, TypeError) as error:
+            errors.append(str(error))
+    if result.stderr.strip():
+        errors.append(result.stderr.strip()[-400:])
+    detail = "; ".join(errors)
+    if errors and not crashes:
+        return None, f"cannot interpret OS crash records: {detail}"
+    return crashes, detail
+
+
 def screenshot_text(path: Path, *, splash: bool = False) -> str:
     if not path.is_file() or not path.stat().st_size:
         raise RuntimeError(f"no screenshot at {path}")
@@ -484,8 +519,8 @@ class Lab:
             last = (result.stderr or result.stdout).strip()
             if result.returncode == 0:
                 if "process: exiting" not in self.log_text(name):
-                    return False, "game stopped without a normal-exit log"
-                return True, "native quit confirmation accepted; game and lab service exited"
+                    return False, "game stopped without a process-detach log"
+                return True, "Return sent at native quit confirmation; game and lab service stopped"
             time.sleep(3)
         return False, f"game or lab service did not exit: {last[-400:]}"
 
@@ -496,7 +531,7 @@ class Lab:
                 ok, detail = self.quit_via_menu(name)
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 ok, detail = False, str(error)
-            checks.check(f"{name} exits through the game menu", ok, detail)
+            checks.check(f"{name} quit requested and game stopped", ok, detail)
             try:
                 result = self.sh("stop", name, check=False, timeout=30)
                 stopped[name] = ok and result.returncode == 0
@@ -508,7 +543,8 @@ class Lab:
                 checks.check(f"{name} game and lab service stopped", False, str(error))
         return stopped
 
-    def archive_and_destroy(self, stopped: dict[str, bool], checks: "Checks") -> None:
+    def archive_and_destroy(self, stopped: dict[str, bool], checks: "Checks",
+                            crashed: set[str]) -> None:
         retained = []
         for name in self.instances:
             try:
@@ -531,6 +567,10 @@ class Lab:
                 continue
             if not stopped.get(name):
                 checks.skip(f"{name} clone destroyed", "game exit or lab cleanup was not verified; clone retained")
+                retained.append(name)
+                continue
+            if name in crashed:
+                checks.skip(f"{name} clone destroyed", "OS crash recorded; clone retained for inspection")
                 retained.append(name)
                 continue
             try:
@@ -2300,6 +2340,24 @@ def run(name: str, asi: Path, archive: Path) -> int:
         checks.check("scenario completes without errors", False, repr(error))
     finally:
         stopped = lab.stop_all(checks)
+        crashed = set()
+        if lab.instances:
+            time.sleep(5)
+        for instance in lab.instances:
+            records, detail = game_coredumps(instance, started)
+            if records:
+                crashed.add(instance)
+                reason = "; ".join(f"OS recorded PID {pid}, signal {sig}" for pid, sig in records)
+                if detail:
+                    reason += f"; additional journal errors: {detail}"
+                checks.check(f"{instance} clean shutdown", False, reason)
+            else:
+                reason = "clean process exit is not verified"
+                if detail:
+                    reason += f"; {detail}"
+                else:
+                    reason += "; no OS crash record found"
+                checks.skip(f"{instance} clean shutdown", reason)
         for instance, hashes in lab.guarded.items():
             label = f"{instance}'s own saves unchanged after exit"
             changes = lab.observe_saves(instance, label, hashes)
@@ -2307,7 +2365,7 @@ def run(name: str, asi: Path, archive: Path) -> int:
                 checks.check(label, not changes, ", ".join(changes[:5]))
             else:
                 checks.skip(label, "game exit or lab cleanup was not verified")
-        lab.archive_and_destroy(stopped, checks)
+        lab.archive_and_destroy(stopped, checks, crashed)
         changes = tree_changes(before, hash_tree(base_saves))
         base_check = ("base copy saves unchanged (no scenario games started)" if preflight_blocked
                       else "base copy saves unchanged after exit")
