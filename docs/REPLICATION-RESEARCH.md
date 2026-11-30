@@ -27,7 +27,7 @@ Sections are not in chronological order. Index by date:
 | 2026-11-01 | Native host load and fast travel; Death, sleep and travel follow-up |
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
 | 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review; Native crowd manager spawn placement; Grounded crowd placement; Title sandbox diagnostics; Title sandbox failure regression; Crowd matrix getter trace; Hot-join adoption failure |
-| 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up; Horde POI actor and shutdown follow-up; Windows exit-code diagnostics and native teardown; Horde revalidation after Windows exit diagnostics |
+| 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up; Horde POI actor and shutdown follow-up; Windows exit-code diagnostics and native teardown; Horde revalidation after Windows exit diagnostics; Supervised broad co-op revalidation |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -6056,6 +6056,29 @@ separate-PC behavior.
 - **Archives:** `~/TheysGone-lab/archive/dropinout-20261130T121405/` and
   `~/TheysGone-lab/archive/coop-20261130T122543/`, including results, logs,
   snapshots and screenshots.
+
+## Supervised broad co-op revalidation (2026-11-30, one PC, two games, LAN)
+
+- **Build:** ASI SHA-256
+  `fb60852845244d51fe9fda90a9fca1dd35d1d6ae9fe2a1a9d795a86a44d40eb3`.
+- **Run:** `coop-20261130T183617`, 671 seconds, **FAIL** (57 PASS,
+  3 FAIL, 2 SKIP). Both isolated games joined, rendered each other's avatars
+  and matched story signature `0cb9fb73/0`.
+- **Gameplay checks:** both players' flashlights synchronized on and off in
+  both directions; the guest followed host time and weather; eight
+  debug-spawned enemies replicated and engaged the guest through its
+  stand-in. The session stayed connected at 101, 400 and 800 m, through the
+  guest's checkpoint reload, and after teleports in both directions. Story
+  signatures still matched at the end.
+- **Shutdown and saves:** both games were quit through their native menus.
+  The Windows supervisors reported exit code 0, but the OS recorded signal
+  11 for both game processes. The detach logs were present, but do not
+  override the OS crash records; both clean-shutdown checks failed and both
+  clones were retained. Guest and base-copy saves matched their baselines.
+- **Scope:** this is a paired one-PC LAN result, not a two-PC, Steam-transport
+  or three-player test. Gameplay checks passed, but the scenario is a FAIL
+  because clean shutdown was not verified. Archived evidence:
+  `~/TheysGone-lab/archive/coop-20261130T183617/`.
 
 ## Story scenario startup failure (2026-11-30, one PC)
 

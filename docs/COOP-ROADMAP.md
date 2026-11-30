@@ -37,6 +37,11 @@ own copy, then the guest returned to its own story after leaving. `dropinout`
 passed all 31 non-crash checks, but is **INCOMPLETE** because its two
 crash-injection checks were skipped for safety. See the
 [research log](REPLICATION-RESEARCH.md#drop-inout-and-broad-co-op-revalidation-2026-11-30-one-pc-two-games-lan).
+A later supervised `coop` rerun passed the same 57 gameplay checks, but the
+scenario **FAILED**: both games recorded signal 11 during shutdown despite
+Windows exit code 0. Both clones were retained; guest and base-copy saves
+matched their baselines. Do not count this as clean-shutdown evidence; see
+the [supervised rerun](REPLICATION-RESEARCH.md#supervised-broad-co-op-revalidation-2026-11-30-one-pc-two-games-lan).
 
 Important limits for players:
 
