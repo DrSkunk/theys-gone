@@ -6225,6 +6225,24 @@ separate-PC behavior.
   the verified synthetic child produced 1. No game process was signalled.
 - Sending `SIGSEGV` to the sleeping synthetic child did not reproduce the
   host's fatal crash: the child continued and returned its planned code. An
-  attempt to force a native fault did not reach the fault. The experiment
-  therefore does not prove that a supervisor can detect the host's shutdown
-  crash, or that introducing one would preserve Steam/Proton behavior.
+  initial attempt to force a native fault did not reach the fault. A later
+  child-targeted native preload reset the synthetic child's signal handler
+  and raised `SIGSEGV`; the OS recorded signal 11 and the parent reported
+  exit code 1. This was Wine, not Proton or the game.
+- **Proton follow-up:** without a headless display, the normal synthetic
+  control stalled for over 30 seconds; a native backtrace showed it waiting
+  in Wine's `server_init_process_done`. Only the identified synthetic
+  supervisor and its Proton Steam shim were terminated.
+- With the lab's headless gamescope setup, a file-instrumented synthetic
+  parent reported child exit codes 0 and 37 for normal and explicit-error
+  controls. Gamescope itself exited with a shell-reported SIGSEGV (status
+  139) after both controls, so that outer status is not evidence of the
+  child's exit code. This was a disposable Proton prefix, not a game run.
+- A preload-targeted synthetic child received a fatal native `SIGSEGV` under
+  Proton, confirmed by its OS crash record. However, the parent's file trace
+  did not record a result in the preload runs, even though both parent and
+  child were observed running. An inline fault attempt without the preload
+  returned code 3 rather than reaching its fault. Thus native-fault exit
+  supervision under Proton remains **unverified**, as does its effect on
+  Steam and the game. The lab must continue to report clean exits as SKIP
+  and retain clones until independently verified.
