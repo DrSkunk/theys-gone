@@ -19,6 +19,7 @@ import time
 MAGIC = 0x4F434744
 VERSION = 15
 HAS_PAWN = 1
+ALIVE = 1 << 6
 WORLD_STATE = 1 << 8
 SYNC_ENEMIES = 1 << 9
 MENU_PAUSE = 1 << 11
@@ -45,6 +46,9 @@ POSE_MAGIC = 0x534F5044
 ENEMY_INFO_MAGIC = 0x4E454D44
 ENEMY_INFO_VERSION = 2
 ENEMY_INFO_FRIENDLY = 1
+PARTNER_STRIKE_MAGIC = 0x58504D44
+PARTNER_STRIKE_VERSION = 1
+PARTNER_STRIKE_FORMAT = '<IHHIIf'
 POSE_HEADER = '<IHBBIIIBBH3fff'
 ENEMY_INFO = '<IHBBII' + '120s' * 4
 POSE_ENEMY = 2
@@ -145,6 +149,11 @@ def encode_objective_progress(session, sequence, job_name, objective_id, *, stat
                               version=OBJECTIVE_PROGRESS_VERSION):
     return struct.pack(OBJECTIVE_PROGRESS_FORMAT, OBJECTIVE_PROGRESS_MAGIC, version, state, flags, session, sequence,
                        job_name.encode('ascii'), objective_id.encode('ascii'))
+
+
+def encode_partner_strike(session, sequence, damage):
+    return struct.pack(PARTNER_STRIKE_FORMAT, PARTNER_STRIKE_MAGIC, PARTNER_STRIKE_VERSION, 0,
+                       session, sequence, damage)
 
 
 def decode_objective_progress_datagram(data):

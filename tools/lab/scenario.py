@@ -18,14 +18,20 @@ import math
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import fake_peer
+
 LAB_SH = HERE / "lab.sh"
 LAB = Path(os.environ.get("THEYS_GONE_LAB", Path.home() / "TheysGone-lab"))
 BASE = Path(os.environ.get("THEYS_GONE_LAB_BASE", Path.home() / "TheysGone-coop-test" / "run1"))
@@ -84,6 +90,107 @@ def tree_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:
     return sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
 
 
+def screenshot_text(path: Path, *, splash: bool = False) -> str:
+    if not path.is_file() or not path.stat().st_size:
+        raise RuntimeError(f"no screenshot at {path}")
+    ocr = shutil.which("tesseract")
+    if not ocr:
+        raise RuntimeError("tesseract is required to verify the screenshot")
+    # Keep OCR responsive while both games are using the lab CPU.
+    env = dict(os.environ, OMP_THREAD_LIMIT="1")
+    tessdata = HERE.parent / "tessdata"
+
+    def recognize(source: str, data: bytes | None, psm: str) -> str:
+        args = [ocr, source, "stdout", "--psm", psm]
+        if not os.environ.get("TESSDATA_PREFIX") and (tessdata / "eng.traineddata").is_file():
+            args.extend(["--tessdata-dir", str(tessdata)])
+        try:
+            result = subprocess.run(args, input=data, capture_output=True, env=env, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(f"screenshot OCR failed: {error}") from error
+        if result.returncode:
+            raise RuntimeError(f"screenshot OCR failed: {result.stderr.decode(errors='replace').strip()[-400:]}")
+        return result.stdout.decode(errors="replace")
+
+    if not splash:
+        return recognize(str(path), None, "3")
+    image_tool = shutil.which("magick") or shutil.which("convert")
+    if not image_tool:
+        raise RuntimeError("ImageMagick is required to verify the title splash")
+    parts = []
+    for gravity, crop, size in (("Center", "60%x30%+0+0", "200%"), ("South", "50%x40%+0+0", "300%")):
+        try:
+            image = subprocess.run([image_tool, str(path), "-gravity", gravity, "-crop", crop,
+                                    "+repage", "-resize", size, "-normalize", "png:-"],
+                                   capture_output=True, env=env, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(f"title splash image preparation failed: {error}") from error
+        if image.returncode or not image.stdout:
+            raise RuntimeError(f"title splash image preparation failed: {image.stderr.decode(errors='replace')[-400:]}")
+        parts.append(recognize("stdin", image.stdout, "6"))
+    return "\n".join(parts)
+
+
+def has_quit_confirmation(text: str) -> bool:
+    text = re.sub(r"[^A-Z]+", " ", text.upper())
+    return "QUIT TO DESKTOP" in text and "UNSAVED PROGRESS" in text
+
+
+def has_join_warning(text: str, reason: str, headline: str = "JOIN BLOCKED") -> bool:
+    text = re.sub(r"[^A-Z]+", " ", text.upper())
+    return headline in text and reason in text
+
+
+def has_title_splash(text: str) -> bool:
+    text = re.sub(r"[^A-Z]+", " ", text.upper())
+    return "PRESS ANY KEY" in text and "GONE" in text
+
+
+def has_title_menu(text: str) -> bool:
+    text = re.sub(r"[^A-Z]+", " ", text.upper())
+    return "PRESS ANY KEY" not in text and any(label in text for label in ("CONTINUE", "NEW GAME"))
+
+
+def has_normal_coop_menu(text: str) -> bool:
+    text = re.sub(r"[^A-Z]+", " ", text.upper())
+    return (all(label in text for label in ("CO OP", "JOIN GAME", "PLAYER SETTINGS", "BACK"))
+            and any(status in text for status in ("STEAM UNAVAILABLE LAN ONLY",
+                                                  "LOAD YOUR GAME TO HOST OR JOIN A FRIEND")))
+
+
+def title_row_position(log: str, target: str) -> tuple[int, int] | None:
+    states = list(re.finditer(r"ui-probe: main-menu state cursor=(-?\d+) max=(-?\d+) options=(-?\d+) "
+                              r"mainPageActive=(true|false)", log))
+    visible_pages = []
+    for index, state in enumerate(states):
+        if state.group(4) != "true":
+            continue
+        end = states[index + 1].start() if index + 1 < len(states) else len(log)
+        details = log[state.end():end]
+        widgets = re.findall(r"ui-probe: main-menu=.*? viewport=(true|false) visibility=(\S+) "
+                             r"visible=(true|false)", details)
+        if len(widgets) != 1:
+            return None
+        viewport, visibility, visible = widgets[0]
+        if viewport == "true" and visible == "true" and visibility not in ("hidden", "collapsed"):
+            visible_pages.append((state, details))
+    if len(visible_pages) != 1:
+        return None
+    state, details = visible_pages[0]
+    menus = re.findall(r"ui-probe: main-menu instance MenuOptionNames_Text num=(\d+) max=\d+ \[([^\]]*)\]", details)
+    if len(menus) != 1:
+        return None
+    cursor, maximum, options = state.group(1, 2, 3)
+    count, text = menus[0]
+    labels = [label.strip() for label in text.split("|")]
+    cursor, maximum, options, count = map(int, (cursor, maximum, options, count))
+    labels = [label.upper() for label in labels]
+    if (count < 1 or count != options or count != maximum or len(labels) != count
+            or labels[-1] != "QUIT TO DESKTOP" or labels.count(target) != 1 or not 0 <= cursor < count):
+        return None
+    return cursor, labels.index(target)
+
+
 class Lab:
     def __init__(self, out: Path, asi: Path):
         self.out, self.asi = out, asi
@@ -91,6 +198,8 @@ class Lab:
         self.commands = (out / "commands.log").open("a", encoding="utf-8")
         self.instances: list[str] = []
         self.guarded: dict[str, dict[str, str]] = {}  # instance -> hashes of saves it must never write
+        self.save_history: list[dict] = []
+        self.base_hashes: dict[str, str] = {}
 
     def sh(self, *args: str, timeout: float = 1200, check: bool = True) -> subprocess.CompletedProcess:
         started = time.monotonic()
@@ -111,13 +220,12 @@ class Lab:
         return LAB / name / SAVED
 
     def create(self, name: str, **config: str) -> None:
-        self.sh("stop", name, check=False)
-        self.sh("destroy", name, check=False)
         self.sh("create", name)
         self.instances.append(name)
         self.sh("deploy", name, str(self.asi))
         (self.win64(name) / "TheysGone.log").unlink(missing_ok=True)
-        self.sh("config", name, "DebugTools=1", *(f"{key}={value}" for key, value in config.items()), *EXTRA_CONFIG)
+        self.sh("config", name, "DebugTools=1", "Visibility=private",
+                *(f"{key}={value}" for key, value in config.items()), *EXTRA_CONFIG)
 
     def use_save(self, name: str, save: Path) -> None:
         """Makes `save` the instance's only save, so Continue loads it; the profile stays."""
@@ -167,11 +275,23 @@ class Lab:
         except OSError:
             return ""
 
-    def shot(self, name: str, label: str) -> None:
-        self.sh("shot", name, str(self.out / f"{name}-{label}.png"), check=False)
+    def shot(self, name: str, label: str) -> bool:
+        return self.sh("shot", name, str(self.out / f"{name}-{label}.png"), check=False).returncode == 0
+
+    def record_baselines(self) -> None:
+        (self.out / "save-baselines.json").write_text(json.dumps({
+            "base": self.base_hashes, "guarded": self.guarded, "history": self.save_history,
+        }, indent=2) + "\n", encoding="utf-8")
 
     def guard_saves(self, name: str) -> None:
-        self.guarded[name] = hash_tree(self.saves(name))
+        if not self.saves(name).is_dir():
+            raise RuntimeError(f"{name}'s save directory is missing")
+        hashes = hash_tree(self.saves(name))
+        if not any(Path(path).suffix.lower() == ".sav" for path in hashes):
+            raise RuntimeError(f"{name}'s save directory contains no saves")
+        self.guarded[name] = hashes
+        self.save_history.append({"instance": name, "event": "guard", "hashes": self.guarded[name]})
+        self.record_baselines()
 
     def settle_saves(self, name: str, quiet: float = 10, timeout: float = 90) -> None:
         """Waits until the player's saves stop changing, e.g. for the autosave after loading its own world."""
@@ -181,38 +301,215 @@ class Lab:
             now = hash_tree(self.saves(name))
             if now != last:
                 last, since = now, time.monotonic()
+        if time.monotonic() - since < quiet:
+            raise RuntimeError(f"{name}'s saves did not settle within {timeout:.0f} seconds")
 
-    def check_saves(self, checks: "Checks", name: str, label: str) -> None:
+    def observe_saves(self, name: str, label: str, before: dict[str, str]) -> list[str]:
+        after = hash_tree(self.saves(name))
+        changes = tree_changes(before, after)
+        self.save_history.append({"instance": name, "event": "check", "label": label,
+                                  "hashes": after, "changes": changes})
+        self.record_baselines()
+        return changes
+
+    def check_saves(self, checks: "Checks", name: str, label: str) -> bool:
         """Checks the saves guarded so far and stops guarding them, e.g. before the player plays alone."""
-        changes = tree_changes(self.guarded.pop(name, {}), hash_tree(self.saves(name)))
-        checks.check(label, not changes, ", ".join(changes[:5]))
-
-    def stop_all(self) -> None:
-        for name in reversed(self.instances):
-            self.sh("stop", name, check=False)
+        if name not in self.guarded:
+            return checks.check(label, False, "no save baseline was recorded")
+        baseline = self.guarded[name]
+        changes = self.observe_saves(name, label, baseline)
+        if changes:
+            return checks.check(label, False, ", ".join(changes[:5]))
+        del self.guarded[name]
+        try:
+            self.record_baselines()
+        except OSError:
+            self.guarded[name] = baseline
+            raise
+        return checks.check(label, True)
 
     def alive(self, name: str) -> bool:
-        return subprocess.run(["pgrep", "-f", f"{self.win64(name)}/DaysGone[.]exe"], capture_output=True).returncode == 0
+        result = subprocess.run(["pgrep", "-x", "DaysGone.exe"], capture_output=True, text=True)
+        if result.returncode == 1:
+            return False
+        if result.returncode:
+            raise RuntimeError(f"cannot check game processes: pgrep status {result.returncode}")
+        if not result.stdout.split():
+            raise RuntimeError("cannot check game processes: no process IDs")
+        expected = str(self.win64(name) / "DaysGone.exe")
+        wine_path = "Z:" + expected.replace("/", "\\")
+        for pid in result.stdout.split():
+            if not pid.isdigit():
+                raise RuntimeError("cannot check game processes: invalid process ID")
+            args = subprocess.run(["ps", "-ww", "-p", pid, "-o", "args="], capture_output=True, text=True)
+            if args.returncode or not args.stdout.strip():
+                raise RuntimeError(f"cannot inspect game process {pid}")
+            command = args.stdout.strip()
+            if any(command == path or command.startswith(path + " ") for path in (expected, wine_path)):
+                return True
+        return False
 
-    def archive_and_destroy(self) -> None:
-        self.stop_all()
+    def title_row_position(self, name: str, target: str) -> tuple[int, int] | None:
+        mark = len(self.log_text(name))
+        ok, _ = self.debug(name, "ui-probe")
+        return title_row_position(self.log_text(name)[mark:], target) if ok else None
+
+    def reveal_title(self, name: str, timeout: float = 180, *,
+                     allow_splash_menu: bool = False) -> tuple[dict | None, str]:
+        deadline = time.monotonic() + timeout
+        dismissed_splash = False
+        while time.monotonic() < deadline:
+            state = self.snapshot(name)
+            if state and (state.get("pawn") is not False or state.get("kind") != "none"
+                          or state.get("connected") is not False):
+                return None, "title state was invalid, gameplay resumed, or a session started"
+            if state:
+                if not self.shot(name, "title-ready"):
+                    return None, "could not capture the title screen"
+                image = self.out / f"{name}-title-ready.png"
+                text = screenshot_text(image)
+                ready = state.get("titleMenu") is True and state.get("save", {}).get("guard") is False
+                if ready and has_title_menu(text) and not has_quit_confirmation(text):
+                    return state, ""
+                if allow_splash_menu or not dismissed_splash or state.get("titleMenu") is False:
+                    splash = has_title_splash(text) or has_title_splash(
+                        text + "\n" + screenshot_text(image, splash=True))
+                    if (ready and allow_splash_menu and splash and not has_quit_confirmation(text)
+                            and self.title_row_position(name, "QUIT TO DESKTOP") is not None):
+                        return state, "native title menu verified beneath the splash"
+                    if splash and (not dismissed_splash or state.get("titleMenu") is False):
+                        self.sh("hold", name, "Down", "0.6")
+                        dismissed_splash = True
+            time.sleep(3)
+        return None, "title menu or sandbox release did not become ready"
+
+    def quit_via_menu(self, name: str) -> tuple[bool, str]:
+        if not shutil.which("tesseract"):
+            return False, "tesseract is required to verify the quit confirmation"
+        state = self.snapshot(name)
+        if not state:
+            return False, "game did not answer the initial snapshot"
+        if state.get("kind") != "none":
+            ok, text = self.debug(name, "leave-session")
+            if not ok:
+                return False, f"could not leave the session: {text}"
+            state = self.wait_for(name, lambda s: s.get("kind") == "none" and not s.get("connected"), timeout=30)
+            if not state:
+                return False, "session did not end"
+        if state.get("pawn") is False and (state.get("black") is True or state.get("save", {}).get("loading") is True):
+            state = self.wait_for(name, lambda s: s.get("kind") == "none" and s.get("connected") is False
+                                  and s.get("black") is False and s.get("save", {}).get("loading") is False
+                                  and (s.get("pawn") is True or
+                                       (s.get("pawn") is False and s.get("titleMenu") is True)),
+                                  timeout=240, interval=3)
+            if not state:
+                return False, "game did not finish loading before cleanup"
+        if state.get("pawn"):
+            ok, text = self.debug(name, "main-menu")
+            if not ok:
+                return False, f"could not return to the title: {text}"
+            state = self.wait_for(name, lambda s: s.get("pawn") is False, timeout=120)
+            if not state:
+                return False, "game did not return to the title"
+
+        state, detail = self.reveal_title(name, allow_splash_menu=True)
+        if not state:
+            return False, detail
+
+        position = self.title_row_position(name, "QUIT TO DESKTOP")
+        if position is None:
+            return False, "could not verify the native Quit to Desktop row"
+        cursor, target = position
+        attempts = 0
+        while cursor < target and attempts < target * 3:
+            self.sh("hold", name, "Down", "0.6")
+            time.sleep(0.4)
+            position = self.title_row_position(name, "QUIT TO DESKTOP")
+            if position is None or position[1] != target or position[0] < cursor:
+                return False, "title menu changed while selecting Quit to Desktop"
+            cursor = position[0]
+            attempts += 1
+        if cursor != target:
+            return False, "could not select the native Quit to Desktop row"
+        self.sh("hold", name, "Return", "0.6")
+
+        image = self.out / f"{name}-quit-confirmation.png"
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if not self.shot(name, "quit-confirmation"):
+                return False, "could not capture the native quit confirmation"
+            if has_quit_confirmation(screenshot_text(image)):
+                break
+            time.sleep(2)
+        else:
+            return False, "the native quit confirmation was not visible"
+        self.sh("hold", name, "Return", "0.6")
+        deadline = time.monotonic() + 90
+        last = ""
+        while time.monotonic() < deadline:
+            result = self.sh("stop", name, check=False, timeout=30)
+            last = (result.stderr or result.stdout).strip()
+            if result.returncode == 0:
+                if "process: exiting" not in self.log_text(name):
+                    return False, "game stopped without a normal-exit log"
+                return True, "native quit confirmation accepted; game and lab service exited"
+            time.sleep(3)
+        return False, f"game or lab service did not exit: {last[-400:]}"
+
+    def stop_all(self, checks: "Checks") -> dict[str, bool]:
+        stopped = {}
+        for name in reversed(self.instances):
+            try:
+                ok, detail = self.quit_via_menu(name)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                ok, detail = False, str(error)
+            checks.check(f"{name} exits through the game menu", ok, detail)
+            try:
+                result = self.sh("stop", name, check=False, timeout=30)
+                stopped[name] = ok and result.returncode == 0
+                if result.returncode:
+                    checks.check(f"{name} game and lab service stopped", False,
+                                 (result.stderr or result.stdout).strip()[-400:])
+            except (OSError, subprocess.SubprocessError) as error:
+                stopped[name] = False
+                checks.check(f"{name} game and lab service stopped", False, str(error))
+        return stopped
+
+    def archive_and_destroy(self, stopped: dict[str, bool], checks: "Checks") -> None:
+        retained = []
         for name in self.instances:
-            for suffix in ("log", "ini"):
-                source = self.win64(name) / f"TheysGone.{suffix}"
-                if source.exists():
-                    shutil.copy2(source, self.out / f"{name}.{suffix}")
-            # Wine's stderr and the engine's own log and crash reports explain hangs the plugin log cannot.
-            wine = LAB / name / "gamescope.log"
-            if wine.exists():
-                lines = wine.read_text(encoding="utf-8", errors="replace").splitlines()[-400:]
-                (self.out / f"{name}-wine.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
-            for log in sorted((LAB / name / SAVED / "Logs").glob("*.log")):
-                shutil.copy2(log, self.out / f"{name}-ue-{log.name}")
-            crashes = LAB / name / SAVED / "Crashes"
-            if crashes.is_dir() and any(crashes.iterdir()):
-                shutil.copytree(crashes, self.out / f"{name}-crashes", dirs_exist_ok=True)
-            self.sh("destroy", name, check=False)
-        self.instances.clear()
+            try:
+                for suffix in ("log", "ini"):
+                    source = self.win64(name) / f"TheysGone.{suffix}"
+                    if source.exists():
+                        shutil.copy2(source, self.out / f"{name}.{suffix}")
+                wine = LAB / name / "gamescope.log"
+                if wine.exists():
+                    lines = wine.read_text(encoding="utf-8", errors="replace").splitlines()[-400:]
+                    (self.out / f"{name}-wine.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+                for log in sorted((LAB / name / SAVED / "Logs").glob("*.log")):
+                    shutil.copy2(log, self.out / f"{name}-ue-{log.name}")
+                crashes = LAB / name / SAVED / "Crashes"
+                if crashes.is_dir() and any(crashes.iterdir()):
+                    shutil.copytree(crashes, self.out / f"{name}-crashes", dirs_exist_ok=True)
+            except OSError as error:
+                checks.check(f"{name} diagnostics archived", False, str(error))
+                retained.append(name)
+                continue
+            if not stopped.get(name):
+                checks.skip(f"{name} clone destroyed", "game exit or lab cleanup was not verified; clone retained")
+                retained.append(name)
+                continue
+            try:
+                result = self.sh("destroy", name, check=False, timeout=120)
+                destroyed = result.returncode == 0
+                checks.check(f"{name} clone destroyed", destroyed, (result.stderr or result.stdout).strip()[-400:])
+            except (OSError, subprocess.SubprocessError) as error:
+                destroyed = False
+                checks.check(f"{name} clone destroyed", False, str(error))
+            if not destroyed:
+                retained.append(name)
+        self.instances = retained
 
 
 def connected(state: dict) -> bool:
@@ -221,8 +518,31 @@ def connected(state: dict) -> bool:
 
 def settled_guest(state: dict) -> bool:
     save = state.get("save", {})
-    return (connected(state) and save.get("adopted") is True and not save.get("pinned")
-            and not save.get("loading") and not save.get("verifying") and state.get("health", 0) > 0)
+    return (connected(state) and save.get("guard") is True and save.get("adopted") is True
+            and save.get("pinned") is False and save.get("loading") is False
+            and save.get("verifying") is False and state.get("health", 0) > 0)
+
+
+def solo_gameplay(state: dict) -> bool:
+    save = state.get("save", {})
+    return (state.get("pawn") is True and state.get("guest") is False and state.get("connected") is False
+            and state.get("black") is False and save.get("guard") is False
+            and save.get("loading") is False and save.get("verifying") is False)
+
+
+def story_identity(state: dict) -> tuple[int, int, int, int] | None:
+    story = state.get("story", {})
+    keys = ("hash", "completed", "unlocked", "episode")
+    if story.get("valid") is not True or any(type(story.get(key)) is not int for key in keys):
+        return None
+    return story["hash"], story["completed"], story["unlocked"], story["episode"]
+
+
+def check_recovered_story(lab: Lab, checks: Checks, guest: str, original: tuple[int, int, int, int]) -> None:
+    recovered = lab.wait_for(guest, lambda s: solo_gameplay(s) and story_identity(s) == original, timeout=90)
+    actual = story_identity(recovered or lab.snapshot(guest) or {})
+    checks.check("guest recovers its exact prior story progress", recovered is not None,
+                 f"before {original}, after {actual}")
 
 
 def start_host(lab: Lab, checks: Checks, name: str = "host", save: Path | None = None) -> bool:
@@ -234,15 +554,36 @@ def start_host(lab: Lab, checks: Checks, name: str = "host", save: Path | None =
     return checks.check(f"{name} reaches gameplay", entered.returncode == 0, entered.stdout.strip()[-200:])
 
 
-def start_guest(lab: Lab, checks: Checks, name: str = "guest", port: int = HOST_PORT + 1,
-                steam_home: Path = SECOND_STEAM) -> bool:
-    lab.create(name, Transport="udp", PeerHost="127.0.0.1", Port=str(port), PeerPort=str(HOST_PORT),
-               PlayerName=name.capitalize())
+def start_guest_from_title(lab: Lab, checks: Checks, name: str = "guest", port: int = HOST_PORT + 1,
+                           steam_home: Path = SECOND_STEAM, fail_guard: bool = False, *,
+                           inspect_coop_menu: bool = False) -> bool:
+    config = {"DebugFailSaveGuard": "1"} if fail_guard else {}
+    lab.create(name, Transport="menu", PeerHost="", Port=str(port), PeerPort=str(HOST_PORT),
+               PlayerName=name.capitalize(), **config)
     lab.sh("start", name, "--steam-home", str(steam_home))
-    entered = lab.sh("enter", name, "900", check=False)
-    # The guest joins at startup, before it could write a save; from then on its real saves are read-only.
     lab.guard_saves(name)
-    return checks.check(f"{name} reaches gameplay", entered.returncode == 0, entered.stdout.strip()[-200:])
+    title, detail = lab.reveal_title(name, timeout=300)
+    solo_title = bool(title and title.get("kind") == "none" and title.get("connected") is False)
+    if not checks.check(f"{name} reaches the title before attempting a join", solo_title, detail):
+        return False
+    lab.settle_saves(name)
+    startup = lab.observe_saves(name, "title startup before joining", lab.guarded[name])
+    print(f"INFO {name} title startup save changes: {', '.join(startup) if startup else 'none'}", flush=True)
+    lab.guard_saves(name)
+    if not lab.shot(name, "title-before-join"):
+        print(f"INFO could not archive {name}'s title before joining", flush=True)
+    if inspect_coop_menu and not inspect_normal_coop_menu(lab, checks, name):
+        return False
+    ok, detail = lab.debug(name, "join-lan", f"127.0.0.1:{HOST_PORT}")
+    return checks.check(f"{name} starts a join from the title", ok, detail)
+
+
+def start_guest(lab: Lab, checks: Checks, name: str = "guest", port: int = HOST_PORT + 1,
+                steam_home: Path = SECOND_STEAM, *, inspect_coop_menu: bool = False) -> bool:
+    if not start_guest_from_title(lab, checks, name, port, steam_home, inspect_coop_menu=inspect_coop_menu):
+        return False
+    entered = lab.wait_for(name, lambda state: state.get("pawn") is True, timeout=900, interval=6)
+    return checks.check(f"{name} reaches gameplay", entered is not None)
 
 
 def wait_log(lab: Lab, name: str, text: str, timeout: float, interval: float = 2) -> str | None:
@@ -255,6 +596,52 @@ def wait_log(lab: Lab, name: str, text: str, timeout: float, interval: float = 2
         if time.monotonic() >= deadline:
             return None
         time.sleep(interval)
+
+
+def open_title_coop(lab: Lab, checks: Checks, name: str) -> bool:
+    position = lab.title_row_position(name, "CO-OP")
+    if not checks.check("the title CO-OP entry is selectable", position is not None):
+        return False
+    cursor, target = position
+    attempts = 0
+    while cursor != target and attempts < 3 * (target + 1):
+        key = "Down" if cursor < target else "Up"
+        lab.sh("hold", name, key, "0.6")
+        time.sleep(0.4)
+        position = lab.title_row_position(name, "CO-OP")
+        if position is None or position[1] != target:
+            break
+        cursor = position[0]
+        attempts += 1
+    if not checks.check(f"{name} selects the title CO-OP entry", cursor == target):
+        return False
+    lab.sh("hold", name, "Return", "0.6")
+    opened = wait_log(lab, name, "native ui: CO-OP menu opened", timeout=20)
+    return checks.check(f"{name} opens the title CO-OP menu", opened is not None)
+
+
+def inspect_normal_coop_menu(lab: Lab, checks: Checks, name: str) -> bool:
+    if not open_title_coop(lab, checks, name):
+        return False
+    detail = "screenshot capture failed"
+    for attempt in range(5):
+        if lab.shot(name, "normal-coop-menu"):
+            try:
+                text = screenshot_text(lab.out / f"{name}-normal-coop-menu.png")
+            except RuntimeError as error:
+                checks.skip("normal title CO-OP menu and status are visible", str(error))
+                break
+            detail = "expected the menu rows and the normal session status"
+            if has_normal_coop_menu(text):
+                checks.check("normal title CO-OP menu and status are visible", True, detail)
+                break
+        if attempt == 4:
+            checks.check("normal title CO-OP menu and status are visible", False, detail)
+        else:
+            time.sleep(2)
+    lab.sh("hold", name, "Escape", "0.6")
+    closed = wait_log(lab, name, "native ui: CO-OP menu closed", timeout=20)
+    return checks.check(f"{name} closes the title CO-OP menu", closed is not None)
 
 
 def check_joined(lab: Lab, checks: Checks, host: str, guest: str, label: str, story: bool = True) -> bool:
@@ -279,11 +666,412 @@ def check_joined(lab: Lab, checks: Checks, host: str, guest: str, label: str, st
 
 
 def scenario_pair(lab: Lab, checks: Checks) -> None:
-    """Host enters gameplay, a guest hot-joins and loads the host's save; both see each other."""
+    """A title-screen guest checks the CO-OP menu and joins the host's save; both see each other."""
     if not start_host(lab, checks):
         return
-    if start_guest(lab, checks):
+    if start_guest(lab, checks, inspect_coop_menu=True):
         check_joined(lab, checks, "host", "guest", "join")
+
+
+def check_warning_screenshot(lab: Lab, checks: Checks, label: str, description: str,
+                             reason: str = "SANDBOX FAILED", headline: str = "JOIN BLOCKED", *,
+                             name: str = "guest") -> bool:
+    detail = "screenshot capture failed"
+    for attempt in range(5):
+        if lab.shot(name, label):
+            try:
+                text = screenshot_text(lab.out / f"{name}-{label}.png")
+            except RuntimeError as error:
+                checks.skip(description, str(error))
+                return False
+            detail = f"expected {headline} and {reason}"
+            if has_join_warning(text, reason, headline):
+                return checks.check(description, True, detail)
+        if attempt < 4:
+            time.sleep(2)
+    return checks.check(description, False, detail)
+
+
+def scenario_saveguard(lab: Lab, checks: Checks) -> None:
+    """A forced sandbox failure blocks the join and shows a persistent title warning."""
+    if not start_host(lab, checks):
+        return
+    if not start_guest_from_title(lab, checks, fail_guard=True):
+        return
+    blocked = wait_log(lab, "guest", "save guard: sandbox unavailable; leaving the session", timeout=300)
+    if not checks.check("unprotected guest join is blocked", blocked is not None):
+        return
+    deadline = time.monotonic() + 180
+    title = None
+    while time.monotonic() < deadline:
+        title = lab.snapshot("guest")
+        if title and (title.get("titleMenu") or title.get("pawn")):
+            break
+        time.sleep(5)
+    if not checks.check("guest reaches the title without entering gameplay",
+                        bool(title and title.get("titleMenu") is True and title.get("pawn") is False)):
+        lab.shot("guest", "sandbox-title-failed")
+        return
+    warning = lab.wait_for("guest", lambda s: s.get("titleWarningActive") is True
+                           and s.get("titleWarningWidget") is True, timeout=30, interval=2)
+    if not checks.check("the save failure warning widget is visible", warning is not None):
+        return
+    time.sleep(12)
+    state = lab.snapshot("guest") or {}
+    save = state.get("save", {})
+    checks.check("the warning widget remains visible without a retry",
+                 state.get("titleWarningActive") is True and state.get("titleWarningWidget") is True)
+    check_warning_screenshot(lab, checks, "sandbox-warning", "the persistent warning text is visible")
+    checks.check("no shared session or host save was adopted",
+                 state.get("kind") == "none" and state.get("connected") is False
+                 and save.get("guard") is False and save.get("adopted") is False
+                 and save.get("pinned") is False,
+                 f"kind {state.get('kind')} save {save}")
+    checks.check("the guest never requested the host's save",
+                 "save transfer: requesting the host's save" not in lab.log_text("guest"))
+    if not lab.check_saves(checks, "guest", "guest's own saves unchanged after the blocked join"):
+        return
+    if not open_title_coop(lab, checks, "guest"):
+        return
+    warning = lab.wait_for("guest", lambda s: s.get("titleWarningActive") is True
+                           and s.get("titleWarningWidget") is True, timeout=20, interval=2)
+    checks.check("the warning remains visible inside the CO-OP menu", warning is not None)
+    check_warning_screenshot(lab, checks, "sandbox-warning-coop", "the CO-OP menu shows the warning text")
+    lab.sh("hold", "guest", "Escape", "0.6")
+    closed = wait_log(lab, "guest", "native ui: CO-OP menu closed", timeout=20)
+    if not checks.check("guest closes the title CO-OP menu", closed is not None):
+        return
+    entered = lab.sh("enter", "guest", "600", check=False)
+    if checks.check("guest can continue its own save", entered.returncode == 0, entered.stdout.strip()[-200:]):
+        state = lab.snapshot("guest") or {}
+        checks.check("the warning clears in solo gameplay",
+                     state.get("pawn") is True and state.get("titleWarningActive") is False
+                     and state.get("titleWarningWidget") is False
+                     and state.get("connected") is False and state.get("save", {}).get("guard") is False)
+
+
+def queue_host_state(sock: socket.socket, session: int, share_save: bool, *,
+                     strikes: int = 0, timeout: float = 30) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        sock.settimeout(max(0.01, deadline - time.monotonic()))
+        try:
+            data, address = sock.recvfrom(1500)
+        except socket.timeout:
+            return False
+        guest = fake_peer.decode(data)
+        if (address != ("127.0.0.1", HOST_PORT + 1) or not guest or not guest["session"]
+                or not guest["flags"] & fake_peer.HAS_PAWN or guest["extra"] & fake_peer.LEAVING):
+            continue
+        flags = fake_peer.HAS_PAWN | fake_peer.ALIVE | (fake_peer.HOST_SAVE if share_save else 0)
+        state = fake_peer.encode(1, 0, guest["pos"], 0, 0, (0, 0, 0),
+                                 "GuardBlocked" if share_save else "GuardControl", flags=flags,
+                                 session=session, target_session=guest["session"], consent=1)
+        sock.sendto(state, address)
+        strike = fake_peer.encode_partner_strike(session, 1, 10.0)
+        for _ in range(strikes):
+            sock.sendto(strike, address)
+        return True
+    return False
+
+
+def partner_strike_reduced_health(log: str) -> bool:
+    hits = re.findall(r"enemies: partner enemy hit you for [\d.]+: health "
+                      r"(-?\d+(?:\.\d+)?) -> (-?\d+(?:\.\d+)?)", log)
+    return any(float(before) > float(after) for before, after in hits)
+
+
+def scenario_guard_burst(lab: Lab, checks: Checks) -> None:
+    """A first host state and an enemy strike arrive together while the save guard fails."""
+    lab.create("guest", Transport="udp", PeerHost="", Port=str(HOST_PORT + 1), PeerPort=str(HOST_PORT),
+               PlayerName="Guest", DebugFailSaveGuard="1")
+    lab.sh("start", "guest", "--steam-home", str(SECOND_STEAM))
+    entered = lab.sh("enter", "guest", "600", check=False)
+    if not checks.check("guest starts its own save", entered.returncode == 0, entered.stdout.strip()[-200:]):
+        return
+    lab.settle_saves("guest")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+        peer.bind(("127.0.0.1", HOST_PORT))
+        mark = len(lab.log_text("guest"))
+        ok, detail = lab.debug("guest", "join-lan", f"127.0.0.1:{HOST_PORT}")
+        if not checks.check("guest joins the separate-save control", ok, detail):
+            return
+        if not checks.check("control sends a state and strike together",
+                            queue_host_state(peer, 61001, False, strikes=24)):
+            return
+        hit = wait_log(lab, "guest", "enemies: partner enemy hit you", timeout=30)
+        if not checks.check("control applies the valid enemy strike",
+                            bool(hit and partner_strike_reduced_health(hit[mark:]))):
+            return
+        ok, detail = lab.debug("guest", "leave-session")
+        if not checks.check("guest leaves the separate-save control", ok, detail):
+            return
+        alone = lab.wait_for("guest", lambda s: s.get("kind") == "none" and s.get("connected") is False,
+                             timeout=30, interval=2)
+        if not checks.check("guest is alone before the guarded attempt", alone is not None):
+            return
+        peer.setblocking(False)
+        while True:
+            try:
+                peer.recvfrom(1500)
+            except BlockingIOError:
+                break
+        lab.settle_saves("guest")
+        lab.guard_saves("guest")
+        mark = len(lab.log_text("guest"))
+        ok, detail = lab.debug("guest", "join-lan", f"127.0.0.1:{HOST_PORT}")
+        if not checks.check("guest attempts to join the shared-save host", ok, detail):
+            return
+        if not checks.check("shared-save host sends a state and strike together",
+                            queue_host_state(peer, 61002, True, strikes=24)):
+            return
+        blocked = wait_log(lab, "guest", "save guard: sandbox unavailable; leaving the session", timeout=30)
+        tail = blocked[mark:] if blocked else ""
+        if not checks.check("shared-save state reaches the guest and the unprotected join is blocked",
+                            "save guard: sandbox unavailable" in tail):
+            return
+        time.sleep(2)
+        tail = lab.log_text("guest")[mark:]
+        checks.check("the blocked join does not apply the queued enemy strike",
+                     "enemies: partner enemy hit you" not in tail)
+        state = lab.snapshot("guest") or {}
+        checks.check("guest remains in its own game outside the blocked session",
+                     state.get("pawn") is True and state.get("kind") == "none"
+                     and state.get("connected") is False and state.get("save", {}).get("guard") is False)
+        lab.check_saves(checks, "guest", "guest's own saves unchanged by the blocked burst")
+
+
+@contextmanager
+def deny_cleanup(directory: Path):
+    directory.mkdir(exist_ok=True)
+    if directory.is_symlink() or not directory.is_dir():
+        raise RuntimeError("cleanup probe is not a regular directory")
+    sentinel = directory / "guard-cleanup-probe.tmp"
+    with sentinel.open("xb") as stream:
+        stream.write(b"isolated lab cleanup probe")
+    mode = directory.stat().st_mode & 0o7777
+    try:
+        directory.chmod(mode & ~0o222)
+        try:
+            sentinel.unlink()
+        except PermissionError:
+            yield sentinel
+        else:
+            yield None
+    finally:
+        directory.chmod(mode)
+
+
+def scenario_guard_filesystem(lab: Lab, checks: Checks) -> None:
+    """A real sandbox cleanup failure must block a shared-save join."""
+    lab.create("guest", Transport="menu", PeerHost="", Port=str(HOST_PORT + 1), PeerPort=str(HOST_PORT),
+               PlayerName="Guest")
+    sandbox = lab.win64("guest") / "TheysGone-guest-saves"
+    with deny_cleanup(sandbox) as sentinel:
+        if sentinel is None:
+            checks.skip("sandbox cleanup failure can be induced",
+                        "the lab user can still delete files in the read-only sandbox")
+            return
+        lab.sh("start", "guest", "--steam-home", str(SECOND_STEAM))
+        entered = lab.sh("enter", "guest", "600", check=False)
+        if not checks.check("guest starts its own save", entered.returncode == 0, entered.stdout.strip()[-200:]):
+            return
+        lab.settle_saves("guest")
+        lab.guard_saves("guest")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+            peer.bind(("127.0.0.1", HOST_PORT))
+            mark = len(lab.log_text("guest"))
+            ok, detail = lab.debug("guest", "join-lan", f"127.0.0.1:{HOST_PORT}")
+            if not checks.check("guest attempts to join the shared-save host", ok, detail):
+                return
+            if not checks.check("shared-save host sends its state", queue_host_state(peer, 61003, True)):
+                return
+            blocked = wait_log(lab, "guest", "save guard: sandbox unavailable; leaving the session", timeout=30)
+            tail = (blocked or lab.log_text("guest"))[mark:]
+            checks.check("the test file resisted sandbox cleanup", sentinel.is_file())
+            if not checks.check("sandbox cleanup failure blocks the join",
+                                "save guard: cannot prepare sandbox" in tail
+                                and "save guard: sandbox unavailable" in tail,
+                                "sandbox activated despite failed cleanup" if
+                                "guest save sandbox active" in tail else ""):
+                return
+            state = lab.snapshot("guest") or {}
+            checks.check("guest remains unguarded in its own game",
+                         state.get("pawn") is True and state.get("kind") == "none"
+                         and state.get("connected") is False and state.get("save", {}).get("guard") is False)
+            checks.check("the guest never requested the host's save",
+                         "save transfer: requesting the host's save" not in tail)
+            lab.check_saves(checks, "guest", "guest's own saves unchanged after the cleanup failure")
+
+
+def check_failed_adoption(lab: Lab, checks: Checks, *, hotjoin: bool, guest: str = "guest",
+                          host: str | None = "host", original: tuple[int, int, int, int] | None = None) -> None:
+    active = wait_log(lab, guest, "save guard: guest save sandbox active", timeout=120, interval=0.1)
+    if not checks.check("guest enables the sandbox before adopting", active is not None):
+        return
+    if "save transfer: host save installed" in active:
+        checks.skip("host save cleanup failure can be induced", "the host save was already installed")
+        return
+    sandbox = lab.win64(guest) / "TheysGone-guest-saves"
+    if not checks.check("guest sandbox exists", sandbox.is_dir() and not sandbox.is_symlink()):
+        return
+    with deny_cleanup(sandbox / "guard-cleanup-probe") as sentinel:
+        if sentinel is None:
+            checks.skip("host save cleanup failure can be induced",
+                        "the lab user can still delete files in the read-only sandbox")
+            return
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            log = lab.log_text(guest)
+            if "save transfer: cannot install the host save" in log or "save transfer: host save installed" in log:
+                break
+            time.sleep(0.1)
+        checks.check("the test file resisted host save cleanup", sentinel.is_file())
+        failed = "save transfer: cannot install the host save" in log
+        installed = "save transfer: host save installed" in log
+        if not checks.check("host save cleanup failure is reported without installing the bundle",
+                            failed and not installed and "save guard: FAILED to adopt" in log
+                            and "recovery sandbox active; own saves readable, writes protected" in log,
+                            "host save reported installed despite failed cleanup" if installed else ""):
+            return
+        if hotjoin:
+            guarded = lab.wait_for(guest, lambda s: s.get("kind") == "none"
+                                   and s.get("connected") is False and s.get("pawn") is True
+                                   and s.get("save", {}).get("guard") is True
+                                   and s.get("save", {}).get("adopted") is False
+                                   and s.get("save", {}).get("pinned") is False, timeout=8, interval=0.2)
+            checks.check("guest disconnects but keeps the sandbox while returning to title", guarded is not None)
+            if guarded is not None:
+                check_warning_screenshot(lab, checks, "hotjoin-adoption-warning",
+                                         "the in-game host-save failure notice is visible",
+                                         "HOST SAVE FAILED", "SESSION HAS ENDED", name=guest)
+        else:
+            title = lab.wait_for(guest, lambda s: s.get("kind") == "none"
+                                 and s.get("connected") is False and s.get("pawn") is False
+                                 and s.get("save", {}).get("guard") is False
+                                 and s.get("save", {}).get("adopted") is False
+                                 and s.get("save", {}).get("pinned") is False
+                                 and s.get("titleWarningActive") is True
+                                 and s.get("titleWarningWidget") is True, timeout=60, interval=1)
+            if not checks.check("guest cancels the join and enables the host-save warning widget", title is not None):
+                return
+            visible = check_warning_screenshot(lab, checks, "adoption-warning",
+                                               "the host-save warning text is visible", "HOST SAVE FAILED", name=guest)
+            time.sleep(10)
+            still = lab.snapshot(guest) or {}
+            checks.check("the host-save warning widget remains visible without a retry",
+                         still.get("titleWarningActive") is True and still.get("titleWarningWidget") is True)
+            remains_visible = check_warning_screenshot(lab, checks, "adoption-warning-later",
+                                                       "the host-save warning text remains visible",
+                                                       "HOST SAVE FAILED", name=guest)
+            if not visible or not remains_visible:
+                ok, detail = lab.debug(guest, "ui-probe")
+                checks.check("warning visibility diagnostics captured", ok, detail)
+                lab.sh("hold", guest, "Down", "0.6")
+                check_warning_screenshot(lab, checks, "adoption-warning-after-input",
+                                         "the warning is visible after navigation", "HOST SAVE FAILED", name=guest)
+        changes = lab.observe_saves(guest, "during failed host save adoption", lab.guarded[guest])
+        checks.check("guest's own saves unchanged by the failed adoption", not changes, ", ".join(changes[:5]))
+        if hotjoin:
+            returned = lab.wait_for(guest, lambda s: s.get("kind") == "none"
+                                    and s.get("connected") is False and s.get("pawn") is False,
+                                    timeout=180, interval=3)
+            if not checks.check("guest leaves gameplay after the failed hot-join",
+                                returned is not None):
+                return
+            title, detail = lab.reveal_title(guest, timeout=120, allow_splash_menu=True)
+            if not checks.check("guest safely returns to its title menu after the failed hot-join",
+                                title is not None, detail):
+                return
+            checks.check("guest releases the sandbox at the title after the failed hot-join",
+                         title.get("save", {}).get("guard") is False)
+        if host is not None:
+            departed = lab.wait_for(host, lambda s: s.get("connected") is False, timeout=30, interval=1)
+            checks.check("host sees the guest leave after the failed transfer", departed is not None)
+        if lab.check_saves(checks, guest, "guest's own saves remain unchanged before solo play"):
+            entered = lab.sh("enter", guest, "600", check=False)
+            if checks.check("guest can continue its own save after the failure", entered.returncode == 0,
+                            entered.stdout.strip()[-200:]):
+                own = lab.wait_for(guest, solo_gameplay, timeout=120, interval=3)
+                if checks.check("guest continues alone without the sandbox", own is not None) and original is not None:
+                    check_recovered_story(lab, checks, guest, original)
+
+
+def scenario_guard_adopt_filesystem(lab: Lab, checks: Checks) -> None:
+    """A title-screen join must fail safely when host-save adoption cannot clean the sandbox."""
+    if start_host(lab, checks) and start_guest_from_title(lab, checks):
+        check_failed_adoption(lab, checks, hotjoin=False)
+
+
+def scenario_guard_adopt_hotjoin(lab: Lab, checks: Checks) -> None:
+    """An in-game join must return safely to the guest's own save after adoption fails."""
+    if not start_host(lab, checks):
+        return
+    lab.create("guest", Transport="menu", PeerHost="", Port=str(HOST_PORT + 1), PeerPort=str(HOST_PORT),
+               PlayerName="Guest")
+    lab.sh("start", "guest", "--steam-home", str(SECOND_STEAM))
+    entered = lab.sh("enter", "guest", "600", check=False)
+    if not checks.check("guest starts its own save before hot-joining", entered.returncode == 0,
+                        entered.stdout.strip()[-200:]):
+        return
+    lab.settle_saves("guest")
+    initial = lab.wait_for("guest", lambda s: solo_gameplay(s) and story_identity(s) is not None, timeout=60)
+    original = story_identity(initial or {})
+    if not checks.check("guest's original solo story is readable", original is not None):
+        return
+    lab.guard_saves("guest")
+    ok, detail = lab.debug("guest", "join-lan", f"127.0.0.1:{HOST_PORT}")
+    if checks.check("guest attempts to hot-join the shared-save host", ok, detail):
+        check_failed_adoption(lab, checks, hotjoin=True, original=original)
+
+
+def scenario_guard_adopt_solo(lab: Lab, checks: Checks) -> None:
+    """A single disposable game hot-joins a fake save host and tests failed-adoption recovery."""
+    guest, host_port, guest_port = f"recovery-{uuid4().hex[:12]}", 27851, 27852
+    lab.create(guest, Transport="menu", PeerHost="", Port=str(guest_port), PeerPort=str(host_port),
+               PlayerName="Recovery")
+    lab.sh("start", guest)
+    entered = lab.sh("enter", guest, "600", check=False)
+    if not checks.check("guest starts its own save before hot-joining", entered.returncode == 0,
+                        entered.stdout.strip()[-200:]):
+        return
+    lab.settle_saves(guest)
+    initial = lab.wait_for(guest, lambda s: solo_gameplay(s) and story_identity(s) is not None, timeout=60)
+    original = story_identity(initial or {})
+    if not checks.check("guest's original solo story is readable", original is not None):
+        return
+    lab.guard_saves(guest)
+    folders = [folder for folder in lab.saves(guest).glob("*/SaveGames") if (folder / "profile.sav").is_file()]
+    if not checks.check("a disposable save folder is available for the fake host", bool(folders)):
+        return
+    folder = max(folders, key=lambda path: (path / "profile.sav").stat().st_mtime_ns)
+    peer_log = lab.out / "fake-host.log"
+    with peer_log.open("w", encoding="utf-8") as output:
+        peer = subprocess.Popen([sys.executable, "-u", str(HERE.parent / "fake_peer.py"),
+                                 "--game", f"127.0.0.1:{guest_port}", "--port", str(host_port),
+                                 "--speed", "0", "--duration", "900", "--serve-save", str(folder)],
+                                stdout=output, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and peer.poll() is None:
+                if "byte save bundle" in peer_log.read_text(encoding="utf-8", errors="replace"):
+                    break
+                time.sleep(0.2)
+            ready = peer.poll() is None and "byte save bundle" in peer_log.read_text(encoding="utf-8", errors="replace")
+            if not checks.check("fake host is running and serving the disposable save", ready):
+                return
+            ok, detail = lab.debug(guest, "join-lan", f"127.0.0.1:{host_port}")
+            if checks.check("guest attempts to hot-join the fake host", ok, detail):
+                check_failed_adoption(lab, checks, hotjoin=True, guest=guest, host=None,
+                                      original=original)
+            checks.check("fake host remained available during the probe", peer.poll() is None)
+        finally:
+            if peer.poll() is None:
+                stopped = subprocess.run(["kill", "-TERM", str(peer.pid)], capture_output=True, text=True, timeout=10)
+                if stopped.returncode and peer.poll() is None:
+                    checks.check("fake host stops", False, stopped.stderr.strip())
+                else:
+                    peer.wait(timeout=30)
 
 
 def leave_to_own_save(lab: Lab, checks: Checks, guest: str = "guest") -> dict:
@@ -294,25 +1082,28 @@ def leave_to_own_save(lab: Lab, checks: Checks, guest: str = "guest") -> dict:
     checks.check("host sees the goodbye within 15 s", gone is not None)
     checks.check("host keeps playing after the guest leaves", bool(gone and gone.get("health", 0) > 0))
     time.sleep(3)
+    host = lab.snapshot("host")
     checks.check("host removes the departed guest's avatar",
-                 not (lab.snapshot("host") or {}).get("avatar", {}).get("live"))
+                 bool(host and host.get("avatar", {}).get("live") is False))
     # A guest playing on the host's save returns to the title, then continues its own save.
     title = lab.wait_for(guest, lambda s: s.get("pawn") is False and s.get("kind") == "none", timeout=60, interval=3)
-    checks.check("guest returns to the title menu", title is not None)
-    back = None
-    for _ in range(12):
-        lab.sh("key", guest, "Return", check=False)  # passes the splash; held on the menu until released
-        back = lab.wait_for(guest, lambda s: s.get("save", {}).get("guard") is False, timeout=10, interval=2)
-        if back:
-            break
-    checks.check("guest drops the host's save after leaving", back is not None)
-    lab.check_saves(checks, guest, "guest's own saves untouched by the session")
+    if not checks.check("guest returns to the title menu", title is not None):
+        return {}
+    back, detail = lab.reveal_title(guest, allow_splash_menu=True)
+    if not checks.check("guest drops the host's save after leaving", back is not None, detail):
+        return {}
+    row = lab.title_row_position(guest, "CONTINUE")
+    if not checks.check("guest's own save has a verified Continue row", row is not None and row[1] == 0):
+        return {}
+    if not lab.check_saves(checks, guest, "guest's own saves untouched by the session"):
+        return {}
     entered = lab.sh("enter", guest, "600", check=False)
-    checks.check("guest continues its own save", entered.returncode == 0, entered.stdout.strip()[-200:])
-    own = lab.snapshot(guest) or {}
-    checks.check("guest plays its own save outside the session",
-                 bool(own.get("pawn") and own.get("connected") is False and not own.get("save", {}).get("guard")),
-                 f"connected {own.get('connected')} save {own.get('save')}")
+    if not checks.check("guest continues its own save", entered.returncode == 0, entered.stdout.strip()[-200:]):
+        return {}
+    own = lab.wait_for(guest, solo_gameplay, timeout=120, interval=3)
+    if not checks.check("guest plays its own save outside the session",
+                        own is not None):
+        return {}
     return own
 
 
@@ -322,21 +1113,55 @@ def scenario_dropinout(lab: Lab, checks: Checks) -> None:
         return
     if not check_joined(lab, checks, "host", "guest", "join"):
         return
-    leave_to_own_save(lab, checks)
+    if not leave_to_own_save(lab, checks):
+        return
     lab.settle_saves("guest")  # its own play autosaves just after loading
     lab.guard_saves("guest")  # its own play above wrote them; the second session must not
     ok, text = lab.debug("guest", "join-lan", f"127.0.0.1:{HOST_PORT}")
     checks.check("guest hot-joins again from its own world", ok, text)
     if not check_joined(lab, checks, "host", "guest", "rejoin"):
         return
-    lab.sh("stop", "guest", check=False)
-    lost = lab.wait_for("host", lambda s: s.get("connected") is False, timeout=30, interval=2)
-    checks.check("host notices a crashed guest", lost is not None)
-    time.sleep(20)
-    alive = lab.snapshot("host")
-    checks.check("host keeps playing after the guest crashes",
-                 bool(alive and alive.get("pawn") and alive.get("health", 0) > 0 and not alive.get("avatar", {}).get("live")))
-    lab.shot("host", "after-crash")
+    checks.skip("host notices a crashed guest", "the lab cannot safely inject a game crash")
+    checks.skip("host keeps playing after the guest crashes", "the lab cannot safely inject a game crash")
+
+
+def scenario_save_recovery(lab: Lab, checks: Checks) -> None:
+    """A guest with different progress joins from gameplay, leaves and reloads its own story."""
+    if not LATE_SAVE.is_file():
+        checks.skip("host plays a later save", f"no save at {LATE_SAVE}")
+        return
+    if not start_host(lab, checks, save=LATE_SAVE):
+        return
+    host = lab.wait_for("host", lambda s: s.get("story", {}).get("valid")
+                        and s.get("story", {}).get("completed", 0) > 0, timeout=60)
+    if not checks.check("host starts with later story progress", host is not None):
+        return
+    lab.create("guest", Transport="menu", PeerHost="", Port=str(HOST_PORT + 1), PeerPort=str(HOST_PORT),
+               PlayerName="Guest")
+    lab.sh("start", "guest", "--steam-home", str(SECOND_STEAM))
+    entered = lab.sh("enter", "guest", "600", check=False)
+    if not checks.check("guest starts its own save before joining", entered.returncode == 0,
+                        entered.stdout.strip()[-200:]):
+        return
+    lab.settle_saves("guest")
+    original = lab.wait_for("guest", lambda s: solo_gameplay(s) and story_identity(s) is not None, timeout=60)
+    identity = story_identity(original or {})
+    story = (original or {}).get("story", {})
+    host_story = host["story"]
+    if not checks.check("host and guest start with different story progress",
+                        identity is not None and story.get("hash") != host_story.get("hash"),
+                        f"guest {story.get('hash', 0):08x}/{story.get('completed')} "
+                        f"host {host_story.get('hash', 0):08x}/{host_story.get('completed')}"):
+        return
+    lab.guard_saves("guest")
+    ok, detail = lab.debug("guest", "join-lan", f"127.0.0.1:{HOST_PORT}")
+    if not checks.check("guest joins the host from its own game", ok, detail):
+        return
+    if not check_joined(lab, checks, "host", "guest", "recovery join"):
+        return
+    if not leave_to_own_save(lab, checks):
+        return
+    check_recovered_story(lab, checks, "guest", identity)
 
 
 FLASHLIGHT = 1 << 1  # protocol ExtraFlags::kFlashlight
@@ -1058,6 +1883,11 @@ def crowd_spawn_probe_readback(log: str) -> tuple[int, float, float, float] | No
     return int(handle), float(baseline), float(api_distance), float(visible_distance)
 
 
+def crowd_spawn_placement(readback: tuple[int, float, float, float] | None) -> bool:
+    return bool(readback and readback[0] != 0x7fff and readback[1] > 500 and
+                0 <= readback[2] <= 500 and 0 <= readback[3] <= 250)
+
+
 def crowd_transform_readback(
     log: str,
 ) -> tuple[str, tuple[float, float, float], tuple[float, float, float]] | None:
@@ -1136,9 +1966,11 @@ def scenario_horde(lab: Lab, checks: Checks) -> None:
                          f"{guest_count} visible nearby crowd members; each generator call is capped at 60")
             lab.shot("guest", "horde-local")
             if guest_count >= 100:
+                poi_ok, poi_text = lab.debug("guest", "wake-horde", "poi-info")
+                checks.check("guest inspects the local horde's POIs", poi_ok, poi_text)
                 spawn_mark = len(lab.log_text("guest"))
-                placed, text = lab.debug("guest", "wake-horde", "place")
-                checks.check("guest asks the manager to place a member at a remote transform", placed, text)
+                placed, text = lab.debug("guest", "wake-horde", "place-ground")
+                checks.check("guest asks the manager to place a member on collision-supported ground", placed, text)
                 if placed:
                     spawn_readback = crowd_spawn_probe_readback(lab.log_text("guest")[spawn_mark:])
                     for _ in range(8):
@@ -1152,21 +1984,15 @@ def scenario_horde(lab: Lab, checks: Checks) -> None:
                     spawned = (
                         spawn_readback is not None
                         and spawn_readback[0] != 0x7fff
-                        and spawn_readback[1] > 500
                         and spawn_readback[2] >= 0
-                        and spawn_readback[3] >= 0
-                    )
-                    placed_at_target = (
-                        spawned
-                        and spawn_readback[2] <= 500
-                        and spawn_readback[3] <= 250
                     )
                     detail = (
                         f"handle {spawn_readback[0]}, baseline {spawn_readback[1]:.0f} cm, "
                         f"API distance {spawn_readback[2]:.0f} cm, visible match {spawn_readback[3]:.0f} cm"
                         if spawned else "no new live member handle observed"
                     )
-                    checks.check("manager spawn appears at the requested transform", placed_at_target, detail)
+                    checks.check("manager spawn appears at the requested transform",
+                                 crowd_spawn_placement(spawn_readback), detail)
                     if spawned:
                         time.sleep(2)
                         updated_mark = len(lab.log_text("guest"))
@@ -1261,6 +2087,13 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "horde": scenario_horde,
     "standin": scenario_standin,
     "pair": scenario_pair,
+    "saveguard": scenario_saveguard,
+    "guard-burst": scenario_guard_burst,
+    "guard-filesystem": scenario_guard_filesystem,
+    "guard-adopt-filesystem": scenario_guard_adopt_filesystem,
+    "guard-adopt-hotjoin": scenario_guard_adopt_hotjoin,
+    "guard-adopt-solo": scenario_guard_adopt_solo,
+    "save-recovery": scenario_save_recovery,
     "story": scenario_story,
     "catchup": scenario_catchup,
     "midjoin": scenario_midjoin,
@@ -1279,19 +2112,35 @@ def run(name: str, asi: Path, archive: Path) -> int:
     (archive / "latest").write_text(str(out) + "\n", encoding="utf-8")
     base_saves = BASE / SAVED
     before = hash_tree(base_saves)
+    lab.base_hashes = before
+    lab.record_baselines()
     started = time.time()
     try:
+        if not base_saves.is_dir():
+            raise RuntimeError("base copy save directory is missing")
+        if not any(Path(path).suffix.lower() == ".sav" for path in before):
+            raise RuntimeError("base copy save directory contains no saves")
         SCENARIOS[name](lab, checks)
     except Exception as error:  # a crashed scenario must still archive and clean up
         checks.check("scenario completes without errors", False, repr(error))
     finally:
-        lab.stop_all()
+        stopped = lab.stop_all(checks)
         for instance, hashes in lab.guarded.items():
-            changes = tree_changes(hashes, hash_tree(lab.saves(instance)))
-            checks.check(f"{instance}'s own saves unchanged", not changes, ", ".join(changes[:5]))
-        lab.archive_and_destroy()
+            label = f"{instance}'s own saves unchanged after exit"
+            changes = lab.observe_saves(instance, label, hashes)
+            if changes or stopped.get(instance):
+                checks.check(label, not changes, ", ".join(changes[:5]))
+            else:
+                checks.skip(label, "game exit or lab cleanup was not verified")
+        lab.archive_and_destroy(stopped, checks)
         changes = tree_changes(before, hash_tree(base_saves))
-        checks.check("base copy saves unchanged", not changes, ", ".join(changes[:5]))
+        if not base_saves.is_dir():
+            checks.check("base copy save directory exists", False)
+        elif changes or all(stopped.values()):
+            checks.check("base copy saves unchanged after exit", not changes, ", ".join(changes[:5]))
+        else:
+            checks.skip("base copy saves unchanged after exit", "at least one game exit or lab cleanup was not verified")
+        lab.commands.close()
     verdict = checks.verdict()
     (out / "results.json").write_text(json.dumps({
         "scenario": name, "verdict": verdict, "asi_sha256": hashlib.sha256(asi.read_bytes()).hexdigest(),

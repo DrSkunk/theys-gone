@@ -35,6 +35,8 @@ bool SaveTransferResync();
 void SaveTransferGuestReset();
 // Guest: true while a snapshot is being requested or received.
 bool SaveTransferInProgress();
+// Guest: the current transfer failed verification or could not be installed.
+bool SaveTransferFailed();
 // Returns true when the datagram belonged to the save transfer.
 bool SaveTransferHandle(const char* data, int size, const SaveTransferContext& context);
 void SaveTransferTick(const SaveTransferContext& context);

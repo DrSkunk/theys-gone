@@ -40,6 +40,24 @@ timestamp wraparound, friendly-fire consent and retransmission, motion
 smoothing under jitter and packet loss, the debug command gate, and the
 Python simulator and analysis tools. They don't replace testing in the game.
 
+For the Windows save-guard concurrency regression, run `make test-save-guard-build`
+and execute `build/test-save-guard/saveguard-test.exe` on Windows or in a
+dedicated disposable Wine prefix. It creates synthetic saves, forces writes
+to overlap host-save adoption and checks both saves and post-load writes; a
+run without an overlap fails rather than reporting a pass. It also checks
+that a refused sandbox deletion is reported and can be retried, a failed
+adoption quarantines partial files, and unavailable recovery blocks save
+access. It also fails a later transfer after a host save was adopted and
+checks that the host sandbox is quarantined or save access fails closed.
+It also verifies that writes, file-information changes and new mappings of
+pre-opened real-save handles are denied, while sandbox and unrelated
+operations still work.
+It does not use a game installation. Never run it in the default Wine prefix:
+
+```sh
+WINEPREFIX=/path/to/disposable-prefix wine build/test-save-guard/saveguard-test.exe
+```
+
 ## Source layout
 
 | Path | Role |
@@ -275,7 +293,7 @@ poetry run python tools/debug_control.py --game-dir "/path/to/BendGame/Binaries/
 | `status` | Log player and enemy health, controllers and movement, and the running story mission code and policy flags |
 | `time-probe` | Read-only: log weapon-wheel state/request/scale, effective global dilation, game pause and camera-tick flags, focus slowdown request, and local/peer menu-pause votes |
 | `continue-title` | In-game bot: run the visible title splash's native button animation, or invoke Continue only when it is the first visible title-menu row |
-| `ui-probe` | Log native startup/menu objects, visibility, option counts, first label, cached versus freshly queried save availability, and every `Image` in an on-screen widget with its brush texture; does not activate a menu action |
+| `ui-probe` | Log native startup/menu objects, visibility, relevant menu widget ancestry, option counts, first label, cached versus freshly queried save availability, and every `Image` in an on-screen widget with its brush texture; does not activate a menu action |
 | `probe-player` / `probe-enemy` | Apply 5 base damage and check the health change |
 | `enemy-health-all-on` | Host: enable `bReplicateHealthToAll` only on this session's owned test enemies |
 | `kill-owned-enemy` | Host: apply bounded lethal native damage to one authoritative, session-owned test enemy and verify death; never selects ambient enemies or players |
@@ -296,7 +314,7 @@ poetry run python tools/debug_control.py --game-dir "/path/to/BendGame/Binaries/
 | `spawn-actor` | Spawn `--arg <class path or name>` 6 m ahead of the player with physics off; loads the class first if needed (repeat the command) |
 | `spawn-types` | Research: list the live ambient spawn types (`BendAmbientSpawnType`) by owner and pawn class |
 | `spawn-horde` | Research: `--arg "MODE PAWN COUNT"` spawns through the world's ambient generator with a copy of a live spawn type of class `PAWN_C`: `arcade` (20 m ahead), `horde` (into a live crowd group), `scream` (`ScreamerSpawn`) or `escalate` (combat escalation, no type); only `arcade` with the world's own type and `escalate` have spawned anything so far |
-| `wake-horde` | Research: the nearest crowd group (a world horde) with its members, generators and controller; `--arg "generate N"` (its generator), `"manager N"` (the crowd manager), `"place"` (spawn one manager member 60 m to the player's right and measure it), `"activate"` (generators on, 300 m) or `"frenzy"` (its controller); info also logs the group's offset in `move-by` units. `"scan"` logs the ambient event manager, horde event markers, and crowd groups and generators within 1 km with each generator's group and its member count; `"hibernate N"` unpauses the nearest `Horde_Gen_Hibernate` generator and asks it for N members (this woke the Westfir horde by day; members arrive within about 13 s); `"members"` logs each visible crowd member (`CrowdSkeletalMeshComponent`) with location, yaw, mesh and animation state, the crowd manager's horde member positions and the group's controller; it probes body-index handles and compares their transforms from `BendCrowdFunctionLibrary` to visible components; `"move"` offsets one visible component 30 m east and reapplies that transform each frame for 4 s; a later `"members"` call reads the position after the override expires; `"promote"` asks the crowd manager to promote one member to a full pawn, and `"burn"` sets one member on fire (`AddStatusEffect`) |
+| `wake-horde` | Research: the nearest crowd group (a world horde) with its members, generators and controller; `--arg "generate N"` (its generator), `"manager N"` (the crowd manager), `"place"` (request one manager member 60 m to the player's right), `"place-ground"` (request one at an isolated collision-traced point), `"poi-info"` (read the active group's POI and nearby crowd POI actors), `"activate"` (generators on, 300 m) or `"frenzy"` (its controller); info also logs the group's offset in `move-by` units. `"scan"` logs the ambient event manager, horde event markers, and crowd groups and generators within 1 km with each generator's group and its member count; `"hibernate N"` unpauses the nearest `Horde_Gen_Hibernate` generator and asks it for N members (this woke the Westfir horde by day; members arrive within about 13 s); `"members"` logs each visible crowd member (`CrowdSkeletalMeshComponent`) with location, yaw, mesh and animation state, the crowd manager's horde member positions and the group's controller; it probes body-index handles and compares their transforms from `BendCrowdFunctionLibrary` to visible components; `"move"` offsets one visible component 30 m east and reapplies that transform each frame for 4 s; a later `"members"` call reads the position after the override expires; `"promote"` asks the crowd manager to promote one member to a full pawn, and `"burn"` sets one member on fire (`AddStatusEffect`) |
 | `snapshot` | Write the session, pawn, partner, avatar, story, save-guard, enemy and vehicle state to `TheysGone-snapshot.json`; lab scenarios score their checks from it |
 | `leave-session` | Run the CO-OP menu's leave action (sends the goodbye) |
 | `host-lan` / `join-lan` | Host a LAN game, or join `--arg a.b.c.d:port`, without the menu; works from gameplay (hot join) |
@@ -643,18 +661,21 @@ sessions still set the flag, but only to reduce mid-session autosaves.
 ### Guest save sandbox (`HostSave`)
 
 With `HostSave=1` (the default) the plugin patches the game executable's
-KERNEL32 imports for file creation, deletion, renaming (`MoveFileW` and
-rename-by-handle), attributes and directories (`src/coop/save_guard.cpp`) at
-startup, in **passthrough** mode: nothing is redirected while you play alone or
-host. On joining another session, the guard attempts to activate and redirect
-writes below `Saved\...\SaveGames` into `TheysGone-guest-saves` next to the
-plugin. The sandbox is reset on each activation. After the session ends it
+KERNEL32 imports for file creation, writes, mappings, deletion, renaming
+(`MoveFileW` and rename-by-handle), attributes and directories
+(`src/coop/save_guard.cpp`) at startup, in **passthrough** mode: nothing is
+redirected while you play alone or host. On joining another session, the guard
+attempts to activate and redirect supported writes below `Saved\...\SaveGames`
+into `TheysGone-guest-saves` next to the plugin. The sandbox is reset on each
+activation. After the session ends it
 stays active until the player has been on the title menu, outside every
 session, for 3 seconds (`UpdateSaveGuardRelease` in `coop.cpp`); no world is
-loaded there, so the host's progress cannot reach the player's saves. Until
-then the title menu holds CONTINUE and LOAD GAME (`HoldTitleMenu`). The release
-rebuilds the title menu's rows for the player's own saves, and the next join
-requests the host's save again.
+loaded there. Until then the title menu holds CONTINUE and LOAD GAME
+(`HoldTitleMenu`). The release rebuilds the title menu's rows for the player's
+own saves, and the next join requests the host's save again. Loading the guest's
+different story progress after release passed an earlier one-PC test; the
+latest changes need retesting, and save contents beyond story remain unverified.
+Keep backups.
 
 The game finds saves in `Saved\<Steam ID>\SaveGames` only when Steam
 initialised at startup (the Steam online subsystem sets a global user ID); a
@@ -665,9 +686,11 @@ both folders. Use `save-probe` to see which files the game reads.
 If hook installation or sandbox activation fails, the guest leaves the session
 immediately (`UpdateGuestSaveProtection` in `coop.cpp`, rule
 `GuestMustLeaveUnprotected` in `save_policy.hpp`), logs `save guard: sandbox
-unavailable; leaving the session`, and shows *Join blocked*. On leaving a
-session with the sandbox active, the guest is told it lasts until the title
-menu.
+unavailable; leaving the session`, and shows *Join blocked* in gameplay. A
+title-menu warning remains until another join or the player's own game starts.
+Its on-screen visibility passed the `saveguard` scenario on one PC over LAN;
+Steam and two PCs have not tested it. On leaving a session with the sandbox
+active, the guest is told it lasts until the title menu.
 To test the failure path, set `DebugFailSaveGuard=1` with `DebugTools=1`; the
 sandbox then refuses to start. Passed a one-PC lab run on 2026-11-06.
 
@@ -676,6 +699,9 @@ sandbox then refuses to start. Passed a one-PC lab run on 2026-11-06.
 - Reads prefer the sandbox copy and fall back to the real file.
 - When the guard is active, deletes and moves are redirected; deleted names
   are hidden for the rest of the session.
+- Writes, file-information changes and new mappings through handles to real
+  saves are denied; this includes read-only mappings. Disk handles whose
+  paths cannot be resolved are also denied for these operations.
 - The path rules are pure functions in `src/coop/save_policy.hpp`, covered by
   `make test`.
 
@@ -690,6 +716,8 @@ Known limits:
 - Until a host save is adopted, wildcard directory listings (the **Load Game**
   list) still show only the real folder.
 - Only the executable's own imports are hooked.
+- Pre-existing mapped views and writes already pending when the guard starts
+  are not protected by these hooks.
 - While the guard is active, guest progress is disposable, even after
   disconnect. Set `HostSave=0` to play your own save instead.
 
@@ -715,7 +743,11 @@ The guest starts from a copy of the host's save:
 4. The guest checks the bundle digest and every file digest and name, then
    adopts it: the sandbox is replaced with the host's files and the guard
    switches to **exclusive** mode. Reads no longer fall back to the real
-   folder, and wildcard listings show the sandbox.
+   folder, and wildcard listings show the sandbox. On a cleanup or write
+   failure, the partial bundle is quarantined and a fresh recovery sandbox
+   allows reads of the guest's own files while redirecting writes. If that
+   sandbox cannot be prepared, hooked `SaveGames` access is blocked until release.
+   A failed bundle is never marked adopted or pinned.
 5. Adopted files are **pinned** until a load that started after adoption
    completes (`ReceivePreSaveGameLoaded` ... `ReceivePostSaveGameLoaded`).
    Adoption waits while a load is already running. While pinned, game writes to them go to
@@ -732,6 +764,13 @@ The guest starts from a copy of the host's save:
    adoption). `ReloadBecauseOfJobFailure` may return false even when its
    asynchronous load later succeeds; use the verified story signature as the
    result.
+
+If verification repeatedly fails or a bundle cannot be installed, the guest
+leaves rather than continuing on a partial host save. A title-screen warning
+widget persists until another join or gameplay; one paired-lab
+adoption-failure run showed it below the splash immediately and ten seconds
+later. A guest already in gameplay attempts to return to the title with the
+sandbox active until release.
 
 All datagrams carry the sender's session id and are ignored unless it matches
 the connected partner. File names are limited to `[A-Za-z0-9_.-]` ending in

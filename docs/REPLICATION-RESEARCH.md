@@ -26,7 +26,7 @@ Sections are not in chronological order. Index by date:
 | 2026-10-31 | Weapon-wheel and pause timing; Shared menu pause; Co-op review scenarios |
 | 2026-11-01 | Native host load and fast travel; Death, sleep and travel follow-up |
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
-| 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review; Native crowd manager spawn placement |
+| 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review; Native crowd manager spawn placement; Grounded crowd placement; Title sandbox diagnostics; Title sandbox failure regression; Crowd matrix getter trace; Hot-join adoption failure |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -4474,10 +4474,13 @@ separate-PC behavior.
     on the title menu 55 s later; Continue then loaded the guest's own save.
   - Rejoin from gameplay: save request to standing beside the host in 32 s,
     an in-place reload with no title menu.
-  - Crash (the guest game killed 9 s after the rejoined guest reached the
-    host): the host logged the disconnect after the timeout and kept
-    playing without the avatar.
-  - Both games' real save hashes and the base copy were unchanged.
+  - Forced termination (the guest game was killed 9 s after the rejoined
+    guest reached the host): the host logged the disconnect after the
+    timeout and kept playing without the avatar. This was not a natural
+    crash, and the lab no longer terminates games to reproduce it.
+  - The guest's guarded save hashes and the base copy were unchanged at
+    their checks; the guest's own solo play was allowed to autosave between
+    guarded sessions.
 - **Derived:** the save folder follows the Steam user ID read at Steam
   init. The lab's second game has no Steam user and reads
   `Saved\SaveGames`, which is why its own saves were missing after the
@@ -5185,3 +5188,583 @@ separate-PC behavior.
 - **Cleanup:** disposable host and guest clones were destroyed; the guest's
   own saves and the base save copy were unchanged. Archive:
   `<archive>/horde-20261129T185754/`.
+
+## Grounded crowd placement (2026-11-29, one PC, two games, LAN)
+
+- **Question:** does the manager place a new crowd member at a collision-
+  supported point, and does it remain mapped to a visible component?
+- **Build:** working tree after `1724a35`, protocol v15, game build 19221447,
+  ASI SHA-256
+  `7f26718f67483eee68e9a6f327a5c820f09f56c49e11d8ed84571f3df5a2123d`.
+- **Setup and steps:** two disposable lab clones on loopback UDP; the host
+  used the later free-roam save. The `horde` scenario woke the Westfir horde,
+  generated a local guest horde, traced for ground at an isolated target,
+  requested one manager spawn there and read its new handle over time.
+- **Result:** FAIL for host-to-guest natural-horde replication and the
+  component transform override; PASS for the grounded local placement and
+  the sampled pre-stream damage guard.
+- **Observed:** the host showed 120 crowd components and the guest 0 before
+  generating 120 locally. The target was 5660 cm from the nearest existing
+  component. New handle 32888 appeared 113 cm from it with a 0 cm visible
+  component match; about three seconds later it remained 101 cm away, still
+  matching. The four-second component override made 59 successful writes but
+  was 2826 cm off target during the override. Seven pre-stream stand-in damage
+  samples were blocked; five replicas preceded 54 guest hit events. Both
+  debug sessions ended successfully.
+- **Derived:** grounded manager spawning can create and briefly retain a
+  guest-local member near one requested position; it is not host-state
+  replication or a persistent per-member movement method.
+- **Unknown:** group waypoint/POI steering, individual lifecycle and damage
+  synchronization, horde-scale performance, Steam and two-PC behavior.
+- **Cleanup:** the original runner checked hashes while both games were still
+  running, so that check alone was not a final-exit verification. Both
+  instances were subsequently quit through their native menus and logged
+  `process: exiting`; all 48 guest save-tree files matched their pre-exit
+  hashes, and all 26 base save-tree files matched a retained earlier baseline.
+  The stopped clones were then destroyed. Archive:
+  `<archive>/horde-20261129T193809/`.
+
+## Title sandbox diagnostics (2026-11-29, one PC, two games, LAN)
+
+- **Question:** is a forced sandbox failure visible at the title, and do the
+  guest's own saves remain unchanged during the blocked join?
+- **Build:** working tree after `1724a35`, protocol v15, game build 19221447,
+  ASI SHA-256
+  `49212cb2b30172443cfb95bc4bf742e1aa1154552a6d3d189238c760db77661b`.
+- **Setup:** disposable lab clones, loopback UDP and
+  `DebugFailSaveGuard=1` on the guest. The latter two runs started the guest
+  without a session and established a fresh save baseline at the title.
+- **Result:** all three runs FAIL as complete automated scenarios; they
+  exposed test-harness and save-baseline problems.
+- **Observed:**
+  - `saveguard-20261129T200946`: the join was blocked, no host save was
+    requested and a screenshot showed the warning. The guest's fallback
+    `checkpoint.sav` and `profile.sav` differed from the initial baseline.
+    OCR lacked an English model and both clones were retained.
+  - `saveguard-20261129T202432`: after a manual splash advance, the same two
+    files had changed before any join; the guest's save tree then remained
+    unchanged from the pre-join baseline through the blocked join. The
+    warning widget persisted, no host save was requested, and the guest
+    continued its own save. Screenshot OCR timed out under CPU load, and a
+    hidden stale menu object prevented automated guest cleanup.
+  - `saveguard-20261129T203758`: bright splash OCR missed the logo, so no
+    join ran. The guest was manually advanced to allow verified menu exits.
+    The same two startup files differed from the earlier baseline.
+- **Derived:** at least in the second run, the two changes happened before
+  attempting a join, not during the blocked join. The exact startup writer is
+  unknown. Tesseract recognized the saved warning image in about half a second
+  with one OpenMP thread; its prior timeout and missing model were harness
+  limitations, not evidence that the warning was absent.
+- **Unknown:** unassisted title navigation, complete forced-failure and normal
+  join regressions with the corrected runner, and two-PC behavior.
+- **Cleanup:** all games exited through verified native menus; retained logs
+  were archived before destroying the stopped clones. The base save tree
+  matched its baseline after exit in every run. Archives:
+  `<archive>/saveguard-20261129T200946/`,
+  `<archive>/saveguard-20261129T202432/` and
+  `<archive>/saveguard-20261129T203758/`.
+
+## Title sandbox failure regression (2026-11-29, one PC, two games, LAN)
+
+- **Build:** working tree after `1724a35`, protocol v15, game build 19221447,
+  ASI SHA-256
+  `83405845e97728a830b0a0b3c86fb8b82a3de21c18784084726dff84454d408c`.
+- **Setup and steps:** disposable lab clones on loopback UDP. The guest began
+  without a session and with `DebugFailSaveGuard=1`; the scenario captured a
+  settled title-screen baseline, issued the debug LAN join, and then continued
+  the guest's own save.
+- **Result:** PASS, 18 of 18 checks, with no manual input.
+- **Observed:** `save guard: sandbox unavailable; leaving the session` was
+  logged, the guest did not enter shared gameplay or request a host save, and
+  the visible title warning remained for at least 12 seconds. Screenshot OCR
+  and visual inspection both showed `CO-OP JOIN BLOCKED` and `Save sandbox
+  failed`. The 48 guest save-tree files did not change from the pre-join
+  baseline through the blocked join; the guest then continued its own save
+  and the warning widget was no longer visible. Two fallback files changed
+  before the baseline at title startup, as in the earlier diagnostics.
+- **Derived:** this forced-failure path protects the sampled guest files and
+  visibly explains the block in the tested one-PC LAN setup.
+- **Unknown:** whether the warning state itself cleared, the exact writer of
+  the two title-startup files, the normal join regression with this runner,
+  Steam and two-PC behavior.
+- **Cleanup:** both games exited through their verified native menus, both
+  clones were destroyed, and the 26-file base save tree matched its initial
+  hashes. Archive: `<archive>/saveguard-20261129T204600/`.
+
+## Crowd matrix getter trace (2026-11-29, static analysis)
+
+- **Evidence:** the archived reflection gives
+  `BendCrowdFunctionLibrary.GetCrowdMemberTransform` native RVA `0x138e620`.
+  Disassembly of the isolated build 19221447 executable, SHA-256
+  `17c2fca01d566914147a6d4924d038cb1f5a822c2829e4c45862e2bf837730b3`,
+  traces that wrapper to the native function at RVA `0x4be970`.
+- **Observed:** the native reader derives a signed 15-bit index from the
+  handle, treats `0x7fff` as invalid, gets a table through RVA `0x4bf000`,
+  and copies 64 bytes at `table->data + index * 0x40` before converting them
+  to the returned transform. The converter reads the last four-float row at
+  matrix offset `0x30` for translation. The accessor selects a table reached
+  through a global object pointer when it is present, otherwise a fallback
+  table; the global object's type is not established.
+- **Derived:** this is a candidate source for a read-only runtime comparison
+  with reflected member transforms, not yet a verified writable state.
+- **Unknown:** table bounds, thread ownership, how its matrices are updated,
+  whether writes would persist or affect simulation, and whether it can be
+  used safely for replication. No runtime memory was changed.
+
+## Normal join and title cleanup regression (2026-11-29, one PC, two games, LAN)
+
+- **Build:** working tree after `1724a35`, protocol v15, game build 19221447,
+  ASI SHA-256
+  `c2ab247917fba229e0bf9ebeadd13a57a00e5a6a04223a6dc0a96645b1c5d610`.
+- **Setup and steps:** disposable clones starting from the same base save,
+  loopback UDP and a guest join from the title; the runner then left the
+  session and attempted native-menu cleanup.
+- **Result:** FAIL. The normal join, host-save load, both avatars and matching
+  story signature passed, but guest cleanup and its final save check failed.
+- **Observed:** the runner sent Return twice while waiting for the guest
+  title. The sandbox released at 21:04:48; the pawn reappeared at 21:05:32
+  and the fallback `profile.sav` and `autosave01.sav` changed at 21:05:33
+  and 21:05:35. The host exited normally, while the guest remained running and
+  its clone was retained. A subsequent recovery using one splash key exited
+  the guest via its verified native menu; the base save tree still matched,
+  and the stopped guest clone was destroyed.
+- **Derived:** the guest resumed gameplay after sandbox release; the changed
+  fallback files were observed after that point. The repeated splash key could
+  select Continue after the title appeared. The runner now sends only one
+  splash key per attempt and fails safely if it is missed.
+- **Unknown:** whether the resumed game loaded the guest's own save or cached
+  host data, since both clones began from the same save; whether any guest
+  files changed earlier while the sandbox was active. A normal join with
+  verified cleanup and a divergent-save recovery test are still needed.
+- **Archive:** `<archive>/pair-20261129T205648/`, including `recovery/`.
+
+## Title cleanup with one splash key (2026-11-29, one PC, two games, LAN)
+
+- **Build:** working tree after `1724a35`, protocol v15, game build 19221447,
+  ASI SHA-256
+  `65f6c36c6c0292d7aa5776ad4b0ab6ae743998e04abcf1a7cc9c81294dafd696`.
+- **Setup and result:** disposable clones, loopback UDP and a guest joining
+  from the title. The run FAILed with 11 PASS, two FAIL and three SKIP:
+  joining, avatars and story matched, but guest cleanup could not verify the
+  title and retained the running clone.
+- **Observed:** cleanup sent Return once, then the screenshot continued to
+  show `PRESS ANY KEY`. In recovery, the native title widget reported seven
+  active rows despite that splash. Down advanced its cursor while the splash
+  remained visible. After verifying each row through `ui-probe`, selecting
+  `QUIT TO DESKTOP` produced the visible native confirmation over the splash;
+  confirming it logged `process: exiting`. The 48 guest save-tree files
+  matched their pre-join hashes after exit, and the 26 base files matched
+  their baseline. Both stopped clones were destroyed.
+- **Derived:** the visible splash does not prove that the underlying menu
+  cannot accept input. Repeated Return presses could activate a menu row.
+  The runner now uses a non-confirming navigation key, and may use a
+  splash-covered title only after verifying its native rows; quitting still
+  requires the visible confirmation. The revised runner had not yet been
+  live-tested at the time of this run.
+- **Unknown:** why the splash persisted over the active menu, whether the
+  one Return was missed, and whether a guest with different progress recovers
+  every part of its own save.
+- **Archive:** `<archive>/pair-20261129T211216/`, including recovery logs.
+
+## Divergent-save hot-join and recovery (2026-11-29, one PC, two games, LAN)
+
+- **Build:** working tree after `1724a35`, protocol v15, game build 19221447,
+  ASI SHA-256
+  `65f6c36c6c0292d7aa5776ad4b0ab6ae743998e04abcf1a7cc9c81294dafd696`.
+- **Setup and steps:** disposable lab clones on loopback UDP. The host loaded
+  a later save; the guest loaded its own different save, joined from gameplay,
+  left the host's session, and continued its own save.
+- **Result:** PASS, 26 of 26 checks without manual input.
+- **Observed:** the guest started at story `0cb9fb73`, 0 completed, 203
+  unlocked, episode 2. The host had `435582d4`, 70 completed, 204 unlocked,
+  episode 4; after joining, the guest matched the host. The 48 guest save-tree
+  files matched their pre-join hashes after the guest left and before it
+  continued solo. On that solo reload, a live gameplay snapshot again showed
+  all four of the guest's original story values. The native menu was verified
+  beneath the persistent splash; both games exited through their native quit
+  confirmations.
+- **Derived:** this one-PC LAN run recovered the guest's sampled story
+  identity after a different host save and preserved its guarded files during
+  the session.
+- **Unknown:** other save contents after the guest resumes solo, Steam and
+  separate-PC behavior, and whether this result generalizes to other story
+  points. The further startup hardening in `lab.sh` was added after the run.
+- **Cleanup:** both clones were destroyed after verified exits; all 26 base
+  save-tree files matched their initial hashes. Archive:
+  `<archive>/save-recovery-20261129T213408/`.
+
+## Queued strike before sandbox rejection (2026-11-29, one PC, one game, LAN)
+
+- **Build:** working tree after `1724a35`, protocol v15, game build 19221447,
+  ASI SHA-256
+  `65f6c36c6c0292d7aa5776ad4b0ab6ae743998e04abcf1a7cc9c81294dafd696`.
+- **Setup and steps:** a disposable guest loaded its own save with
+  `DebugFailSaveGuard=1`. A loopback fake host sent one state and 24 copies
+  of one enemy strike together, first with separate saves and then with a
+  shared host save. The guest's save files were baselined before the second
+  attempt.
+- **Result:** FAIL, 14 checks passed and one failed.
+- **Observed:** the separate-save control reduced health from 121.9 to 111.9.
+  On the shared-save attempt the guest took another hit, 111.9 to 101.9,
+  before `save guard: sandbox unavailable; leaving the session` was logged.
+  The guest's 48 save-tree files matched the pre-attempt baseline at the
+  subsequent check.
+- **Derived:** receiving the first host state could make queued gameplay
+  packets eligible before the tick rejected an unprotected shared-save join.
+  The guest's health changed in its own game even though that join was
+  blocked. A change to check protection before processing the state is being
+  verified against the same scenario.
+- **Unknown:** whether the health change would later have been saved during
+  ordinary solo play; Steam and separate-PC timing.
+- **Cleanup:** the game exited through its verified native quit confirmation,
+  the stopped clone was destroyed, and the 26-file base save tree matched its
+  initial hashes. Archive: `<archive>/guard-burst-20261129T214702/`.
+
+## Queued strike and sandbox cleanup follow-ups (2026-11-29, one PC, LAN)
+
+- **Question:** can a failed guard still accept queued gameplay, and does an
+  actual filesystem error block activation rather than only a debug failure?
+- **Setup:** disposable clones; the same fake host and a read-only sandbox
+  sentinel whose deletion was independently verified to fail. Protocol v15.
+- **Queued strike:** `guard-burst-20261129T215233`, ASI SHA-256
+  `e44f1f12a75e186343495f9ccd5e0ea2b15bc11048b6850b8fc7aec8b2732d2e`,
+  PASS (15 of 15). The separate-save control reduced health 121.9 to 111.9;
+  after the shared-save attempt was blocked, no queued strike was applied.
+  The guest's guarded files matched immediately after the attempt and native
+  cleanup and base-save checks passed.
+- **Filesystem baseline:** `guard-filesystem-20261129T215659`, ASI SHA-256
+  `65f6c36c6c0292d7aa5776ad4b0ab6ae743998e04abcf1a7cc9c81294dafd696`,
+  FAIL. The sentinel resisted deletion but the old code activated the
+  sandbox anyway; native cleanup and both save checks passed. The first
+  filesystem error had been overwritten by later operations.
+- **Activation fix:** `guard-filesystem-20261129T220116`, ASI SHA-256
+  `fa291d30913d9e7b5bc16182f2d9ec36d13d05aa3a905ffba0cd3748db865336`,
+  FAIL overall. The sentinel resisted deletion, the guest blocked the join,
+  made no host-save request and its files matched immediately afterward.
+  Automated cleanup timed out at the title splash, so the running clone was
+  retained. A later verified native quit stopped it, and the base tree
+  matched. One guest `profile.sav` then differed from the pre-attempt
+  baseline; the guest had continued its own unguarded game after the first
+  check. Its archived post-exit copy has a last-modified time of 22:04:26,
+  after `GoToMainMenu` at 22:04:17 and the title logo at 22:04:25. The writer
+  and the first content-change time are unknown. Its post-exit copy and both
+  hashes are archived outside the repository; the stopped clone was then
+  destroyed.
+- **Derived:** checking the guard before accepting the first shared-save
+  state closes the sampled queued-strike race. Preserving the first
+  filesystem error blocks the sampled activation failure. The later profile
+  timestamp is consistent with the previously observed idle title-menu
+  profile writes, but does not identify this write. Neither result establishes
+  Steam or two-PC behavior.
+- **Unknown:** the writer of the later profile change, other filesystem
+  failure modes, and separate-PC timing. The splash retry and a distinct
+  adoption-cleanup failure require their own live regressions.
+- **Archive:** `<archive>/guard-burst-20261129T215233/` and
+  `<archive>/guard-filesystem-20261129T215659/`,
+  `<archive>/guard-filesystem-20261129T220116/` (including recovery).
+
+## Host-save adoption cleanup failure (2026-11-29, one PC, two games, LAN)
+
+- **Question:** does the guest reject a host save when removing old sandbox
+  contents fails during adoption?
+- **Build:** protocol v15, ASI SHA-256
+  `fa291d30913d9e7b5bc16182f2d9ec36d13d05aa3a905ffba0cd3748db865336`
+  (the activation fix, before the adoption fix).
+- **Setup:** a disposable guest joined from the title. After the sandbox
+  activated but before the host's transfer finished, the lab created a nested
+  read-only sentinel and confirmed it could not delete the sentinel.
+- **Result:** FAIL. The sentinel survived, yet the guest logged that all 11
+  host save files were adopted and started loading them. The runner requested
+  session leave while loading; the guest entered gameplay before cleanup
+  verified the title, so the runner correctly retained it.
+- **Recovery:** the guest remained sandboxed. It was later returned to the
+  title and quit through the verified native confirmation; its full save
+  tree matched the pre-join baseline, the base save tree matched, and the
+  stopped clone was destroyed. The recovery evidence is archived separately
+  from the original FAIL.
+- **Derived:** ignoring cleanup errors allowed an incomplete sandbox
+  replacement to be reported as a successful adoption. The fix must keep the
+  real folder hidden on failure without calling the host bundle adopted, and
+  must end the failed session instead of loading it.
+- **Unknown:** other write or close failures, Steam and two-PC behavior. The
+  fixed title-join and hot-join paths are being verified separately.
+- **Archive:** `<archive>/guard-adopt-filesystem-20261129T220955/`.
+
+## Failed host-save adoption and covered warning (2026-11-29, one PC, two games, LAN)
+
+- **Build:** working tree after `1724a35`, protocol v15, ASI SHA-256
+  `de3ebe90929bf65abd416035a5e8ee9c997bdb8a6e74383b5029ffbf56c0877c`.
+- **Setup and steps:** disposable clones; the guest joined from its title.
+  A read-only sandbox sentinel resisted deletion during host-save adoption.
+- **Result:** FAIL. The filesystem failure was reported, the host save was
+  not installed, the guard reported hiding the real save folder, and the
+  session ended. The warning widget reported visible, but its screenshot
+  showed `PRESS ANY KEY`, not the warning.
+- **Observed:** the guest's save tree matched its pre-join baseline through
+  the failed transfer, the host saw the guest leave, and the guest continued
+  its own save without the sandbox. Both games exited through their verified
+  native menus; both clones were destroyed and the base save tree matched.
+- **Derived:** the sampled cleanup error now blocks adoption and preserves the
+  guest files at the measured checks. The widget's reported visibility is
+  insufficient evidence that the player can read its warning.
+- **Unknown:** why the splash covered the warning, whether it clears without
+  input, other filesystem errors, Steam and separate-PC behavior.
+- **Archive:** `<archive>/guard-adopt-filesystem-20261129T222052/`.
+
+## Repeated covered-warning checks (2026-11-29, one PC, two games, LAN)
+
+- **Build and setup:** the same ASI and disposable title-join setup as the
+  preceding test. A screenshot taken before joining showed the normal title
+  menu.
+- **Result:** FAIL. The adoption failure, session leave and measured guest
+  save preservation passed, but three screenshot checks could not read the
+  warning: two showed `PRESS ANY KEY`, and the third, after a non-confirming
+  navigation input, was black. The warning widget itself still reported
+  visible.
+- **Cleanup:** the guest continued its own save without the guard, both
+  games exited through verified native menus, both clones were destroyed and
+  the base save tree matched. Archive:
+  `<archive>/guard-adopt-filesystem-20261129T223131/`.
+- **Unknown:** the layer or ancestor hiding the warning and whether the same
+  failure occurs on native Windows or two PCs.
+
+## Title warning ancestry probe (2026-11-29, one PC, two games, LAN)
+
+- **Build:** protocol v15, ASI SHA-256
+  `98d07cbe5744085fb0b0095e2e44c932f5f851f13f39e4d575dd80b18fbc22ef`.
+- **Result:** FAIL. The adoption failure, guest save checks and native-menu
+  cleanup passed, but all three warning screenshot checks still failed.
+  The diagnostic placed the warning under `Menu_Layout`; its root canvas
+  also contained the visible `Start_Screen` border and splash logo.
+- **Derived:** attaching the warning inside `Menu_Layout` does not put it
+  above the sibling splash. The next build attaches the title status panel
+  to the root canvas at a higher Z order; that placement needs a live
+  screenshot check.
+- **Cleanup:** both games exited through verified native menus, both clones
+  were destroyed and the base save tree matched. Archive:
+  `<archive>/guard-adopt-filesystem-20261129T224506/`.
+
+## Root-canvas warning placement (2026-11-29, one PC, two games, LAN)
+
+- **Build:** protocol v15, ASI SHA-256
+  `6f14d65164326136c9c88e60a9bac3cc179c9c66a4a6629723a91ab48bdf5456`.
+- **Result:** FAIL. The first screenshot showed the warning on the normal
+  title menu, but the later screenshot showed its text overlapping the
+  splash logo and `PRESS ANY KEY`; OCR could not verify it. A screenshot
+  after a navigation input was black. The failed adoption and guest save
+  checks passed.
+- **Derived:** moving the panel above the splash made it render, but its
+  position overlaps native splash content. The next build moves it below the
+  splash; that placement still needs visual verification.
+- **Cleanup:** both games exited through verified native menus, both clones
+  were destroyed and the base save tree matched. Archive:
+  `<archive>/guard-adopt-filesystem-20261129T225446/`.
+
+## Visible title warning after adoption failure (2026-11-29, one PC, two games, LAN)
+
+- **Build:** protocol v15, ASI SHA-256
+  `f5fcd877c894a1d8723e290f1fb82648d069139c18e5972b3b1d10b2607e1d3d`.
+- **Setup:** the disposable guest joined from the title; a read-only sandbox
+  sentinel prevented host-save cleanup.
+- **Result:** PASS, 21 of 21 checks. The host save was not installed, the
+  guest left the session, and its own save tree matched the pre-join baseline.
+  The guest continued its own save without the guard.
+- **Observed:** screenshots and OCR showed `CO-OP JOIN BLOCKED` and `Host
+  save failed` below the splash, both immediately and ten seconds later,
+  without overlapping the logo. Both games exited through verified native
+  menus, both clones were destroyed, and the base save tree matched.
+- **Derived:** the sampled title-join cleanup failure now visibly explains
+  why the join was blocked while preserving the measured guest saves.
+- **Unknown:** in-game adoption failure, a successful join with the changed
+  guard, other filesystem errors, Steam and separate-PC behavior.
+- **Archive:** `<archive>/guard-adopt-filesystem-20261129T230441/`.
+
+## Concurrent writes during host-save adoption (2026-11-29, one PC, Wine)
+
+- **Setup:** a standalone Windows test in a disposable Wine prefix, without
+  the game or real saves. Eight threads attempted guest-save writes through
+  the actual import hooks while a synthetic 64 MiB host save was adopted.
+  The test requires the writes to start while adoption is still in progress.
+- **Baseline:** the guard at `1724a35` reported successful adoption, but the
+  adopted bytes differed from the host fixture after 37 overlapping attempts
+  and 507 successful writes. The guest fixture remained unchanged.
+- **Fix:** file operations and sandbox state transitions now synchronize
+  across both mapping and opening. Three runs of
+  `make test-save-guard-build`'s regression passed: each observed eight
+  overlapping attempts, the entire adopted fixture remained unchanged, a
+  guest write after the simulated load reached the sandbox, and the original
+  guest fixture remained unchanged.
+- **Limits:** this is a synthetic Wine regression, not evidence of an actual
+  game race or a two-PC test. The changed guard still needs the paired normal
+  join and failure-path scenarios.
+
+## Refused sandbox deletion (2026-11-29, one PC, Wine)
+
+- **Setup:** the same standalone guard test made a synthetic sandbox file
+  read-only, then requested its deletion through the hooked guest path.
+- **Baseline:** the guard at `1724a35` reported success even though the file
+  remained. After making it writable again, a retry removed it.
+- **Fix:** a refused deletion now returns the filesystem error instead of
+  marking the name deleted. Three synthetic Wine runs returned access denied,
+  kept the file present and removed it successfully on retry. The adoption
+  concurrency checks also passed in all three runs.
+- **Limits:** no game or real save was used; native Windows and paired-game
+  behavior remain unverified.
+
+## Hot-join adoption failure (2026-11-29, one PC, two games, LAN)
+
+- **Build:** protocol v15, ASI SHA-256
+  `f5fcd877c894a1d8723e290f1fb82648d069139c18e5972b3b1d10b2607e1d3d`.
+- **Setup:** the guest started its own save, then hot-joined a host. A
+  read-only sentinel prevented cleanup during host-save adoption.
+- **Observed:** the host bundle was rejected, the guest disconnected, its
+  guard remained active, the in-game failure notice was visible, and the
+  guest's measured saves matched their pre-join hashes. Native return to
+  title instead displayed `LOAD FAILED / Unable to load game`; the guest never
+  reached a verified title or released the guard. The host exited normally.
+  Final guest and base-save checks were skipped, and the guest clone was
+  retained running.
+- **Investigation:** a read-only save probe reported the guest's `mainmenu.sav`
+  absent or corrupt while the failed sandbox was exclusive. Copying that
+  file and missing save fixtures from the disposable clone's own saves into
+  its sandbox made the probe report `mainmenu.sav` present and not corrupt,
+  but did not clear the dialog. The original clone saves were not modified.
+  Blocking fallback to the guest's own files is a plausible contributor; the
+  engine's exact load sequence is not established.
+- **Candidate and synthetic regression:** a failed adoption now switches to
+  a fresh sandbox, permitting reads of the guest's own files while all writes
+  remain redirected. Partial host files stay quarantined; if recovery cannot
+  be prepared, hooked `SaveGames` access is denied. A standalone Wine test
+  failed before the change and passed afterwards for cleanup failure, partial
+  host-file writes, unavailable recovery, protected guest writes, and
+  release/re-enable. This is not an in-game validation of the candidate.
+- **Unknown:** whether the candidate restores the native hot-join transition,
+  and whether other filesystem errors, native Windows, Steam or two PCs
+  behave the same way.
+- **Archive:** `<archive>/guard-adopt-hotjoin-20261129T231426/`.
+
+## Recovery sandbox and guarded splash (2026-11-29, one PC, one game, fake host)
+
+- **Build:** protocol v15, ASI SHA-256
+  `147c8b484477b169073f48ecaa8c7a49b6b7d7a7d5eea88d84e9fbcb779763c9`.
+- **Setup:** a disposable guest hot-joined a fake host serving a copy of that
+  guest's saves. A read-only sandbox sentinel forced adoption cleanup to fail.
+- **Result:** FAIL: 12 checks passed, two failed and three were skipped.
+  The run did not test continuing the guest's save.
+- **Observed:** the host bundle was rejected, the recovery sandbox activated,
+  the guest disconnected with the guard still active, the in-game failure
+  notice was visible, and the guest's 48 save-tree files matched their
+  pre-join hashes. The game reached the title splash instead of the earlier
+  load-failure dialog. The runner waited for sandbox release before revealing
+  the menu; during cleanup, a non-confirming input revealed the menu and the
+  guard released. The runner sent confirmation at the visible native quit
+  dialog and the game stopped, but no `process: exiting` log was recorded, so
+  it could not verify the exit and retained the clone.
+- **Follow-up:** independent hashes after the process stopped matched all 48
+  guest files and all 26 base files against their recorded baselines. These
+  checks do not change the failed scenario verdict.
+- **Derived:** the runner's ordering prevented its recovery check from
+  reaching the title menu. It now reveals the guarded splash before waiting
+  for release; this change still needs a live run.
+- **Unknown:** why the exit log was absent, whether the guest can resume its
+  own save after the corrected sequence, and whether the recovery works with
+  a real host, Steam, native Windows or two PCs.
+- **Archive:** `<archive>/guard-adopt-solo-20261129T234525/`.
+
+## Recovery after a guarded splash (2026-11-29, one PC, one game, fake host)
+
+- **Build:** protocol v15, ASI SHA-256
+  `147c8b484477b169073f48ecaa8c7a49b6b7d7a7d5eea88d84e9fbcb779763c9`.
+- **Setup:** the same forced adoption-cleanup failure and fake host serving a
+  copy of the disposable guest's own save, in a fresh lab root.
+- **Result:** FAIL: 20 checks passed and one failed. The guest reached the
+  title, released the guard, and its 48 save-tree files matched the pre-join
+  baseline before continuing. After Continue, the immediate snapshot had a
+  black screen and `kind=steam` because automatic hosting was attempted; the
+  runner required `kind=none` and failed its solo-gameplay check. During
+  cleanup, a later snapshot showed the screen clear, guard off, and story hash
+  `0cb9fb73`. The normal exit log was recorded, the clone was destroyed, and
+  all 26 base files matched.
+- **Derived:** the old oracle did not wait for the load to settle and
+  incorrectly rejected an empty automatically hosted lobby. The scenario now
+  waits for unguarded, disconnected, non-guest gameplay with no black screen
+  or pending save load, and compares all four original story fields.
+- **Unknown:** this run did not validate the corrected oracle or recovery from
+  a different host's save, and it does not establish Steam or two-PC behavior.
+- **Archive:** `<archive>/guard-adopt-solo-20261129T235550/`.
+
+## Failed resync after an adopted save (2026-11-30, synthetic Wine)
+
+- **Setup:** a disposable Wine regression adopted a synthetic host save,
+  released its load pins, then sent three bad digests through the real save
+  transfer code. A second case made the recovery directory unavailable.
+- **Baseline:** both cases failed: the host save remained visible and the
+  guard still reported it as adopted after the transfer was rejected.
+- **Fix:** transfer failures now quarantine an earlier adopted host sandbox
+  before returning to the title. The updated regression passed for readable
+  guest files with protected writes, and for access denied when recovery
+  cannot be prepared; the original guest fixture remained unchanged.
+- **Limits:** synthetic Wine only. A failed in-game resync, native Windows,
+  Steam and two PCs have not tested this transition.
+
+## Recovery probe with missing OCR data (2026-11-30, one PC, one game, fake host)
+
+- **Build:** protocol v15, ASI SHA-256
+  `6face82078527b654dc3827e803181cf715ba2e2b4cd70ca7c6ff1d0412905bb`.
+- **Setup:** the corrected solo oracle and a fresh disposable guest; a fake
+  host served a copy of that guest's own save, and a read-only sentinel
+  forced host-save adoption to fail.
+- **Result:** FAIL: 12 checks passed, three failed and four were skipped.
+  The bundle was rejected, recovery activated, and the guest's 48 files
+  matched their guarded baseline. The new lab-tools directory lacked English
+  OCR data; the scenario could not verify the warning or continue to its
+  solo-gameplay check. Cleanup could not verify exit, so it retained the game.
+- **Follow-up:** with the existing English OCR data configured explicitly,
+  the retained game exited through a verified native menu. All 48 guest files
+  and 26 base files matched their recorded hashes, and the clone was destroyed.
+  This later cleanup does not change the scenario's failed verdict.
+- **Unknown:** the corrected solo oracle, a different host's save, Steam,
+  native Windows and two-PC behavior.
+- **Archive:** `<archive>/guard-adopt-solo-20261130T000837/`.
+
+## Save handles opened before joining (2026-11-30, synthetic Wine)
+
+- **Setup:** a disposable Windows regression opened a synthetic real-save
+  file before activating the guard. No game or real save was used.
+- **Baseline:** a `WriteFile` call through the old handle changed the real
+  fixture, and a file-information call could truncate it. After adding hooks
+  for those operations, a further regression showed that both ANSI and wide
+  `CreateFileMapping` calls could still create writable mappings from it.
+- **Fix:** while guarded, the executable's hooked `WriteFile`,
+  `SetFileInformationByHandle`, and `CreateFileMappingA/W` deny handles
+  resolving to real saves; unresolvable disk handles also fail closed. The
+  regression now passes for both mapping APIs, writes and truncation. It also
+  maps and modifies a sandbox file, maps unrelated and anonymous files, and
+  confirms the original fixture is unchanged.
+- **Remaining gap:** a separate synthetic test mapped a writable view before
+  installing and activating the guard. Writing through that view still
+  changed the original fixture. In Wine, opening the same file with
+  read-only sharing failed while the writable view remained, even after its
+  file and mapping handles were closed; this is a possible lead, not a fix.
+- **Limits:** already-pending writes and calls outside the patched executable
+  imports are also unproven. The game behavior, native Windows, Steam and two
+  PCs are unverified; keep backups.
+
+## Failed hot-join recovery with OCR (2026-11-30, one PC, one game, fake host)
+
+- **Build:** protocol v15, ASI SHA-256
+  `1069248cfb52893d8452162466c91cf9c230ac915f3ca2fc796ad1cdb58c51b8`.
+- **Setup:** a fresh isolated game hot-joined a fake host serving a copy of
+  its own save. A read-only sandbox sentinel forced adoption cleanup to fail;
+  English OCR was configured and verified before the run.
+- **Result:** PASS, 23 of 23 checks. The guest rejected the bundle, kept the
+  guard active, displayed the failure notice, and returned to the title.
+  Its 48 guarded files matched before solo play; after Continue, the four
+  recorded story-identity fields matched the original solo state.
+- **Cleanup:** the game exited through a verified native menu, the clone was
+  destroyed, and the 26 base files matched. Changes after solo play were not
+  compared with the earlier guest baseline.
+- **Unknown:** a successful adoption with these hooks, a different host's
+  save, paired-game recovery, native Windows, Steam and two PCs. This does
+  not close the pre-existing mapped-view safety gap.
+- **Archive:** `<archive>/guard-adopt-solo-20261130T002145/`.

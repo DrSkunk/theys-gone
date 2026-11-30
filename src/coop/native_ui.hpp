@@ -32,6 +32,8 @@ session::Page CurrentPage();
 bool MenuOpen();
 // The title menu's main page is showing (no world is in play).
 bool TitleMenuShown();
+// Whether the warning widget reports visible; this does not detect an overlay covering it.
+bool TitleWarningWidgetVisible();
 // A host save was adopted: an already built title menu gets the game's CONTINUE / LOAD GAME rows back.
 void TitleSavesChanged();
 // While held, the title menu ignores every row but CO-OP (a former guest's sandbox is about to release).

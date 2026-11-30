@@ -683,8 +683,9 @@ and the story-divergence test does not establish complete campaign co-op.
   commands (see [DEVELOPMENT.md](DEVELOPMENT.md#debug-tools)).
 - The guest save sandbox (the host's `HostSave=1`) redirects supported
   game-executable file operations when active. If the hook or activation
-  fails, the guest leaves the session (*Join blocked*); the sandbox covers
-  only the game's own save files. Host saves are checked with
+  fails, the guest leaves the session (*Join blocked*). Pre-existing mapped
+  views, pending writes and other modules' file operations may bypass it;
+  back up saves. Host saves are checked with
   SHA-256 and strict file-name rules before adoption; see
   [DEVELOPMENT.md](DEVELOPMENT.md#guest-save-sandbox-hostsave).
 

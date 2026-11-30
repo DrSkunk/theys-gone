@@ -97,6 +97,8 @@ bool g_udpOpen = false;
 session::Kind g_kind = session::Kind::None;
 session::EventLog g_events;
 session::LanDirectory g_lan;
+bool g_sandboxJoinWarning = false;
+bool g_saveTransferJoinWarning = false;
 uint64_t g_notified = 0;
 double g_notifyRetryAt = 0;
 double g_tickNow = 0;
@@ -351,6 +353,7 @@ void DestroyGear();
 void ReceiveDamage(const StatePacket& packet);
 void ReceiveEnemyHit(const char* data, int len, double now);
 void ReceivePartnerStrike(const char* data, int len);
+bool UpdateGuestSaveProtection(bool hostSave);
 bool IsPartnerProxy(UObject* pawn);
 bool CrowdProbe();
 bool ClassIsA(UObject* cls, UObject* base);
@@ -1585,6 +1588,10 @@ void ReceiveRemote(double now) {
         }
         bool reconnect = now - g_lastRecv > kPeerTimeout || p.session != g_peer.session;
         if (!reconnect && !NewerSequence(p.seq, g_lastRemoteSeq)) continue;
+        if (IsGuest() && !UpdateGuestSaveProtection(HostOptions(p.flags).hostSave)) {
+            Log("save guard: refused unprotected host state before processing other packets");
+            return;
+        }
         if (reconnect) {
             ++g_consent;
             g_motion.Clear();
@@ -2708,7 +2715,8 @@ void UpdateDebugTools(double now) {
             wchar_t arg[128]{};
             GetPrivateProfileStringW(L"Debug", L"Arg", L"", arg, 128, path.c_str());
             success = command == DebugCommand::spawnHorde ? research::SpawnHorde(g_pawn, Narrow(std::wstring(arg)), summary)
-                                                          : research::WakeHorde(g_pawn, Narrow(std::wstring(arg)), now, summary);
+                                                          : research::WakeHorde(g_pawn, Narrow(std::wstring(arg)), now,
+                                                                                TraceWorld, summary);
         }
         Log("research: %s: %s", text.c_str(), summary.c_str());
         if (!success) DebugError(summary.c_str());
@@ -6368,6 +6376,7 @@ void HostSteamSession() {
 
 void JoinSteamSession(uint64_t lobby) {
     if (!g_steam.Available() || g_steam.Busy() || !lobby) return;
+    g_sandboxJoinWarning = g_saveTransferJoinWarning = false;
     LeaveSession();
     g_steam.Join(lobby);
     g_kind = session::Kind::Steam;
@@ -6388,6 +6397,7 @@ void HostLanSession() {
 
 void JoinLanSession(const session::LanHost& host) {
     if (!g_udpOpen) return;
+    g_sandboxJoinWarning = g_saveTransferJoinWarning = false;
     LeaveSession();
     g_udp.Connect(host.address, host.port);
     g_kind = session::Kind::LanJoin;
@@ -6400,6 +6410,7 @@ void SyncSessionKind() {
     bool steamActive = g_steam.InLobby() || g_steam.Joining();
     if (steamActive && g_kind != session::Kind::Steam) {
         Log("network: switching to the Steam lobby");
+        g_sandboxJoinWarning = g_saveTransferJoinWarning = false;
         if (g_kind != session::Kind::None) ResetPartner();
         g_udp.SetIdle();
         g_kind = session::Kind::Steam;
@@ -6416,11 +6427,11 @@ std::string g_guestHost;       // the host's name, kept for the message when the
 // Ends this guest's session with one message saying what happened and what comes next. On a borrowed
 // (sandboxed) host save nothing the guest does is kept, so gameplay returns to the main menu shortly after.
 void EndGuestSession(session::GuestEnd end, double now) {
-    bool keep = g_cfg.autoLan && end != session::GuestEnd::Left; // Transport=udp keeps waiting for its host
+    bool keep = g_cfg.autoLan && end != session::GuestEnd::Left && end != session::GuestEnd::SaveFailed;
     g_announcedPartner.clear(); // this message replaces "X disconnected"
     if (!keep) LeaveSession();
     bool sandboxed = SaveGuardActive(), inGame = IsLive(g_pawn);
-    static const char* const kNames[] = {"none", "left", "host ended", "host gone", "host unreachable"};
+    static const char* const kNames[] = {"none", "left", "host ended", "host gone", "host unreachable", "save failed"};
     Log("session: guest session ended (%s, host %s, sandbox %d, in game %d)", kNames[static_cast<int>(end)],
         g_guestHost.empty() ? "?" : g_guestHost.c_str(), sandboxed, inGame);
     g_events.Add(session::GuestEndText(end, g_guestHost, sandboxed, inGame));
@@ -6553,6 +6564,12 @@ session::View SessionView(double now) {
     if (auto transfer = SaveTransferStatus(TransferContext(now)); !transfer.empty()) notes.push_back(transfer);
     if (!g_settingsError.empty()) notes.push_back(g_settingsError);
     for (const auto& note : notes) view.notice += (view.notice.empty() ? "" : " / ") + note;
+    if (g_sandboxJoinWarning)
+        view.titleWarning = "CO-OP JOIN BLOCKED\nSave sandbox failed. Join cancelled to protect your saves.\n"
+                            "See TheysGone.log for details.";
+    else if (g_saveTransferJoinWarning)
+        view.titleWarning = "CO-OP JOIN BLOCKED\nHost save failed. Join cancelled to protect your saves.\n"
+                            "See TheysGone.log for details.";
     return view;
 }
 
@@ -6630,29 +6647,32 @@ uint64_t g_logged = 0;
 
 // A guest whose save sandbox cannot start leaves the session: staying would write the shared session's
 // progress into its real saves. Once active, the sandbox lasts until the player is back on the title menu.
-void UpdateGuestSaveProtection() {
+bool UpdateGuestSaveProtection(bool hostSave) {
     static bool wasGuest = false;
     bool guest = IsGuest();
-    // Until the host's first packet arrives nothing is shared yet, so the decision waits for its options.
-    bool hostSave = HostOptionsKnown() && Options().hostSave;
-    if (hostSave && !SaveGuardActive() && !g_cfg.debugFailSaveGuard) SaveGuardEnable();
+    bool inGame = IsLive(g_pawn);
+    g_sandboxJoinWarning = session::NextJoinWarning(g_sandboxJoinWarning, guest && !wasGuest, inGame, false);
+    g_saveTransferJoinWarning = session::NextJoinWarning(g_saveTransferJoinWarning, guest && !wasGuest, inGame, false);
+    if (guest && hostSave && !SaveGuardActive() && !g_cfg.debugFailSaveGuard) SaveGuardEnable();
     if (savepolicy::GuestMustLeaveUnprotected(hostSave, guest, SaveGuardActive())) {
         Log("save guard: sandbox unavailable; leaving the session so your real saves are not written");
+        g_sandboxJoinWarning = session::NextJoinWarning(g_sandboxJoinWarning, false, inGame, true);
         LeaveSession();
         g_events.Add("Join blocked: save sandbox failed");
-        ui::Notify("Theys Gone", "Join blocked: the save sandbox failed, so your saves would not be protected. "
-                                 "See TheysGone.log, or ask the host to set HostSave=0 for separate saves.");
+        if (inGame)
+            ui::Notify("Theys Gone", "Join blocked: the save sandbox failed, so your saves would not be protected. "
+                                     "See TheysGone.log, or ask the host to set HostSave=0 for separate saves.");
         wasGuest = false;
-        return;
+        return false;
     }
     // EndGuestSession tells the player; this only records it.
     if (wasGuest && !guest && SaveGuardActive())
         Log("save guard: left the session; the sandbox stays active until the title menu");
     wasGuest = guest;
+    return true;
 }
 
-// Releases the sandbox once a former guest has been on the title menu, outside every session, for a few
-// seconds: no world is loaded there, so the host's progress can no longer reach the player's saves.
+// Releases the sandbox after a former guest has spent a few seconds on the title menu outside a session.
 void UpdateSaveGuardRelease(double now) {
     static double titleSince = -1;
     bool idle = SaveGuardActive() && g_kind == session::Kind::None && !g_steam.InLobby() && !g_steam.Joining() &&
@@ -7199,6 +7219,7 @@ bool WriteSnapshot() {
         "\"save\":{\"guard\":%s,\"adopted\":%s,\"pinned\":%s,\"loading\":%s,\"verifying\":%s},"
         "\"enemies\":{\"sources\":%zu,\"replicas\":%zu},\"vehicles\":%zu,"
         "\"avatar\":{\"live\":%s,\"hidden\":%s,\"light\":%d},\"separated\":%s,\"moving\":%s,\"settingsError\":%s,"
+        "\"titleMenu\":%s,\"titleWarningActive\":%s,\"titleWarningWidget\":%s,"
         "\"flashlight\":{\"on\":%d,\"object\":%s},\"yaw\":{\"actor\":%.1f,\"mesh\":%.1f},"
         "\"regroup\":{\"pending\":%s,\"travelling\":%s,\"follows\":%d,\"bike\":%.1f},"
         "\"world\":{\"valid\":%s,\"time\":%.3f,\"weather\":%u}}\n",
@@ -7214,6 +7235,9 @@ bool WriteSnapshot() {
         g_loadVerificationPending ? "true" : "false", g_enemySources.size(), g_enemyReplicas.size(),
         g_vehicleSources.size(), IsLive(g_avatar.actor) ? "true" : "false", g_avatar.hidden ? "true" : "false",
         avatarLight, g_separated ? "true" : "false", g_move.active ? "true" : "false", JsonText(g_settingsError).c_str(),
+        ui::TitleMenuShown() ? "true" : "false",
+        (g_sandboxJoinWarning || g_saveTransferJoinWarning) ? "true" : "false",
+        ui::TitleWarningWidgetVisible() ? "true" : "false",
         flashlight,
         JsonText(flashlightObject).c_str(), actorYaw, meshYaw, g_regroup.Pending() ? "true" : "false",
         g_regroupState.travelling ? "true" : "false", g_regroupState.follows, bikeDistance, worldValid ? "true" : "false", world.timeOfDay,
@@ -7711,7 +7735,7 @@ void Tick(bool hudFrame) {
         if (down && !held) DiscoverMenus();
         held = down;
     }
-    UpdateGuestSaveProtection();
+    UpdateGuestSaveProtection(HostOptionsKnown() && Options().hostSave);
     if (g_saveLoading && wall - g_loadStartedAt >= 60.0) {
         bool adoptedLoad = g_loadAfterAdopt;
         g_saveLoading = g_loadAfterAdopt = false;
@@ -7721,6 +7745,11 @@ void Tick(bool hudFrame) {
     }
     SaveTransferConfigure(g_cfg.hostSave, HostOptionsKnown() && Options().hostSave);
     SaveTransferTick(TransferContext(now));
+    if (IsGuest() && SaveTransferFailed()) {
+        g_saveTransferJoinWarning = session::NextJoinWarning(g_saveTransferJoinWarning, false, IsLive(g_pawn), true);
+        SaveTransferGuestReset();
+        EndGuestSession(session::GuestEnd::SaveFailed, now);
+    }
     static bool adopted = false;
     if (bool nowAdopted = SaveGuardAdopted(); nowAdopted != adopted) {
         adopted = nowAdopted;

@@ -14,9 +14,10 @@ the host progress. Host and join sessions through Steam or your local network.
 > This is **not** full campaign co-op. Each player still runs their own copy of
 > the game. The joining player starts from the host's save and is resynced when
 > the host's story moves on, but missions, inventory and loot are not mirrored
-> live. Back up saves: the guest's save sandbox protects them, but only covers
-> the game's own save files. LAN UDP is unauthenticated; use it only on a
-> trusted network.
+> live. Back up saves: the experimental guest sandbox only hooks some
+> game-executable file operations; pre-existing mapped views and pending
+> writes may bypass it. LAN UDP is unauthenticated; use it only on a trusted
+> network.
 
 ## Features and limitations
 
@@ -134,8 +135,12 @@ When a session ends, the guest gets one message saying why: the host ended
 it, the host stopped responding (15 s without traffic), the host could not be
 reached (20 s after joining), or the guest left. A guest on the host's save
 then returns to the main menu after 10 s, because nothing done on that copy is
-kept. A few seconds later the menu offers your own save again; until then
-CONTINUE and LOAD GAME wait. You can join again from your own game later.
+kept. A few seconds later the menu should offer your own save again; until then
+CONTINUE and LOAD GAME wait. Recovery with different host and guest saves was
+exercised on one PC over LAN: the guest's guarded files stayed unchanged and
+its prior story progress returned. Other save contents and separate-PC
+recovery still need testing. Back up saves before playing. You can join again
+from your own game later.
 
 ### LAN
 
@@ -187,7 +192,7 @@ This is the host's choice; the joining player follows it automatically:
 1. The host loads their game. A snapshot of their saves is sent to the guest.
 2. The joining player connects from the title or pause menu. If the save
    guard starts successfully, guest save writes go to a throw-away sandbox
-   (`TheysGone-guest-saves`), reset when first activated in that game run.
+   (`TheysGone-guest-saves`), reset each time it is activated.
 3. The host's save is downloaded (a few seconds for about 7 MB on a LAN) and
    loaded. If the joining player is already in the game, it reloads in place.
    They spawn next to the host.
@@ -201,7 +206,11 @@ This is the host's choice; the joining player follows it automatically:
 > and sees *Join blocked: the save sandbox failed*; their real saves are not
 > used for co-op. This has passed one lab test on a single PC; keep backing up
 > saves and check `TheysGone.log` for
-> `save guard: guest save sandbox active` after joining.
+> `save guard: guest save sandbox active` after joining. If the host's save
+> fails verification or installation, the join is cancelled; an in-game guest
+> attempts to return to the title with its sandbox active until it is safe to
+> release. One fake-host lab test recovered the guest's own save; recovery
+> with a different host's save, Steam and two PCs is unverified.
 
 With the sandbox active, guest progress is disposable, including after the
 host leaves, until the guest is back on the main menu. To play on separate saves

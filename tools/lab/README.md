@@ -42,9 +42,16 @@ where clones will be made.
 ## Requirements
 
 gamescope 3.16 or newer, `gamescopectl`, `xdotool`, `bwrap`, systemd user
-services, Steam with Proton Experimental and Steam Linux Runtime 4
+services, `flock`, Steam with Proton Experimental and Steam Linux Runtime 4
 (`THEYS_GONE_STEAM`, `THEYS_GONE_PROTON` and `THEYS_GONE_RUNTIME` override
-their paths). Two instances at 1280×720 used about 4.6 GB of video memory.
+their paths). Automated scenario cleanup and screenshot text checks also
+require Tesseract with English `eng.traineddata` and ImageMagick (`magick` or
+`convert`). If the system Tesseract data is unavailable, put
+`eng.traineddata` in `~/TheysGone-lab-tools/tessdata/` on the lab PC.
+Two instances at 1280×720 used about 4.6 GB of video memory.
+
+`labctl.py sync` and `run` refuse to replace the lab tools while a scenario is
+active; deployments and scenario starts are serialized with a lock.
 
 ## Paired session
 
@@ -61,47 +68,78 @@ $L start guest --steam-home "$S"
 $L enter host && $L enter guest         # splash, Continue, wait for gameplay
 $L debug host status                    # any tools/debug_control.py command
 $L shot guest /tmp/guest.png
+# Quit both games through their own menus before cleanup.
 $L stop guest; $L stop host; $L destroy guest; $L destroy host
 ```
 
-`enter` waits for the world to load, presses Enter until the title menu
-offers Continue, then waits until the player has health. With `HostSave=1`
-the guest then downloads the host's save and reloads into it. Both `enter`
-and `debug` require `DebugTools=1` in the disposable instance.
+`enter` uses Down to dismiss the splash without confirming a menu row,
+invokes Continue when it is available, then waits until the player has health.
+With `HostSave=1` the guest then downloads the host's save and reloads into
+it. Both `enter` and `debug` require `DebugTools=1` in the disposable instance.
 
 The game polls held keys, so use `hold` for game controls (`$L hold host e`
-mounts the bike, `$L hold guest F9` boards the partner's); `key` taps keys
-for menus.
+mounts the bike, `$L hold guest F9` boards the partner's). If a menu misses
+a tap, use a short hold (`$L hold guest Down 0.6`) and verify the selection
+with `debug guest ui-probe` before confirming it.
+
+`stop` refuses to signal a running game. Once the game has exited, it can
+stop leftover gamescope or sandbox helpers; `destroy` also refuses a running
+or uncheckable instance. Service names are shared across lab roots, so `stop`
+also refuses a service belonging to a different clone. A pre-existing clone
+is never removed automatically by a new scenario.
 
 ## Scenarios
 
 `scenario.py` (on the lab PC) or `labctl.py` (from the development
-machine, over SSH) runs a whole paired session and scores it PASS/FAIL from
-each game's `snapshot` JSON. Each run archives both logs, snapshots,
-screenshots and `results.json`, and checks that the base copy's saves are
-unchanged.
+machine, over SSH) runs scripted scenarios and scores them PASS/FAIL from
+each game's `snapshot` JSON and screenshots. Most use two games; the
+single-game fake-host scenarios are identified below. Each run archives logs,
+snapshots, screenshots, save hash baselines and `results.json`. Cleanup leaves
+the session, returns to the title, verifies the Quit to Desktop row and
+confirmation, and quits through the game menu. Save hashes are checked after
+the games exit. If exit or cleanup cannot be verified, the run cannot pass and
+the affected clone is retained for inspection.
+
+Title-join scenarios first reach the title without joining, wait for their own
+startup writes to settle, and record a save baseline before joining over LAN.
+Other scenarios start the guest in its own game and baseline its settled saves
+before joining. These scenarios do not test automatic joining at launch. Lab
+instances default to `Visibility=private`, so an automatically created Steam
+lobby is not friends-visible; explicit scenario or `--config` values can
+override this.
 
 ```sh
 make build
 tools/lab/labctl.py run coop            # sync, upload package/TheysGone.asi, start
-tools/lab/labctl.py wait && tools/lab/labctl.py fetch
+tools/lab/labctl.py wait                # exits nonzero for FAIL or INCOMPLETE
+tools/lab/labctl.py fetch               # retrieve the archive even after a failure
 ```
 
 | Scenario | What it scores |
 |---|---|
-| `pair` | Both games reach gameplay, the guest joins the host's save |
-| `dropinout` | Join from the title, leave, own save again, hot rejoin, guest crash |
+| `pair` | The title CO-OP menu and normal status are visible, both games reach gameplay, and the guest joins the host's save |
+| `saveguard` | A forced sandbox failure blocks the join, shows a persistent title warning and leaves the guest's own saves unchanged |
+| `guard-burst` | A loopback fake host queues a first state and enemy strike together; a separate-save control proves the strike works, then a forced sandbox failure must block it |
+| `guard-filesystem` | A read-only sandbox directory must cause a real cleanup failure and block the shared-save join |
+| `guard-adopt-filesystem` | A title join must report an adoption cleanup failure and a protected recovery sandbox, show a warning and recover the guest's own save |
+| `guard-adopt-hotjoin` | The same failure during an in-game join must show a failure notice, disconnect, retain the guard until the title and recover the guest's own save |
+| `guard-adopt-solo` | The hot-join failure test with one disposable game and a fake host serving a copy of that game's saves; checks restored story identity, not a paired-game test |
+| `save-recovery` | A guest with different story progress hot-joins, leaves, and reloads its exact prior story progress |
+| `dropinout` | Join from the title, leave, own save again, hot rejoin; crash injection is SKIP |
 | `coop` | Flashlights, time, weather, enemies, 100–800 m apart, a guest checkpoint reload, teleports, story |
 | `story` | A guest joins a host further ahead, inside the host's next mission trigger; the host starts that mission |
 | `catchup` | The host completes a job in free roam and the guest reloads onto its new save beside it; the guest waits while the host plays PBC2 into PBC3 |
 | `midjoin` | A guest joins while the host plays PBC2: it gets the host's open-world save, runs no mission copy and stays beside the host into PBC3 |
 | `travel` | The host fast travels: a guest nearby travels along and lands beside it with its bike; a guest 450 m away stays and teleports instead |
 | `standin` | The host (god mode) spawns a pack, the guest steps into it and the host backs off 60 m in 30 m steps; swings at the guest's stand-in must reach the guest after the host has left |
-| `horde` | The host wakes 100+ natural crowd members; the guest must display them and must not take damage before horde replicas arrive; if crowd replication is missing, probe guest-local generation, manager spawn placement and component-transform persistence |
+| `horde` | The host wakes 100+ natural crowd members; the guest must display them and must not take damage before horde replicas arrive; if crowd replication is missing, probe guest-local generation, manager spawn at an isolated collision-traced point and component-transform persistence |
 | `sleep` | At Iron Mike's, the guest's bedroll moves both clocks to dusk, then the host's moves both past midnight to morning (`interact` debug command) |
 | `edges` / `edges-late` | The host alone walks out in four directions to find where the play area ends (base or later save) |
 
-`story`, `catchup`, `midjoin`, `travel`, `horde`, `sleep` and `edges-late` need a later save (`THEYS_GONE_LAB_LATE_SAVE`,
+The filesystem-failure scenarios need a lab user that cannot delete a file
+from a read-only directory; otherwise they report INCOMPLETE, not PASS.
+
+`save-recovery`, `story`, `catchup`, `midjoin`, `travel`, `horde`, `sleep` and `edges-late` need a later save (`THEYS_GONE_LAB_LATE_SAVE`,
 default `tools/saves/deck-missionstart-823.sav`, not committed). On the
 base save the prologue's play area ends about 1100 m east of the start;
 walking past it reloads the checkpoint.
@@ -123,8 +161,16 @@ logs faults as `fault: exception ... at <module>+<offset>` (see
 - The game still needs a Steam client per account; the sandboxed client does
   not expose itself to the mod's Steam transport, which is why paired lab
   sessions use `Transport=udp`.
-- The splash needs one key press per instance; `enter` sends it, and stops
-  if the title menu has no Continue rather than starting a new game.
+- The splash needs a key press per instance; `enter` uses Down rather than
+  confirming a menu row, and stops if Continue or a fresh gameplay status
+  cannot be verified.
+- Scenario cleanup never uses Enter to dismiss the splash. If the splash
+  covers an already active menu, it navigates only after verifying the native
+  Quit row and still requires the on-screen quit confirmation. Otherwise it
+  retains the clone rather than selecting Continue.
+- Scenario cleanup currently recognizes the English `QUIT TO DESKTOP` row and
+  confirmation. A missing OCR tool, another language or an unreadable dialog
+  leaves the game and clone running rather than guessing or killing the game.
 - Saves live under `Saved/<SteamID64>`. `start` copies the base copy's saves
   for the account that will run the instance, read from that client's
   `loginusers.vdf`.

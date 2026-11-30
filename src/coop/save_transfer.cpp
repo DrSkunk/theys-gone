@@ -309,7 +309,9 @@ void Fail(const std::string& reason) {
     g_guest.state = GuestState::failed;
     g_guest.error = reason;
     g_guest.receiver.Reset();
-    Log("save transfer: %s", reason.c_str());
+    std::string recoveryError;
+    if (!SaveGuardRecover(recoveryError)) g_guest.error += "; " + recoveryError;
+    Log("save transfer: %s", g_guest.error.c_str());
 }
 
 void Adopt() {
@@ -358,6 +360,8 @@ void SaveTransferGuestReset() { g_guest = Guest{}; }
 bool SaveTransferInProgress() {
     return g_guest.state == GuestState::requesting || g_guest.state == GuestState::receiving;
 }
+
+bool SaveTransferFailed() { return g_guest.state == GuestState::failed; }
 
 bool SaveTransferHandle(const char* data, int size, const SaveTransferContext& context) {
     Header header;

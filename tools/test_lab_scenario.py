@@ -1,11 +1,24 @@
+import argparse
 import importlib.util
+import json
+import os
+import socket
+import struct
+import subprocess
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("scenario", Path(__file__).parent / "lab" / "scenario.py")
 scenario = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scenario)
+labctl_spec = importlib.util.spec_from_file_location("labctl", Path(__file__).parent / "lab" / "labctl.py")
+labctl = importlib.util.module_from_spec(labctl_spec)
+labctl_spec.loader.exec_module(labctl)
 
 
 class VerdictTests(unittest.TestCase):
@@ -20,6 +33,14 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(checks.verdict(), "FAIL")
 
 
+class GuardBurstTests(unittest.TestCase):
+    def test_control_requires_actual_health_loss(self):
+        prefix = "enemies: partner enemy hit you for 10.0: health "
+        self.assertTrue(scenario.partner_strike_reduced_health(prefix + "120.0 -> 110.0"))
+        self.assertFalse(scenario.partner_strike_reduced_health(prefix + "120.0 -> 120.0"))
+        self.assertFalse(scenario.partner_strike_reduced_health("no strike was applied"))
+
+
 class CrowdTransformTests(unittest.TestCase):
     def test_reads_manager_spawn_position_and_component_match(self):
         log = (
@@ -27,6 +48,20 @@ class CrowdTransformTests(unittest.TestCase):
             "visible match 10 cm"
         )
         self.assertEqual(scenario.crowd_spawn_probe_readback(log), (32888, 4000.0, 25.0, 10.0))
+
+    def test_manager_placement_requires_a_new_mapped_handle_near_an_isolated_target(self):
+        self.assertTrue(scenario.crowd_spawn_placement((32888, 501.0, 500.0, 250.0)))
+        for readback in (
+            None,
+            (0x7fff, 4000.0, 0.0, 0.0),
+            (32888, 500.0, 0.0, 0.0),
+            (32888, 4000.0, -1.0, 0.0),
+            (32888, 4000.0, 501.0, 0.0),
+            (32888, 4000.0, 0.0, -1.0),
+            (32888, 4000.0, 0.0, 251.0),
+        ):
+            with self.subTest(readback=readback):
+                self.assertFalse(scenario.crowd_spawn_placement(readback))
 
     def test_reads_target_and_observed_component_position(self):
         log = (
@@ -56,17 +91,1077 @@ class SaveTreeTests(unittest.TestCase):
         self.assertEqual(scenario.tree_changes(before, {"a": "1", "b": "9", "d": "4"}), ["b", "c", "d"])
         self.assertEqual(scenario.tree_changes(before, dict(before)), [])
 
+    def test_checked_baselines_and_changes_remain_in_the_archive(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with mock.patch.object(scenario, "LAB", root):
+                lab = scenario.Lab(root / "archive", root / "mod.asi")
+                saves = lab.saves("guest")
+                saves.mkdir(parents=True)
+                (saves / "slot.sav").write_bytes(b"before")
+                lab.guard_saves("guest")
+                (saves / "slot.sav").write_bytes(b"after")
+                checks = scenario.Checks()
+                lab.check_saves(checks, "guest", "before solo play")
+                history = json.loads((lab.out / "save-baselines.json").read_text())["history"]
+                lab.commands.close()
+            self.assertEqual(checks.verdict(), "FAIL")
+            self.assertEqual([entry["event"] for entry in history], ["guard", "check"])
+            self.assertNotEqual(history[0]["hashes"], history[1]["hashes"])
+            self.assertEqual(history[1]["changes"], ["slot.sav"])
+
+    def test_failed_or_unreadable_check_keeps_the_baseline_guarded(self):
+        lab = scenario.Lab.__new__(scenario.Lab)
+        lab.guarded = {"guest": {"slot.sav": "original"}}
+        lab.observe_saves = mock.Mock(side_effect=OSError("cannot read saves"))
+        with self.assertRaisesRegex(OSError, "cannot read saves"):
+            lab.check_saves(scenario.Checks(), "guest", "save check")
+        self.assertIn("guest", lab.guarded)
+        lab.observe_saves = mock.Mock(return_value=["slot.sav"])
+        self.assertFalse(lab.check_saves(scenario.Checks(), "guest", "save check"))
+        self.assertIn("guest", lab.guarded)
+
+
+class TitleSafetyTests(unittest.TestCase):
+    def test_quit_row_must_be_the_last_row_of_the_active_main_page(self):
+        state = "ui-probe: main-menu state cursor=3 max=3 options=3 mainPageActive=true firstLabel=CONTINUE\n"
+        menu = ("ui-probe: main-menu instance MenuOptionNames_Text num=3 max=22 "
+                "[CONTINUE | CO-OP | QUIT TO DESKTOP]\n")
+        visible = "ui-probe: main-menu=widget viewport=true visibility=self-hit-test-invisible visible=true\n"
+        hidden = visible.replace("viewport=true", "viewport=false").replace(
+            "visibility=self-hit-test-invisible visible=true", "visibility=collapsed visible=false")
+        page = state.replace("cursor=3", "cursor=1") + menu + visible
+        self.assertEqual(scenario.title_row_position(page, "QUIT TO DESKTOP"), (1, 2))
+        self.assertEqual(scenario.title_row_position(page, "CO-OP"), (1, 1))
+        self.assertIsNone(scenario.title_row_position(page, "OPTIONS"))
+        stale = (state.replace("cursor=3 max=3 options=3", "cursor=0 max=0 options=0")
+                 .replace("mainPageActive=true", "mainPageActive=false") +
+                 menu.replace("num=3 max=22 [CONTINUE | CO-OP | QUIT TO DESKTOP]", "num=0 max=0 []") + hidden)
+        self.assertEqual(scenario.title_row_position(stale + page, "QUIT TO DESKTOP"), (1, 2))
+        self.assertEqual(scenario.title_row_position(page + page.replace(visible, hidden), "QUIT TO DESKTOP"), (1, 2))
+        for log in (
+            state + menu + visible,
+            page.replace("mainPageActive=true", "mainPageActive=false"),
+            page.replace("QUIT TO DESKTOP", "NEW GAME"),
+            page.replace("num=3", "num=2"),
+            page + page,
+            page + page.replace(visible, ""),
+            page.replace(visible, hidden),
+        ):
+            with self.subTest(log=log):
+                self.assertIsNone(scenario.title_row_position(log, "QUIT TO DESKTOP"))
+
+    def test_screenshot_text_must_show_the_confirmation_and_warning(self):
+        self.assertTrue(scenario.has_quit_confirmation("QUIT TO DESKTOP\nYou will lose any unsaved progress."))
+        self.assertFalse(scenario.has_quit_confirmation("CONTINUE\nQUIT TO DESKTOP"))
+        self.assertTrue(scenario.has_join_warning("CO-OP JOIN BLOCKED\nSave sandbox failed.", "SANDBOX FAILED"))
+        self.assertFalse(scenario.has_join_warning("THEYS GONE\nPRESS ANY KEY", "SANDBOX FAILED"))
+        self.assertTrue(scenario.has_join_warning("CO-OP JOIN BLOCKED\nHost save failed.", "HOST SAVE FAILED"))
+        self.assertFalse(scenario.has_join_warning("CO-OP JOIN BLOCKED\nSave sandbox failed.", "HOST SAVE FAILED"))
+        self.assertTrue(scenario.has_join_warning("Host save failed; the session has ended.",
+                                                 "HOST SAVE FAILED", "SESSION HAS ENDED"))
+        self.assertFalse(scenario.has_join_warning("Host save failed.", "HOST SAVE FAILED", "SESSION HAS ENDED"))
+        self.assertTrue(scenario.has_title_splash("PRESS ANY KEY\n'S GONE"))
+        self.assertFalse(scenario.has_title_splash("THEYS GONE"))
+        self.assertFalse(scenario.has_title_splash("PRESS ANY KEY"))
+        self.assertFalse(scenario.has_title_splash("CONTINUE\nQUIT TO DESKTOP"))
+        self.assertTrue(scenario.has_title_menu("CONTINUE\nQUIT TO DESKTOP"))
+        self.assertFalse(scenario.has_title_menu("QUIT TO DESKTOP\nunsaved progress"))
+        self.assertFalse(scenario.has_title_menu("THEYS GONE\nPRESS ANY KEY TO CONTINUE"))
+
+    def test_normal_coop_menu_requires_visible_rows_and_status(self):
+        rows = "JOIN GAME\nPLAYER SETTINGS\nBACK\nCO-OP\n"
+        self.assertTrue(scenario.has_normal_coop_menu(rows + "Steam unavailable - LAN only"))
+        self.assertTrue(scenario.has_normal_coop_menu(rows + "Load your game to host, or join a friend"))
+        self.assertFalse(scenario.has_normal_coop_menu(rows))
+        self.assertFalse(scenario.has_normal_coop_menu(rows.replace("BACK", "") + "Steam unavailable - LAN only"))
+        self.assertFalse(scenario.has_normal_coop_menu("CO-OP JOIN BLOCKED\nHost save failed."))
+
+    def test_warning_screenshot_must_be_captured_and_readable(self):
+        lab = mock.Mock(out=Path("/unused"))
+        for captured, text, expected in (
+            (True, "CO-OP JOIN BLOCKED\nSave sandbox failed.", "PASS"),
+            (True, "CO-OP menu", "FAIL"),
+            (False, "", "FAIL"),
+            (True, RuntimeError("OCR unavailable"), "INCOMPLETE"),
+        ):
+            with self.subTest(captured=captured, text=text):
+                lab.shot.return_value = captured
+                checks = scenario.Checks()
+                with mock.patch.object(scenario, "screenshot_text",
+                                       side_effect=text if isinstance(text, Exception) else None,
+                                       return_value=text), mock.patch.object(scenario.time, "sleep"):
+                    scenario.check_warning_screenshot(lab, checks, "sandbox-warning-coop", "warning visible")
+                self.assertEqual(checks.verdict(), expected)
+
+    def test_warning_screenshot_waits_for_a_transient_splash_to_clear(self):
+        lab = mock.Mock(out=Path("/unused"))
+        lab.shot.return_value = True
+        checks = scenario.Checks()
+        with (mock.patch.object(scenario, "screenshot_text",
+                                side_effect=["THEYS GONE\nPRESS ANY KEY", "JOIN BLOCKED\nHost save failed."]),
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.check_warning_screenshot(lab, checks, "adoption-warning", "warning visible",
+                                             "HOST SAVE FAILED")
+        self.assertEqual(checks.verdict(), "PASS")
+        self.assertEqual(lab.shot.call_count, 2)
+
+    def test_title_splash_is_dismissed_only_after_ocr_identifies_it(self):
+        lab = scenario.Lab.__new__(scenario.Lab)
+        lab.out = Path("/unused")
+        state = {"pawn": False, "kind": "none", "connected": False, "titleMenu": True, "save": {"guard": False}}
+        lab.snapshot = mock.Mock(return_value=state)
+        lab.shot = mock.Mock(return_value=True)
+        lab.sh = mock.Mock()
+        with (mock.patch.object(scenario, "screenshot_text",
+                                side_effect=["THEYS GONE", "PRESS ANY KEY", "CONTINUE"]),
+              mock.patch.object(scenario.time, "sleep")):
+            actual, detail = lab.reveal_title("guest")
+        self.assertEqual(actual, state)
+        self.assertEqual(detail, "")
+        lab.sh.assert_called_once_with("hold", "guest", "Down", "0.6")
+
+    def test_title_splash_is_not_repeatedly_navigated_while_transitioning(self):
+        lab = scenario.Lab.__new__(scenario.Lab)
+        lab.out = Path("/unused")
+        lab.snapshot = mock.Mock(return_value={"pawn": False, "kind": "none", "connected": False,
+                                               "titleMenu": True, "save": {"guard": False}})
+        lab.shot = mock.Mock(return_value=True)
+        lab.sh = mock.Mock()
+        with (mock.patch.object(scenario, "screenshot_text",
+                                side_effect=["THEYS GONE", "PRESS ANY KEY", "PRESS ANY KEY", "PRESS ANY KEY"]),
+              mock.patch.object(scenario.time, "monotonic", side_effect=[0, 0, 9, 18, 31]),
+              mock.patch.object(scenario.time, "sleep")):
+            actual, detail = lab.reveal_title("guest", timeout=30)
+        self.assertIsNone(actual)
+        self.assertIn("did not become ready", detail)
+        lab.sh.assert_called_once_with("hold", "guest", "Down", "0.6")
+
+    def test_title_splash_retries_only_the_nonconfirming_key_before_the_menu_exists(self):
+        lab = scenario.Lab.__new__(scenario.Lab)
+        lab.out = Path("/unused")
+        state = {"pawn": False, "kind": "none", "connected": False, "titleMenu": False, "save": {"guard": False}}
+        ready = {**state, "titleMenu": True}
+        lab.snapshot = mock.Mock(side_effect=[state, state, ready])
+        lab.shot = mock.Mock(return_value=True)
+        lab.sh = mock.Mock()
+        with (mock.patch.object(scenario, "screenshot_text",
+                                side_effect=["THEYS GONE\nPRESS ANY KEY", "THEYS GONE\nPRESS ANY KEY", "CONTINUE"]),
+              mock.patch.object(scenario.time, "sleep")):
+            actual, detail = lab.reveal_title("guest", allow_splash_menu=True)
+        self.assertEqual((actual, detail), (ready, ""))
+        self.assertEqual(lab.sh.call_args_list, [mock.call("hold", "guest", "Down", "0.6")] * 2)
+
+    def test_title_splash_is_not_dismissed_without_both_texts(self):
+        lab = scenario.Lab.__new__(scenario.Lab)
+        lab.out = Path("/unused")
+        lab.snapshot = mock.Mock(return_value={"pawn": False, "kind": "none", "connected": False,
+                                               "titleMenu": True, "save": {"guard": False}})
+        lab.shot = mock.Mock(return_value=True)
+        lab.sh = mock.Mock()
+        with (mock.patch.object(scenario, "screenshot_text", side_effect=["THEYS GONE", ""]),
+              mock.patch.object(scenario.time, "monotonic", side_effect=[0, 0, 3]),
+              mock.patch.object(scenario.time, "sleep")):
+            actual, detail = lab.reveal_title("guest", timeout=2)
+        self.assertIsNone(actual)
+        self.assertIn("did not become ready", detail)
+        lab.sh.assert_not_called()
+
+    def test_verified_title_menu_can_be_used_beneath_a_splash_without_confirming(self):
+        lab = scenario.Lab.__new__(scenario.Lab)
+        lab.out = Path("/unused")
+        state = {"pawn": False, "kind": "none", "connected": False, "titleMenu": True, "save": {"guard": False}}
+        lab.snapshot = mock.Mock(return_value=state)
+        lab.shot = mock.Mock(return_value=True)
+        lab.sh = mock.Mock()
+        lab.title_row_position = mock.Mock(return_value=(0, 6))
+        with mock.patch.object(scenario, "screenshot_text", return_value="THEYS GONE\nPRESS ANY KEY"):
+            actual, detail = lab.reveal_title("guest", allow_splash_menu=True)
+        self.assertEqual(actual, state)
+        self.assertIn("verified", detail)
+        lab.title_row_position.assert_called_once_with("guest", "QUIT TO DESKTOP")
+        lab.sh.assert_not_called()
+
+    def test_title_navigation_stops_when_a_session_is_active(self):
+        lab = scenario.Lab.__new__(scenario.Lab)
+        lab.snapshot = mock.Mock(return_value={"pawn": False, "kind": "lan-join", "connected": True})
+        lab.sh = mock.Mock()
+        actual, detail = lab.reveal_title("guest", allow_splash_menu=True)
+        self.assertIsNone(actual)
+        self.assertIn("session started", detail)
+        lab.sh.assert_not_called()
+
+    def test_ocr_uses_lab_local_english_model_when_available(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "tessdata").mkdir()
+            (root / "tessdata" / "eng.traineddata").write_bytes(b"model")
+            image = root / "shot.png"
+            image.write_bytes(b"image")
+            image_result = subprocess.CompletedProcess([], 0, stdout=b"cropped", stderr=b"")
+            logo_result = subprocess.CompletedProcess([], 0, stdout=b"THEYS GONE", stderr=b"")
+            prompt_result = subprocess.CompletedProcess([], 0, stdout=b"PRESS ANY KEY", stderr=b"")
+            with (mock.patch.object(scenario, "HERE", root / "lab"),
+                  mock.patch.dict(os.environ, {"TESSDATA_PREFIX": ""}),
+                  mock.patch.object(scenario.shutil, "which",
+                                    side_effect=lambda name: f"/usr/bin/{name}"),
+                  mock.patch.object(scenario.subprocess, "run",
+                                    side_effect=[image_result, logo_result, image_result, prompt_result]) as run):
+                self.assertTrue(scenario.has_title_splash(scenario.screenshot_text(image, splash=True)))
+            args = run.call_args.args[0]
+            self.assertEqual(args[args.index("--tessdata-dir") + 1], str(root / "tessdata"))
+            self.assertEqual(args[args.index("--psm") + 1], "6")
+            self.assertEqual(run.call_args.kwargs["input"], b"cropped")
+            self.assertEqual(run.call_args.kwargs["env"]["OMP_THREAD_LIMIT"], "1")
+            self.assertEqual(len(run.call_args_list), 4)
+
+    def test_never_confirms_quit_without_a_visible_confirmation(self):
+        lab = scenario.Lab.__new__(scenario.Lab)
+        lab.out = Path("/unused")
+        state = {"kind": "none", "pawn": False, "titleMenu": True, "save": {}}
+        lab.snapshot = mock.Mock(return_value=state)
+        lab.reveal_title = mock.Mock(return_value=(state, ""))
+        lab.title_row_position = mock.Mock(return_value=(6, 6))
+        lab.sh = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+        lab.shot = mock.Mock(return_value=True)
+        with (mock.patch.object(scenario.shutil, "which", return_value="/usr/bin/tesseract"),
+              mock.patch.object(scenario, "screenshot_text", return_value="QUIT TO DESKTOP"),
+              mock.patch.object(scenario.time, "monotonic", side_effect=[0, 1, 2, 3, 23]),
+              mock.patch.object(scenario.time, "sleep")):
+            ok, detail = lab.quit_via_menu("guest")
+        self.assertFalse(ok)
+        self.assertIn("confirmation", detail)
+        lab.sh.assert_called_once_with("hold", "guest", "Return", "0.6")
+
+    def test_quit_waits_for_an_inflight_save_load_before_returning_to_title(self):
+        lab = scenario.Lab.__new__(scenario.Lab)
+        loading = {"kind": "none", "connected": False, "pawn": False, "black": True,
+                   "save": {"loading": True}}
+        gameplay = {"kind": "none", "connected": False, "pawn": True, "black": False,
+                    "save": {"loading": False}}
+        lab.snapshot = mock.Mock(return_value=loading)
+        lab.wait_for = mock.Mock()
+        lab.debug = mock.Mock(return_value=(False, "test stops here"))
+        with mock.patch.object(scenario.shutil, "which", return_value="/usr/bin/tesseract"):
+            lab.wait_for.return_value = None
+            ok, detail = lab.quit_via_menu("guest")
+            self.assertFalse(ok)
+            self.assertIn("finish loading", detail)
+            lab.debug.assert_not_called()
+            predicate = lab.wait_for.call_args.args[1]
+            self.assertFalse(predicate(loading))
+            self.assertTrue(predicate(gameplay))
+
+            lab.wait_for.return_value = gameplay
+            ok, detail = lab.quit_via_menu("guest")
+            self.assertFalse(ok)
+            self.assertIn("test stops here", detail)
+            lab.debug.assert_called_once_with("guest", "main-menu")
+
+
+class LabStopTests(unittest.TestCase):
+    def run_lab(self, command, pgrep_status, service_state, service_status=0, game_args=None, ps_status=0,
+                service_directory=None, directory_status=0):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            instance = root / "host"
+            instance.mkdir()
+            (instance / "sentinel").write_text("keep", encoding="utf-8")
+            executable = root / "host" / "game" / "BendGame" / "Binaries" / "Win64" / "DaysGone.exe"
+            if game_args is None:
+                game_args = "Z:" + str(executable).replace("/", "\\")
+            for name, body in {
+                "gamescope": "exit 0",
+                "pgrep": '[ "$LAB_PGREP_STATUS" != 0 ] || echo 12345\nexit "$LAB_PGREP_STATUS"',
+                "ps": 'printf "%s\\n" "$LAB_GAME_ARGS"\nexit "$LAB_PS_STATUS"',
+                "systemctl": ('echo "$*" >> "$LAB_SYSTEMCTL_LOG"\n'
+                              'if [ "$2" = stop ]; then touch "$LAB_STOPPED"; exit 0; fi\n'
+                              'if [ "$4" = --property=WorkingDirectory ]; then '
+                              'echo "$LAB_SERVICE_DIRECTORY"; exit "$LAB_DIRECTORY_STATUS"; fi\n'
+                              'if [ -e "$LAB_STOPPED" ]; then echo inactive; else echo "$LAB_SERVICE_STATE"; fi\n'
+                              'exit "$LAB_SERVICE_STATUS"'),
+            }.items():
+                stub = root / name
+                stub.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                stub.chmod(0o755)
+            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                   "THEYS_GONE_LAB": str(root), "LAB_PGREP_STATUS": str(pgrep_status),
+                   "LAB_GAME_ARGS": game_args, "LAB_PS_STATUS": str(ps_status),
+                   "LAB_SERVICE_STATE": service_state, "LAB_SERVICE_STATUS": str(service_status),
+                   "LAB_SERVICE_DIRECTORY": str(executable.parent) if service_directory is None else service_directory,
+                   "LAB_DIRECTORY_STATUS": str(directory_status),
+                   "LAB_SYSTEMCTL_LOG": str(root / "systemctl.log"), "LAB_STOPPED": str(root / "stopped")}
+            result = subprocess.run(["bash", str(scenario.LAB_SH), command, "host"],
+                                    capture_output=True, text=True, env=env)
+            calls = (root / "systemctl.log").read_text() if (root / "systemctl.log").exists() else ""
+            return result, calls, (instance / "sentinel").exists()
+
+    def test_running_or_uncheckable_game_is_never_stopped_or_destroyed(self):
+        for command in ("stop", "destroy"):
+            for status in (0, 2):
+                with self.subTest(command=command, pgrep_status=status):
+                    result, calls, retained = self.run_lab(command, status, "inactive")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("--user stop", calls)
+                    self.assertTrue(retained)
+
+    def test_stop_only_stops_helpers_after_the_game_exits(self):
+        active, calls, _ = self.run_lab("stop", 1, "active")
+        self.assertEqual(active.returncode, 0, active.stderr)
+        self.assertIn("--user stop", calls)
+        exited, calls, _ = self.run_lab("stop", 1, "inactive")
+        self.assertEqual(exited.returncode, 0, exited.stderr)
+        self.assertNotIn("--user stop", calls)
+
+    def test_stop_refuses_a_service_for_another_or_uncheckable_instance(self):
+        for directory, status in (("/another-lab/host", 0), ("", 0), ("", 1)):
+            with self.subTest(directory=directory, status=status):
+                result, calls, retained = self.run_lab("stop", 1, "active",
+                                                       service_directory=directory, directory_status=status)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("--user stop", calls)
+                self.assertTrue(retained)
+
+    def test_destroy_refuses_an_active_or_uncheckable_service(self):
+        for state, status in (("active", 0), ("unknown", 0), ("", 1)):
+            with self.subTest(state=state, status=status):
+                result, calls, retained = self.run_lab("destroy", 1, state, status)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("--user stop", calls)
+                self.assertTrue(retained)
+
+    def test_other_game_process_is_not_mistaken_for_the_lab_instance(self):
+        result, calls, _ = self.run_lab("stop", 0, "inactive", game_args=r"Z:\other\DaysGone.exe")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--user stop", calls)
+        uncheckable, calls, retained = self.run_lab("stop", 0, "active", ps_status=1)
+        self.assertNotEqual(uncheckable.returncode, 0)
+        self.assertNotIn("--user stop", calls)
+        self.assertTrue(retained)
+
+    def test_start_refuses_an_existing_game_or_uncheckable_service(self):
+        for process_status, state, service_status in ((0, "inactive", 0), (1, "unknown", 0), (1, "", 1)):
+            with self.subTest(process_status=process_status, state=state, service_status=service_status):
+                result, calls, retained = self.run_lab("start", process_status, state, service_status)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("--user stop", calls)
+                self.assertTrue(retained)
+
+
+class LabEntryTests(unittest.TestCase):
+    def run_enter(self, mode, health="123.000"):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            log = root / "guest" / scenario.WIN64 / "TheysGone.log"
+            log.parent.mkdir(parents=True)
+            log.write_text("local controller: old\n"
+                           "debug: status active=0 playerHealth=99.000 owned=0\n", encoding="utf-8")
+            keys, retried = root / "keys", root / "retried"
+            script = """
+source "$1" help >/dev/null
+cmd_debug() {
+    if [ "$2" = continue-title ]; then
+        if [ "$MODE" = retry ] && [ ! -e "$RETRIED" ]; then
+            touch "$RETRIED"
+            return 1
+        fi
+        echo ok
+        return 0
+    fi
+    case "$MODE" in
+        failed) return 1 ;;
+        missing) return 0 ;;
+        *) echo "debug: status active=0 playerHealth=$HEALTH owned=0" >> "$GAME_LOG" ;;
+    esac
+}
+cmd_key() { echo "$2" >> "$KEYS"; }
+sleep() { :; }
+cmd_enter guest "$ENTER_TIMEOUT"
+"""
+            env = {**os.environ, "THEYS_GONE_LAB": str(root), "GAME_LOG": str(log),
+                   "KEYS": str(keys), "RETRIED": str(retried), "MODE": mode, "HEALTH": health,
+                   "ENTER_TIMEOUT": "10" if mode == "retry" else "0"}
+            result = subprocess.run(["bash", "-c", script, "lab-entry-test", str(scenario.LAB_SH)],
+                                    capture_output=True, text=True, env=env)
+            return result, keys.read_text(encoding="utf-8").splitlines() if keys.exists() else []
+
+    def test_splash_retry_never_confirms_a_title_menu_row(self):
+        result, keys = self.run_enter("retry")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(keys, ["Down"])
+
+    def test_gameplay_requires_a_fresh_successful_positive_health_status(self):
+        for mode, health in (("failed", "1.000"), ("missing", "1.000"), ("fresh", "0.000"),
+                             ("fresh", "-1.000")):
+            with self.subTest(mode=mode, health=health):
+                result, _ = self.run_enter(mode, health)
+                self.assertNotEqual(result.returncode, 0)
+        result, _ = self.run_enter("fresh", "0.125")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class LabCleanupTests(unittest.TestCase):
+    def run_scenario(self, guest_stopped, guest_verified=None):
+        if guest_verified is None:
+            guest_verified = guest_stopped
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            base, lab_root, archive = root / "base", root / "lab", root / "archive"
+            (base / scenario.SAVED).mkdir(parents=True)
+            (base / scenario.SAVED / "base.sav").write_bytes(b"base")
+            asi = root / "mod.asi"
+            asi.write_bytes(b"mod")
+            calls = []
+
+            def fake_scenario(lab, checks):
+                lab.instances = ["host", "guest"]
+                lab.saves("guest").mkdir(parents=True)
+                (lab.saves("guest") / "slot.sav").write_bytes(b"guest")
+                lab.guard_saves("guest")
+                checks.check("scenario behavior", True)
+
+            def fake_quit(lab, name):
+                return (True, "menu exit") if name == "host" or guest_verified else (False, "exit unverified")
+
+            def fake_sh(lab, *args, **kwargs):
+                calls.append(args)
+                status = 1 if args == ("stop", "guest") and not guest_stopped else 0
+                return subprocess.CompletedProcess(args, status, stdout="", stderr="still running" if status else "")
+
+            with (mock.patch.object(scenario, "BASE", base), mock.patch.object(scenario, "LAB", lab_root),
+                  mock.patch.dict(scenario.SCENARIOS, {"cleanup-test": fake_scenario}),
+                  mock.patch.object(scenario.Lab, "quit_via_menu", fake_quit),
+                  mock.patch.object(scenario.Lab, "sh", fake_sh)):
+                code = scenario.run("cleanup-test", asi, archive)
+            out = next(archive.glob("cleanup-test-*"))
+            results = json.loads((out / "results.json").read_text(encoding="utf-8"))
+            baselines = json.loads((out / "save-baselines.json").read_text(encoding="utf-8"))
+            return code, results, baselines, calls
+
+    def test_unstopped_game_is_retained_and_final_save_checks_are_not_passes(self):
+        code, result, baselines, calls = self.run_scenario(False)
+        states = {item["name"]: item["state"] for item in result["checks"]}
+        self.assertEqual(code, 1)
+        self.assertEqual(states["guest exits through the game menu"], "FAIL")
+        self.assertEqual(states["guest's own saves unchanged after exit"], "SKIP")
+        self.assertEqual(states["base copy saves unchanged after exit"], "SKIP")
+        self.assertEqual(states["guest clone destroyed"], "SKIP")
+        self.assertNotIn(("destroy", "guest"), calls)
+        self.assertIn(("destroy", "host"), calls)
+        self.assertIn("guest", baselines["guarded"])
+
+    def test_unverified_exit_is_retained_even_if_helpers_are_stopped(self):
+        code, result, _, calls = self.run_scenario(True, guest_verified=False)
+        states = {item["name"]: item["state"] for item in result["checks"]}
+        self.assertEqual(code, 1)
+        self.assertEqual(states["guest exits through the game menu"], "FAIL")
+        self.assertEqual(states["guest's own saves unchanged after exit"], "SKIP")
+        self.assertEqual(states["guest clone destroyed"], "SKIP")
+        self.assertNotIn(("destroy", "guest"), calls)
+
+    def test_stopped_games_have_final_hashes_checked_before_destroy(self):
+        code, result, baselines, calls = self.run_scenario(True)
+        states = {item["name"]: item["state"] for item in result["checks"]}
+        self.assertEqual(code, 0)
+        self.assertEqual(states["guest's own saves unchanged after exit"], "PASS")
+        self.assertEqual(states["base copy saves unchanged after exit"], "PASS")
+        self.assertIn(("destroy", "guest"), calls)
+        self.assertIn(("destroy", "host"), calls)
+        self.assertTrue(baselines["base"])
+
+    def test_create_does_not_remove_a_preexisting_instance(self):
+        lab = scenario.Lab.__new__(scenario.Lab)
+        lab.sh = mock.Mock(side_effect=RuntimeError("instance already exists"))
+        with self.assertRaises(RuntimeError):
+            lab.create("host")
+        lab.sh.assert_called_once_with("create", "host")
+
+    def test_create_defaults_to_private_steam_visibility(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            lab = scenario.Lab.__new__(scenario.Lab)
+            lab.sh = mock.Mock()
+            lab.instances = []
+            lab.asi = root / "mod.asi"
+            lab.win64 = mock.Mock(return_value=root)
+            with mock.patch.object(scenario, "EXTRA_CONFIG", []):
+                lab.create("host", Transport="menu")
+            lab.sh.assert_any_call("config", "host", "DebugTools=1", "Visibility=private", "Transport=menu")
+
+
+class LabScreenshotTests(unittest.TestCase):
+    def test_simultaneous_captures_keep_each_instances_image(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            script = root / "lab" / "lab.sh"
+            script.parent.mkdir()
+            script.write_text('#!/bin/sh\nprintf "%s" "$2" > "$3"\n', encoding="utf-8")
+            script.chmod(0o755)
+            barrier = threading.Barrier(2)
+
+            def local_remote(command, *, capture=False, check=True):
+                command = command.replace("/tmp/labctl-shot.png", str(root / "shared.png"))
+                result = subprocess.run(["bash", "-lc", command], capture_output=capture, check=check,
+                                        env={**os.environ, "TMPDIR": str(root)})
+                if "lab.sh shot" in command:
+                    barrier.wait(timeout=5)
+                return result
+
+            with mock.patch.object(labctl, "TOOLS", str(root)), mock.patch.object(labctl, "remote", local_remote):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    jobs = [pool.submit(labctl.cmd_shot, SimpleNamespace(instance=name, out=root / f"{name}.png"))
+                            for name in ("host", "guest")]
+                    for job in jobs:
+                        job.result()
+            self.assertEqual((root / "host.png").read_bytes(), b"host")
+            self.assertEqual((root / "guest.png").read_bytes(), b"guest")
+
+
+class LabDeploymentTests(unittest.TestCase):
+    def exercise_upload(self, state, *, service_status=0, lock_status=0):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tools, bin_dir = root / "tools", root / "bin"
+            tools.mkdir()
+            bin_dir.mkdir()
+            (tools / "scenario.py").write_bytes(b"running version")
+            scripts = {
+                "systemctl": 'printf "%s\\n" "$LAB_STATE"; exit "$LAB_SERVICE_STATUS"',
+                "flock": 'exit "$LAB_LOCK_STATUS"',
+            }
+            for name, body in scripts.items():
+                stub = bin_dir / name
+                stub.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                stub.chmod(0o755)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "LAB_STATE": state,
+                   "LAB_SERVICE_STATUS": str(service_status), "LAB_LOCK_STATUS": str(lock_status)}
+
+            def local_remote(command, *, data=None, capture=False, check=True):
+                return subprocess.run(["bash", "-c", command], input=data, capture_output=True, check=check, env=env)
+
+            with mock.patch.object(labctl, "TOOLS", str(tools)), mock.patch.object(labctl, "remote", local_remote):
+                try:
+                    labctl.upload({"scenario.py": b"new version"}, after='touch "$tools/launched"')
+                    succeeded = True
+                except subprocess.CalledProcessError:
+                    succeeded = False
+            return succeeded, (tools / "scenario.py").read_bytes(), (tools / "launched").exists()
+
+    def test_running_or_uncheckable_scenario_is_never_overwritten(self):
+        for state, service_status, lock_status in (("active", 0, 0), ("activating", 0, 0),
+                                                   ("unknown", 0, 0), ("", 1, 0), ("inactive", 0, 1)):
+            with self.subTest(state=state, service_status=service_status, lock_status=lock_status):
+                self.assertEqual(self.exercise_upload(state, service_status=service_status, lock_status=lock_status),
+                                 (False, b"running version", False))
+
+    def test_stopped_scenario_allows_deployment_and_launch(self):
+        self.assertEqual(self.exercise_upload("inactive"), (True, b"new version", True))
+
+    def test_scenario_names_cannot_escape_the_remote_command(self):
+        self.assertEqual(labctl.scenario_name("edges-late"), "edges-late")
+        for name in ("", "../pair", "pair;false", "pair\nfalse"):
+            with self.subTest(name=name), self.assertRaises(argparse.ArgumentTypeError):
+                labctl.scenario_name(name)
+
+
+class LabWaitTests(unittest.TestCase):
+    def test_waits_until_the_service_stops_and_prints_each_line_once(self):
+        replies = [
+            subprocess.CompletedProcess([], 0, stdout=b"active\nPASS host reaches gameplay\n"),
+            subprocess.CompletedProcess(
+                [], 0, stdout=b"inactive\nPASS host reaches gameplay\nPASS: pair (/archive/pair-1)\n"
+            ),
+        ]
+        with (mock.patch.object(labctl, "remote", side_effect=replies),
+              mock.patch.object(labctl.time, "sleep"),
+              mock.patch("builtins.print") as output):
+            self.assertIsNone(labctl.cmd_wait(SimpleNamespace(timeout=30)))
+        self.assertEqual([call.args[0] for call in output.call_args_list],
+                         ["PASS host reaches gameplay", "PASS: pair (/archive/pair-1)"])
+
+    def test_only_a_completed_pass_returns_success(self):
+        args = SimpleNamespace(timeout=30)
+        for state, result, expected in (
+            ("inactive", "PASS: pair (/archive/pair-1)", None),
+            ("inactive", "FAIL: pair (/archive/pair-1)", 1),
+            ("failed", "INCOMPLETE: pair (/archive/pair-1)", 2),
+            ("inactive", "PASS one check", "scenario stopped without a final verdict"),
+            ("failed", "PASS: pair (/archive/pair-1)", "scenario service failed after reporting PASS"),
+            ("unknown", "", "cannot determine scenario state: 'unknown'"),
+        ):
+            with self.subTest(state=state, result=result):
+                reply = subprocess.CompletedProcess([], 0, stdout=f"{state}\n{result}\n".encode())
+                with mock.patch.object(labctl, "remote", return_value=reply):
+                    if expected is None:
+                        self.assertIsNone(labctl.cmd_wait(args))
+                    else:
+                        with self.assertRaises(SystemExit) as error:
+                            labctl.cmd_wait(args)
+                        self.assertEqual(error.exception.code, expected)
+
+    def test_failed_remote_check_is_not_success(self):
+        error = subprocess.CalledProcessError(255, ["ssh"], stderr=b"connection lost")
+        with mock.patch.object(labctl, "remote", side_effect=error):
+            with self.assertRaisesRegex(SystemExit, "cannot read scenario state: connection lost"):
+                labctl.cmd_wait(SimpleNamespace(timeout=30))
+
+
+class LabFetchTests(unittest.TestCase):
+    def test_fetch_accepts_a_run_id_or_absolute_path_with_spaces(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            home = root / "home with spaces"
+            archive = home / "TheysGone-lab" / "archive"
+            run = archive / "pair-20261129T123456"
+            run.mkdir(parents=True)
+            (run / "results.json").write_text('{"verdict": "PASS"}', encoding="utf-8")
+            (archive / "latest").write_text(str(run), encoding="utf-8")
+
+            def local_remote(command, *, capture=False, check=True):
+                return subprocess.run(["bash", "-c", command], capture_output=capture, check=check,
+                                      env={**os.environ, "HOME": str(home)})
+
+            with mock.patch.object(labctl, "remote", local_remote):
+                for index, value in enumerate((run.name, str(run), None)):
+                    with self.subTest(run=value):
+                        dest = root / f"destination-{index}"
+                        labctl.cmd_fetch(SimpleNamespace(run=value, dest=dest))
+                        result = json.loads((dest / run.name / "results.json").read_text(encoding="utf-8"))
+                        self.assertEqual(result["verdict"], "PASS")
+
 
 class GuestStateTests(unittest.TestCase):
+    def test_guard_burst_targets_only_the_guest_and_queues_a_valid_strike(self):
+        guest = scenario.fake_peer.encode(7, 0, (1, 2, 3), 0, 0, (0, 0, 0), "Guest",
+                                          session=42, extra=scenario.fake_peer.FLASHLIGHT)
+        peer = mock.Mock()
+        peer.recvfrom.side_effect = [(guest, ("127.0.0.1", 9999)),
+                                     (guest, ("127.0.0.1", scenario.HOST_PORT + 1))]
+        self.assertTrue(scenario.queue_host_state(peer, 61002, True, strikes=24))
+        sends = peer.sendto.call_args_list
+        self.assertEqual(len(sends), 25)
+        state = scenario.fake_peer.decode(sends[0].args[0])
+        self.assertEqual(state["target_session"], 42)
+        self.assertTrue(state["flags"] & scenario.fake_peer.HOST_SAVE)
+        self.assertEqual(sends[0].args[1], ("127.0.0.1", scenario.HOST_PORT + 1))
+        strike = struct.unpack(scenario.fake_peer.PARTNER_STRIKE_FORMAT, sends[1].args[0])
+        self.assertEqual(strike, (scenario.fake_peer.PARTNER_STRIKE_MAGIC,
+                                  scenario.fake_peer.PARTNER_STRIKE_VERSION, 0, 61002, 1, 10.0))
+        self.assertTrue(all(call.args == sends[1].args for call in sends[1:]))
+
+    def test_fake_host_can_send_a_state_without_a_strike(self):
+        guest = scenario.fake_peer.encode(7, 0, (1, 2, 3), 0, 0, (0, 0, 0), "Guest", session=42)
+        peer = mock.Mock()
+        peer.recvfrom.return_value = (guest, ("127.0.0.1", scenario.HOST_PORT + 1))
+        self.assertTrue(scenario.queue_host_state(peer, 61003, True))
+        peer.sendto.assert_called_once()
+
+    def test_sandbox_permissions_are_restored_if_the_filesystem_scenario_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            sandbox = root / "TheysGone-guest-saves"
+            sandbox.mkdir(mode=0o750)
+            sandbox.chmod(0o750)
+            lab = mock.Mock()
+            lab.win64.return_value = root
+            lab.sh.side_effect = RuntimeError("game could not start")
+            with (mock.patch.object(Path, "unlink", side_effect=PermissionError),
+                  self.assertRaisesRegex(RuntimeError, "game could not start")):
+                scenario.scenario_guard_filesystem(lab, scenario.Checks())
+            self.assertEqual(sandbox.stat().st_mode & 0o7777, 0o750)
+
+    def test_adoption_probe_rejects_a_falsely_installed_bundle(self):
+        for log, expected in (
+            ("save transfer: host save installed", "FAIL"),
+            ("save guard: FAILED to adopt; recovery sandbox unavailable; SaveGames access blocked\n"
+             "save transfer: cannot install the host save", "FAIL"),
+            ("save guard: FAILED to adopt; recovery sandbox active; own saves readable, writes protected\n"
+             "save transfer: cannot install the host save", "PASS"),
+        ):
+            with self.subTest(log=log), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "TheysGone-guest-saves").mkdir()
+                lab = mock.Mock()
+                lab.win64.return_value = root
+                lab.log_text.return_value = log
+                title = {"kind": "none", "connected": False, "pawn": False,
+                         "save": {"guard": False, "adopted": False, "pinned": False},
+                         "titleWarningActive": True, "titleWarningWidget": True}
+                solo = {"pawn": True, "kind": "steam", "guest": False, "connected": False, "black": False,
+                        "save": {"guard": False, "loading": False, "verifying": False}}
+                def wait_for(name, predicate, **kwargs):
+                    states = (title, solo) if name == "guest" else ({"connected": False},)
+                    return next((state for state in states if predicate(state)), None)
+
+                lab.wait_for.side_effect = wait_for
+                lab.snapshot.return_value = title
+                lab.sh.return_value = SimpleNamespace(returncode=0, stdout="")
+                lab.shot.return_value = True
+                lab.out = root
+                lab.check_saves.return_value = True
+                lab.guarded = {"guest": {"slot.sav": "unchanged"}}
+                lab.observe_saves.return_value = []
+                checks = scenario.Checks()
+                with (mock.patch.object(scenario, "start_host", return_value=True),
+                      mock.patch.object(scenario, "start_guest_from_title", return_value=True),
+                      mock.patch.object(scenario, "wait_log", return_value="save guard: guest save sandbox active"),
+                      mock.patch.object(scenario, "screenshot_text", return_value="JOIN BLOCKED HOST SAVE FAILED"),
+                      mock.patch.object(scenario.time, "sleep"),
+                      mock.patch.object(Path, "unlink", side_effect=PermissionError)):
+                    scenario.scenario_guard_adopt_filesystem(lab, checks)
+                self.assertEqual(checks.verdict(), expected)
+                probe = root / "TheysGone-guest-saves" / "guard-cleanup-probe"
+                self.assertTrue(probe.stat().st_mode & 0o200)
+
+    def test_hotjoin_adoption_probe_never_resumes_before_title_is_verified(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "TheysGone-guest-saves").mkdir()
+            lab = mock.Mock()
+            lab.win64.return_value = root
+            lab.log_text.return_value = ("save guard: FAILED to adopt; "
+                                         "recovery sandbox active; own saves readable, writes protected\n"
+                                         "save transfer: cannot install the host save")
+            protected = {"kind": "none", "connected": False, "pawn": True,
+                         "save": {"guard": True, "adopted": False, "pinned": False}}
+            returned = {"kind": "none", "connected": False, "pawn": False, "save": {"guard": False}}
+            lab.wait_for.side_effect = lambda name, predicate, **kw: next(
+                (state for state in (protected, returned) if predicate(state)), None)
+            lab.reveal_title.return_value = (None, "title not verified")
+            lab.guarded = {"recovery": {"slot.sav": "unchanged"}}
+            lab.observe_saves.return_value = []
+            checks = scenario.Checks()
+            with (mock.patch.object(scenario, "wait_log", return_value="save guard: guest save sandbox active"),
+                  mock.patch.object(scenario, "check_warning_screenshot", return_value=True) as warning,
+                  mock.patch.object(Path, "unlink", side_effect=PermissionError)):
+                scenario.check_failed_adoption(lab, checks, hotjoin=True, guest="recovery", host=None)
+            self.assertEqual(checks.verdict(), "FAIL")
+            warning.assert_called_once_with(lab, checks, "hotjoin-adoption-warning",
+                                            "the in-game host-save failure notice is visible",
+                                            "HOST SAVE FAILED", "SESSION HAS ENDED", name="recovery")
+            lab.sh.assert_not_called()
+            lab.check_saves.assert_not_called()
+
+    def test_hotjoin_adoption_probe_reveals_title_while_guard_is_active(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "TheysGone-guest-saves").mkdir()
+            lab = mock.Mock()
+            lab.win64.return_value = root
+            lab.log_text.return_value = ("save guard: FAILED to adopt; "
+                                         "recovery sandbox active; own saves readable, writes protected\n"
+                                         "save transfer: cannot install the host save")
+            gameplay = {"kind": "none", "connected": False, "pawn": True,
+                        "save": {"guard": True, "adopted": False, "pinned": False}}
+            splash = {"kind": "none", "connected": False, "pawn": False, "save": {"guard": True}}
+            title = {"kind": "none", "connected": False, "pawn": False, "save": {"guard": False}}
+            lab.wait_for.side_effect = lambda name, predicate, **kw: next(
+                (state for state in (gameplay, splash) if predicate(state)), None)
+            lab.reveal_title.return_value = (title, "")
+            lab.guarded = {"recovery": {"slot.sav": "unchanged"}}
+            lab.observe_saves.return_value = []
+            lab.check_saves.return_value = False
+            checks = scenario.Checks()
+            with (mock.patch.object(scenario, "wait_log", return_value="save guard: guest save sandbox active"),
+                  mock.patch.object(scenario, "check_warning_screenshot", return_value=True),
+                  mock.patch.object(Path, "unlink", side_effect=PermissionError)):
+                scenario.check_failed_adoption(lab, checks, hotjoin=True, guest="recovery", host=None)
+            self.assertEqual(checks.verdict(), "PASS")
+            lab.reveal_title.assert_called_once_with("recovery", timeout=120, allow_splash_menu=True)
+            lab.sh.assert_not_called()
+
+    def test_hotjoin_adoption_requires_the_original_story_after_solo_load(self):
+        for episode, expected in ((4, "PASS"), (5, "FAIL")):
+            with self.subTest(episode=episode), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "TheysGone-guest-saves").mkdir()
+                lab = mock.Mock()
+                lab.win64.return_value = root
+                lab.log_text.return_value = ("save guard: FAILED to adopt; "
+                                             "recovery sandbox active; own saves readable, writes protected\n"
+                                             "save transfer: cannot install the host save")
+                gameplay = {"kind": "none", "connected": False, "pawn": True,
+                            "save": {"guard": True, "adopted": False, "pinned": False}}
+                splash = {"kind": "none", "connected": False, "pawn": False, "save": {"guard": True}}
+                title = {"kind": "none", "connected": False, "pawn": False, "save": {"guard": False}}
+                solo = {"pawn": True, "kind": "steam", "guest": False, "connected": False, "black": False,
+                        "save": {"guard": False, "loading": False, "verifying": False},
+                        "story": {"valid": True, "hash": 1, "completed": 2, "unlocked": 3, "episode": episode}}
+                lab.wait_for.side_effect = lambda name, predicate, **kw: next(
+                    (state for state in (gameplay, splash, solo) if predicate(state)), None)
+                lab.reveal_title.return_value = (title, "")
+                lab.snapshot.return_value = solo
+                lab.guarded = {"recovery": {"slot.sav": "unchanged"}}
+                lab.observe_saves.return_value = []
+                lab.check_saves.return_value = True
+                lab.sh.return_value = SimpleNamespace(returncode=0, stdout="")
+                checks = scenario.Checks()
+                with (mock.patch.object(scenario, "wait_log", return_value="save guard: guest save sandbox active"),
+                      mock.patch.object(scenario, "check_warning_screenshot", return_value=True),
+                      mock.patch.object(Path, "unlink", side_effect=PermissionError)):
+                    scenario.check_failed_adoption(lab, checks, hotjoin=True, guest="recovery", host=None,
+                                                   original=(1, 2, 3, 4))
+                story = next(item for item in checks.items if item.name == "guest recovers its exact prior story progress")
+                self.assertEqual(story.state, expected)
+
+    def test_solo_adoption_probe_uses_a_separate_clone_and_stops_its_fake_host(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            save = root / "account" / "SaveGames"
+            save.mkdir(parents=True)
+            (save / "profile.sav").write_bytes(b"fixture")
+            lab = mock.Mock()
+            lab.out = root
+            lab.saves.return_value = root
+            lab.sh.return_value = SimpleNamespace(returncode=0, stdout="")
+            lab.debug.return_value = (True, "joined")
+            lab.wait_for.return_value = {"story": {"valid": True, "hash": 1, "completed": 2,
+                                                   "unlocked": 3, "episode": 4}}
+            peer = mock.Mock(pid=1234)
+            peer.poll.return_value = None
+
+            def start_peer(*args, stdout, **kwargs):
+                stdout.write("serving 10 byte save bundle\n")
+                stdout.flush()
+                return peer
+
+            checks = scenario.Checks()
+            with (mock.patch.object(scenario.subprocess, "Popen", side_effect=start_peer),
+                  mock.patch.object(scenario.subprocess, "run",
+                                    return_value=SimpleNamespace(returncode=0, stderr="")) as stop,
+                  mock.patch.object(scenario, "check_failed_adoption") as adoption):
+                scenario.scenario_guard_adopt_solo(lab, checks)
+            self.assertEqual(checks.verdict(), "PASS")
+            guest = lab.create.call_args.args[0]
+            self.assertRegex(guest, r"^recovery-[0-9a-f]{12}$")
+            lab.sh.assert_any_call("start", guest)
+            adoption.assert_called_once_with(lab, checks, hotjoin=True, guest=guest, host=None,
+                                             original=(1, 2, 3, 4))
+            stop.assert_called_once_with(["kill", "-TERM", "1234"], capture_output=True, text=True, timeout=10)
+            peer.wait.assert_called_once_with(timeout=30)
+
+    def test_solo_adoption_probe_does_not_join_if_fake_host_exits(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            save = root / "account" / "SaveGames"
+            save.mkdir(parents=True)
+            (save / "profile.sav").write_bytes(b"fixture")
+            lab = mock.Mock()
+            lab.out = root
+            lab.saves.return_value = root
+            lab.sh.return_value = SimpleNamespace(returncode=0, stdout="")
+            lab.wait_for.return_value = {"story": {"valid": True, "hash": 1, "completed": 2,
+                                                   "unlocked": 3, "episode": 4}}
+            peer = mock.Mock()
+            peer.poll.return_value = 1
+            checks = scenario.Checks()
+            with (mock.patch.object(scenario.subprocess, "Popen", return_value=peer),
+                  mock.patch.object(scenario, "check_failed_adoption") as adoption):
+                scenario.scenario_guard_adopt_solo(lab, checks)
+            self.assertEqual(checks.verdict(), "FAIL")
+            lab.debug.assert_not_called()
+            adoption.assert_not_called()
+
+    def test_guard_burst_without_a_guest_does_not_send(self):
+        peer = mock.Mock()
+        peer.recvfrom.side_effect = socket.timeout
+        self.assertFalse(scenario.queue_host_state(peer, 61002, True, strikes=24))
+        peer.sendto.assert_not_called()
+
+    def test_title_join_guards_saves_before_the_join_and_rejects_non_solo_state(self):
+        lab = mock.Mock()
+        lab.guarded = {}
+        events = []
+
+        def guard(name):
+            events.append("baseline")
+            lab.guarded[name] = {"slot.sav": str(len(events))}
+
+        def observe(name, label, before):
+            events.append("startup checked")
+            return []
+
+        lab.guard_saves.side_effect = guard
+        lab.observe_saves.side_effect = observe
+        lab.reveal_title.return_value = ({"kind": "none", "connected": False}, "")
+        lab.debug.side_effect = lambda *args: (events.append("join") or True, "ok")
+        self.assertTrue(scenario.start_guest_from_title(lab, scenario.Checks()))
+        self.assertEqual(events, ["baseline", "startup checked", "baseline", "join"])
+        self.assertIn("guest", lab.guarded)
+
+        lab.debug.reset_mock()
+        lab.reveal_title.return_value = ({"kind": "lan-join", "connected": True}, "")
+        self.assertFalse(scenario.start_guest_from_title(lab, scenario.Checks()))
+        lab.debug.assert_not_called()
+
     def test_settled_guest_needs_a_finished_adopted_load(self):
         state = {"connected": True, "pawn": True, "health": 1.0,
-                 "save": {"adopted": True, "pinned": False, "loading": False, "verifying": False}}
+                 "save": {"guard": True, "adopted": True, "pinned": False, "loading": False, "verifying": False}}
         self.assertTrue(scenario.settled_guest(state))
-        for key, value in (("pinned", True), ("loading", True), ("verifying", True), ("adopted", False)):
+        for key, value in (("guard", False), ("adopted", False), ("pinned", True),
+                           ("loading", True), ("verifying", True)):
             with self.subTest(key=key):
                 self.assertFalse(scenario.settled_guest({**state, "save": {**state["save"], key: value}}))
+                incomplete = {**state["save"]}
+                del incomplete[key]
+                self.assertFalse(scenario.settled_guest({**state, "save": incomplete}))
         self.assertFalse(scenario.settled_guest({**state, "connected": False}))
         self.assertFalse(scenario.settled_guest({**state, "health": 0}))
+
+    def test_solo_gameplay_accepts_an_empty_auto_hosted_lobby_but_not_unsafe_states(self):
+        state = {"pawn": True, "kind": "steam", "guest": False, "connected": False, "black": False,
+                 "save": {"guard": False, "loading": False, "verifying": False}}
+        self.assertTrue(scenario.solo_gameplay(state))
+        self.assertTrue(scenario.solo_gameplay({**state, "kind": "none"}))
+        for key, value in (("pawn", False), ("guest", True), ("connected", True), ("black", True)):
+            with self.subTest(key=key):
+                self.assertFalse(scenario.solo_gameplay({**state, key: value}))
+                missing = dict(state)
+                del missing[key]
+                self.assertFalse(scenario.solo_gameplay(missing))
+        for key in ("guard", "loading", "verifying"):
+            with self.subTest(key=key):
+                self.assertFalse(scenario.solo_gameplay({**state, "save": {**state["save"], key: True}}))
+                incomplete = dict(state["save"])
+                del incomplete[key]
+                self.assertFalse(scenario.solo_gameplay({**state, "save": incomplete}))
+
+    def test_story_identity_requires_valid_complete_numeric_fields(self):
+        story = {"valid": True, "hash": 1, "completed": 2, "unlocked": 3, "episode": 4}
+        self.assertEqual(scenario.story_identity({"story": story}), (1, 2, 3, 4))
+        self.assertIsNone(scenario.story_identity({"story": {**story, "valid": False}}))
+        for key in ("hash", "completed", "unlocked", "episode"):
+            with self.subTest(key=key):
+                self.assertIsNone(scenario.story_identity({"story": {**story, key: None}}))
+                self.assertIsNone(scenario.story_identity({"story": {**story, key: True}}))
+
+    def test_return_to_own_save_stops_when_the_title_is_not_verified(self):
+        lab = mock.Mock()
+        lab.debug.return_value = (True, "left")
+        lab.wait_for.side_effect = [{"connected": False, "health": 1}, {"pawn": False, "kind": "none"}]
+        lab.snapshot.return_value = {"avatar": {"live": False}}
+        lab.reveal_title.return_value = (None, "title not verified")
+        checks = scenario.Checks()
+        with mock.patch.object(scenario.time, "sleep"):
+            self.assertEqual(scenario.leave_to_own_save(lab, checks), {})
+        self.assertEqual(checks.verdict(), "FAIL")
+        lab.sh.assert_not_called()
+        lab.check_saves.assert_not_called()
+
+    def test_return_does_not_claim_avatar_removed_without_a_snapshot(self):
+        lab = mock.Mock()
+        lab.debug.return_value = (True, "left")
+        lab.wait_for.side_effect = [{"connected": False, "health": 1}, None]
+        lab.snapshot.return_value = None
+        checks = scenario.Checks()
+        with mock.patch.object(scenario.time, "sleep"):
+            scenario.leave_to_own_save(lab, checks)
+        avatar = next(check for check in checks.items if check.name == "host removes the departed guest's avatar")
+        self.assertEqual(avatar.state, "FAIL")
+
+    def test_return_to_own_save_stops_when_guarded_saves_changed(self):
+        lab = mock.Mock()
+        lab.debug.return_value = (True, "left")
+        lab.wait_for.side_effect = [{"connected": False, "health": 1}, {"pawn": False, "kind": "none"}]
+        lab.snapshot.return_value = {"avatar": {"live": False}}
+        lab.reveal_title.return_value = ({"pawn": False, "save": {"guard": False}}, "")
+        lab.title_row_position.return_value = (0, 0)
+        lab.check_saves.return_value = False
+        with mock.patch.object(scenario.time, "sleep"):
+            self.assertEqual(scenario.leave_to_own_save(lab, scenario.Checks()), {})
+        lab.sh.assert_not_called()
+
+    def test_return_to_own_save_stops_without_a_verified_continue_row(self):
+        lab = mock.Mock()
+        lab.debug.return_value = (True, "left")
+        lab.wait_for.side_effect = [{"connected": False, "health": 1}, {"pawn": False, "kind": "none"}]
+        lab.snapshot.return_value = {"avatar": {"live": False}}
+        lab.reveal_title.return_value = ({"pawn": False, "save": {"guard": False}}, "")
+        lab.title_row_position.return_value = None
+        with mock.patch.object(scenario.time, "sleep"):
+            self.assertEqual(scenario.leave_to_own_save(lab, scenario.Checks()), {})
+        lab.check_saves.assert_not_called()
+        lab.sh.assert_not_called()
+
+    def test_return_stops_if_solo_gameplay_is_not_verified(self):
+        lab = mock.Mock()
+        lab.debug.return_value = (True, "left")
+        lab.wait_for.side_effect = [{"connected": False, "health": 1}, {"pawn": False, "kind": "none"}, None]
+        lab.snapshot.return_value = {"avatar": {"live": False}}
+        lab.reveal_title.return_value = ({"pawn": False, "save": {"guard": False}}, "")
+        lab.title_row_position.return_value = (0, 0)
+        lab.check_saves.return_value = True
+        lab.sh.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        checks = scenario.Checks()
+        with mock.patch.object(scenario.time, "sleep"):
+            self.assertEqual(scenario.leave_to_own_save(lab, checks), {})
+        self.assertEqual(checks.verdict(), "FAIL")
+
+    def test_recovery_compares_progress_after_the_guest_save_settles(self):
+        lab = mock.Mock()
+        lab.sh.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        settled = False
+
+        def settle(_name):
+            nonlocal settled
+            settled = True
+
+        def state(name, *_args, **_kwargs):
+            if name == "host":
+                return {"story": {"valid": True, "hash": 1, "completed": 5}}
+            return {"pawn": True, "story": {"valid": True, "hash": 2 if settled else 1, "completed": 0,
+                                             "unlocked": 3, "episode": 2}}
+
+        lab.settle_saves.side_effect = settle
+        lab.wait_for.side_effect = state
+        lab.debug.return_value = (False, "stop after baseline")
+        with (mock.patch.object(scenario, "LATE_SAVE", SimpleNamespace(is_file=lambda: True)),
+              mock.patch.object(scenario, "start_host", return_value=True)):
+            checks = scenario.Checks()
+            scenario.scenario_save_recovery(lab, checks)
+        self.assertTrue(any(check.name == "host and guest start with different story progress"
+                            and check.state == "PASS" for check in checks.items))
+        lab.guard_saves.assert_called_once_with("guest")
+
+    def test_recovery_requires_original_story_in_unguarded_solo_gameplay(self):
+        lab = mock.Mock()
+        lab.sh.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        lab.debug.return_value = (True, "joined")
+        story = {"valid": True, "hash": 2, "completed": 0, "unlocked": 3, "episode": 2}
+        solo = {"pawn": True, "kind": "steam", "guest": False, "connected": False, "black": False,
+                "save": {"guard": False, "loading": False, "verifying": False}, "story": story}
+        candidates = [
+            {**solo, "pawn": False},
+            {**solo, "guest": True},
+            {**solo, "connected": True},
+            {**solo, "black": True},
+            {**solo, "save": {**solo["save"], "guard": True}},
+            {**solo, "save": {**solo["save"], "loading": True}},
+            {**solo, "save": {**solo["save"], "verifying": True}},
+            {**solo, "story": {**story, "episode": 3}},
+        ]
+        guest_calls = 0
+
+        def wait(name, predicate, **_kwargs):
+            nonlocal guest_calls
+            if name == "host":
+                return {"story": {"valid": True, "hash": 1, "completed": 5}}
+            guest_calls += 1
+            if guest_calls == 1:
+                return solo
+            for candidate in candidates:
+                self.assertFalse(predicate(candidate))
+            self.assertTrue(predicate(solo))
+            return solo
+
+        lab.wait_for.side_effect = wait
+        with (mock.patch.object(scenario, "LATE_SAVE", SimpleNamespace(is_file=lambda: True)),
+              mock.patch.object(scenario, "start_host", return_value=True),
+              mock.patch.object(scenario, "check_joined", return_value=True),
+              mock.patch.object(scenario, "leave_to_own_save", return_value=solo)):
+            checks = scenario.Checks()
+            scenario.scenario_save_recovery(lab, checks)
+        self.assertEqual(checks.verdict(), "PASS")
 
 
 class UseSaveTests(unittest.TestCase):
@@ -78,13 +1173,13 @@ class UseSaveTests(unittest.TestCase):
             lab = scenario.Lab.__new__(scenario.Lab)
             lab.commands = open(root / "commands.log", "w", encoding="utf-8")
             lab.saves = lambda name: root / "Saved"
-            for folder in (root / "Saved" / "76561197999558802" / "SaveGames", root / "Saved" / "SaveGames"):
+            for folder in (root / "Saved" / "account" / "SaveGames", root / "Saved" / "SaveGames"):
                 folder.mkdir(parents=True)
                 for name in ("autosave01.sav", "slot01.sav", "profile.sav"):
                     (folder / name).write_bytes(b"old")
             lab.use_save("host", late)
             lab.commands.close()
-            for folder in (root / "Saved" / "76561197999558802" / "SaveGames", root / "Saved" / "SaveGames"):
+            for folder in (root / "Saved" / "account" / "SaveGames", root / "Saved" / "SaveGames"):
                 self.assertEqual(sorted(path.name for path in folder.iterdir()), ["profile.sav", "slot01.sav"])
                 self.assertEqual((folder / "slot01.sav").read_bytes(), b"late")
                 self.assertEqual((folder / "profile.sav").read_bytes(), b"old")

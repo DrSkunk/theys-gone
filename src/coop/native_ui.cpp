@@ -214,6 +214,9 @@ struct MainMenu {
     std::string status;
     std::shared_ptr<UObject> statusBlock;
     std::shared_ptr<UObject> statusBackground;
+    double statusRetry = 0;
+    bool warningShown = false;
+    double warningRetry = 0;
     bool loggedLabels = false;
     bool brandLogged = false;
 } g_main;
@@ -356,7 +359,7 @@ void MainRebuildForSaves() {
 }
 
 void ShowLogPanel(bool show, UObject* panel, UObject* tree, UObject* source, CanvasLayout area,
-                  std::shared_ptr<UObject>& text, std::shared_ptr<UObject>& backdrop) {
+                  std::shared_ptr<UObject>& text, std::shared_ptr<UObject>& backdrop, int zOrder = 19) {
     auto block = IsLive(text.get()) ? text.get() : nullptr;
     if (show && !block) {
         auto textClass = FindClass("TextBlock");
@@ -381,7 +384,7 @@ void ShowLogPanel(bool show, UObject* panel, UObject* tree, UObject* source, Can
                 if (addBackground.set("Content", image).invoke()) {
                     auto backgroundSlot = addBackground.get<UObject*>("ReturnValue");
                     Call(backgroundSlot, "SetLayout").set("InLayoutData", area).invoke();
-                    Call(backgroundSlot, "SetZOrder").set("InZOrder", 19).invoke();
+                    Call(backgroundSlot, "SetZOrder").set("InZOrder", zOrder).invoke();
                 } else {
                     Log("native ui: cannot attach the lobby log background");
                 }
@@ -402,7 +405,7 @@ void ShowLogPanel(bool show, UObject* panel, UObject* tree, UObject* source, Can
         area.right += 16;
         area.bottom += 12;
         Call(slot, "SetLayout").set("InLayoutData", area).invoke();
-        Call(slot, "SetZOrder").set("InZOrder", 20).invoke();
+        Call(slot, "SetZOrder").set("InZOrder", zOrder + 1).invoke();
         struct Font { uint8_t bytes[64]; };
         struct Color { float r, g, b, a; uint8_t rest[24]; };
         if (auto font = Field<Font>(source, "Font")) {
@@ -427,9 +430,19 @@ void ShowLogPanel(bool show, UObject* panel, UObject* tree, UObject* source, Can
 }
 
 void MainShowStatus(bool show) {
-    ShowLogPanel(show, ObjectField(g_main.widget, "Menu_Layout"), ObjectField(g_main.widget, "WidgetTree"),
-                 ObjectField(g_main.widget, "TextEntry0"), {0, 0, 0, 0, 0.48f, 0.54f, 0.95f, 0.87f, 0, 0},
-                 g_main.statusBlock, g_main.statusBackground);
+    UObject* panel = nullptr;
+    if (show && !MainStatusBlock()) {
+        // The splash can cover Menu_Layout even when both report visible.
+        Call parent(ObjectField(g_main.widget, "Menu_Layout"), "GetParent");
+        if (parent.invoke()) panel = parent.get<UObject*>("ReturnValue");
+        if (!IsLive(panel) || !IsA(panel, FindClass("CanvasPanel"))) {
+            Log("native ui: cannot find the title status panel's root canvas");
+            return;
+        }
+    }
+    ShowLogPanel(show, panel, ObjectField(g_main.widget, "WidgetTree"),
+                 ObjectField(g_main.widget, "TextEntry0"), {0, 0, 0, 0, 0.18f, 0.70f, 0.82f, 0.92f, 0, 0},
+                 g_main.statusBlock, g_main.statusBackground, 10000);
     if (show) g_main.status.clear();
 }
 
@@ -440,6 +453,7 @@ void MainOpen() {
     g_main.saved.assign(reinterpret_cast<FText24*>(names->data), reinterpret_cast<FText24*>(names->data) + names->num);
     g_main.savedMax = *max;
     g_main.open = true;
+    g_main.warningShown = false;
     g_main.page = Page::Root;
     g_main.labels.clear();
     MainShowStatus(true);
@@ -461,6 +475,7 @@ void MainClose(bool restore) {
     }
     g_main.saved.clear();
     g_main.labels.clear();
+    g_main.warningShown = false;
     MainShowStatus(false);
     Log("native ui: CO-OP menu closed");
 }
@@ -502,10 +517,19 @@ void MainRender(const session::View& view, const std::vector<std::string>& log) 
         MainSetCursor(target);
         Log("native ui: CO-OP page %s", RowsText(g_main.rows).c_str());
     }
-    std::string status = std::string(session::PageTitle(g_main.page, view)) + "\n" + session::StatusText(g_main.page, view, log);
-    if (status != g_main.status) {
-        g_main.status = status;
-        SetText(MainStatusBlock(), status);
+    std::string status = view.titleWarning.empty()
+        ? std::string(session::PageTitle(g_main.page, view)) + "\n" + session::StatusText(g_main.page, view, log)
+        : view.titleWarning;
+    if (status != g_main.status && g_now >= g_main.statusRetry) {
+        if (!MainStatusBlock()) MainShowStatus(true);
+        if (SetText(MainStatusBlock(), status)) {
+            g_main.status = status;
+            g_main.warningShown = !view.titleWarning.empty();
+            g_main.statusRetry = 0;
+        } else {
+            g_main.statusRetry = g_now + 2;
+            Log("native ui: cannot update the title session status; retrying");
+        }
     }
 }
 
@@ -606,6 +630,9 @@ void MainAfter(UObject* fn) {
     if (rows > 0 && (cursor < 0 || cursor >= rows)) MainSetCursor(info.kind == MainEvent::Down ? 0 : rows - 1);
 }
 
+bool InViewport(UObject* widget);
+bool WidgetVisibility(UObject* widget, uint8_t& value);
+
 void MainUpdate(const session::View& view, const std::vector<std::string>& log) {
     UObject* widget = IsLive(g_mainSeen) ? g_mainSeen : nullptr;
     if (widget != g_main.widget) {
@@ -625,6 +652,24 @@ void MainUpdate(const session::View& view, const std::vector<std::string>& log) 
         if (MainPageActive()) {
             if (g_titleSavesChanged) MainRebuildForSaves();
             MainInject();
+        }
+        uint8_t visibility = kHidden;
+        bool showWarning = !view.inGame && !view.titleWarning.empty() && MainPageActive() &&
+                           InViewport(widget) && WidgetVisibility(widget, visibility) &&
+                           visibility != kHidden && visibility != kCollapsed;
+        if (g_main.warningShown && (!showWarning || !MainStatusBlock())) {
+            MainShowStatus(false);
+            g_main.warningShown = false;
+        }
+        if (showWarning && !g_main.warningShown && g_now >= g_main.warningRetry) {
+            g_main.warningRetry = g_now + 2;
+            MainShowStatus(true);
+            if (SetText(MainStatusBlock(), view.titleWarning)) {
+                g_main.warningShown = true;
+                Log("native ui: set the title join warning text");
+            } else {
+                Log("native ui: cannot display the title join warning; retrying");
+            }
         }
         return;
     }
@@ -1064,6 +1109,18 @@ void ProbeWidget(const char* label, UObject* widget) {
         hasHover ? (hovered ? "true" : "false") : "?", owner.c_str());
 }
 
+void ProbeWidgetParents(const char* label, UObject* widget) {
+    for (int depth = 0; IsLive(widget) && depth < 16; ++depth) {
+        uint8_t visibility = 0;
+        bool known = WidgetVisibility(widget, visibility);
+        Log("ui-probe: %s parent[%d]=%s visibility=%s opacity=%s", label, depth, FullName(widget).c_str(),
+            known ? VisibilityName(visibility) : "?", FloatPropertyText(widget, "RenderOpacity").c_str());
+        Call parent(widget, "GetParent");
+        if (!parent.invoke()) break;
+        widget = parent.get<UObject*>("ReturnValue");
+    }
+}
+
 void ProbeImages() {
     auto imageClass = FindClass("Image");
     if (!imageClass) {
@@ -1198,6 +1255,10 @@ bool ProbeRuntimeUi() {
             }
         }
         describe("main-menu", menu);
+        ProbeWidgetParents("main-menu layout", ObjectField(menu, "Menu_Layout"));
+        ProbeWidgetParents("splash logo", ObjectField(menu, "Logo"));
+        ProbeWidgetParents("menu logo", ObjectField(menu, "LogoSmall"));
+        if (menu == g_main.widget) ProbeWidgetParents("join warning", MainStatusBlock());
     }
     ProbeImages();
     return true;
@@ -1296,6 +1357,14 @@ bool MenuOpen() {
 }
 
 bool TitleMenuShown() { return IsLive(g_main.widget) && MainPageActive(); }
+
+bool TitleWarningWidgetVisible() {
+    uint8_t visibility = kHidden;
+    bool visible = false;
+    return g_main.warningShown && IsLive(g_main.widget) && InViewport(g_main.widget) &&
+           WidgetVisibility(g_main.widget, visibility) && visibility != kHidden && visibility != kCollapsed &&
+           MainPageActive() && WidgetBool(MainStatusBlock(), "IsVisible", visible) && visible;
+}
 
 void TitleSavesChanged() {
     g_titleSavesChanged = true;

@@ -158,9 +158,9 @@ bool AssetReferences(const std::string& name, std::string& summary);
 // spawn-types / spawn-horde: the ambient spawner's live spawn types, and spawning from one next to the player.
 bool SpawnTypes(std::string& summary);
 bool SpawnHorde(ue::UObject* localPawn, const std::string& arg, std::string& summary);
-// wake-horde [info|generate N|activate|frenzy]: the nearest crowd group (a world horde) and ways to bring it
-// to the player.
-bool WakeHorde(ue::UObject* localPawn, const std::string& arg, double now, std::string& summary);
+using WorldTrace = int (*)(const ue::FVector&, const ue::FVector&, ue::FVector*, bool, ue::UObject*);
+// wake-horde: inspect or generate members; place-ground uses the game's existing collision trace.
+bool WakeHorde(ue::UObject* localPawn, const std::string& arg, double now, WorldTrace trace, std::string& summary);
 void HordeTransformProbeTick(double now);
 // close-tutorial: closes an open tutorial popup (it pauses the game), as its Continue button does.
 bool CloseTutorial(std::string& summary);

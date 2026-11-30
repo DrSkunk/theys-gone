@@ -3,9 +3,9 @@
 
 The SSH command comes from THEYS_GONE_LAB_SSH (default "ssh"); THEYS_GONE_LAB_HOST names the host
 (omit it when the SSH command is a wrapper that already targets the lab PC). Files travel through the
-SSH connection's stdin and stdout, so nothing but ssh, tar and Python is needed on either side.
+SSH connection's stdin and stdout. See the lab README for the remote host's requirements.
 
-  labctl.py sync                         copy lab.sh, scenario.py and debug_control.py to the lab PC
+  labctl.py sync                         copy lab scripts, debug_control.py and fake_peer.py to the lab PC
   labctl.py run <scenario> [--asi F]     sync, upload the build and start the scenario as a user unit
   labctl.py status | wait [--timeout S]  the running scenario's progress
   labctl.py fetch [--dest DIR] [RUN]     copy an archived run (default: the latest) here
@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import io
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -30,7 +31,7 @@ TOOLS = "~/TheysGone-lab-tools"
 ARCHIVE = "~/TheysGone-lab/archive"
 UNIT = "theys-gone-scenario"
 SYNCED = {"lab/lab.sh": "tools/lab/lab.sh", "lab/scenario.py": "tools/lab/scenario.py",
-          "debug_control.py": "tools/debug_control.py"}
+          "debug_control.py": "tools/debug_control.py", "fake_peer.py": "tools/fake_peer.py"}
 
 
 def ssh_command() -> list[str]:
@@ -46,15 +47,28 @@ def remote(script: str, *, data: bytes | None = None, capture: bool = False,
                           capture_output=capture, check=check)
 
 
-def upload(files: dict[str, bytes]) -> None:
-    """Writes files (paths relative to the tools directory) on the lab PC through one tar stream."""
+def upload(files: dict[str, bytes], *, after: str = "") -> None:
+    """Deploys tools only while no scenario is active, then optionally starts one under the same lock."""
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         for name, content in files.items():
             info = tarfile.TarInfo(name)
             info.size, info.mode, info.mtime = len(content), 0o755, int(time.time())
             archive.addfile(info, io.BytesIO(content))
-    remote(f"mkdir -p {TOOLS} && tar -xf - -C {TOOLS}", data=buffer.getvalue())
+    script = (f"set -eu; tools={TOOLS}; mkdir -p \"$tools\"; "
+              "exec 9>\"$tools/.deploy.lock\"; "
+              "command -v flock >/dev/null || { echo 'flock is required' >&2; exit 1; }; "
+              "flock -n 9 || { echo 'a lab deployment is already running' >&2; exit 1; }; "
+              f"state=$(systemctl --user show {UNIT} --property=ActiveState --value) || "
+              "{ echo 'cannot check the scenario service' >&2; exit 1; }; "
+              "case \"$state\" in inactive|failed) ;; "
+              "active|activating|deactivating|reloading|refreshing) "
+              "echo 'a scenario is already running' >&2; exit 1 ;; "
+              "*) echo \"unknown scenario service state: $state\" >&2; exit 1 ;; esac; "
+              "tar -xf - -C \"$tools\"")
+    if after:
+        script += f"; {after}"
+    remote(script, data=buffer.getvalue())
 
 
 def cmd_sync(_args) -> None:
@@ -63,19 +77,25 @@ def cmd_sync(_args) -> None:
 
 
 def cmd_run(args) -> None:
+    name = scenario_name(args.scenario)
     if args.build:
         subprocess.run(["make", "-C", str(REPO), "build"], check=True)
     asi = Path(args.asi)
     files = {target: (REPO / source).read_bytes() for target, source in SYNCED.items()}
     files["TheysGone-current.asi"] = asi.read_bytes()
-    upload(files)
-    out = f"$HOME/TheysGone-lab/scenario-{args.scenario}.out"
+    out = f'"$HOME/TheysGone-lab/scenario-{name}.out"'
     config = f"-E THEYS_GONE_LAB_CONFIG={shlex.quote(' '.join(args.config))} " if args.config else ""
-    remote(f"systemctl --user reset-failed {UNIT} 2>/dev/null; "
-           f"systemctl --user is-active --quiet {UNIT} && {{ echo 'a scenario is already running' >&2; exit 1; }}; "
-           f"systemd-run --user --unit={UNIT} --collect {config}-p StandardOutput=truncate:{out} "
-           f"-p StandardError=append:{out} python3 {TOOLS}/lab/scenario.py run {shlex.quote(args.scenario)} "
-           f"--asi {TOOLS}/TheysGone-current.asi && echo started {args.scenario}: {out}")
+    launch = (f"systemctl --user reset-failed {UNIT} 2>/dev/null || true; "
+              f"systemd-run --user --unit={UNIT} --collect {config}-p StandardOutput=truncate:{out} "
+              f"-p StandardError=append:{out} python3 {TOOLS}/lab/scenario.py run {shlex.quote(name)} "
+              f"--asi {TOOLS}/TheysGone-current.asi; echo started {shlex.quote(name)}: {out}")
+    upload(files, after=launch)
+
+
+def scenario_name(value: str) -> str:
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", value):
+        raise argparse.ArgumentTypeError("scenario names use lowercase letters, digits and dashes")
+    return value
 
 
 def cmd_status(_args) -> None:
@@ -87,14 +107,35 @@ def cmd_wait(args) -> None:
     deadline = time.monotonic() + args.timeout
     seen = 0
     while True:
-        result = remote(f"systemctl --user is-active --quiet {UNIT}; echo $?; "
-                        f"cat $(ls -t ~/TheysGone-lab/scenario-*.out | head -1)", capture=True, check=False)
-        head, _, body = result.stdout.decode(errors="replace").partition("\n")
+        script = (f"set -eu; state=$(systemctl --user show {UNIT} --property=ActiveState --value); "
+                  "printf '%s\\n' \"$state\"; "
+                  "out=$(ls -t \"$HOME\"/TheysGone-lab/scenario-*.out 2>/dev/null | head -1); "
+                  "[ -n \"$out\" ] || { echo 'no scenario output found' >&2; exit 1; }; "
+                  "cat -- \"$out\"")
+        try:
+            result = remote(script, capture=True)
+        except subprocess.CalledProcessError as error:
+            detail = (error.stderr or b"").decode(errors="replace").strip()
+            sys.exit(f"cannot read scenario state: {detail or f'SSH exited {error.returncode}'}")
+        head, separator, body = result.stdout.decode(errors="replace").partition("\n")
+        state = head.strip()
+        if not separator or state not in ("active", "activating", "deactivating", "reloading",
+                                           "refreshing", "inactive", "failed"):
+            sys.exit(f"cannot determine scenario state: {state!r}")
         lines = body.splitlines()
         for line in lines[seen:]:
             print(line, flush=True)
         seen = len(lines)
-        if head.strip() != "0":
+        if state in ("inactive", "failed"):
+            verdict = re.fullmatch(r"(PASS|FAIL|INCOMPLETE): [a-z][a-z0-9-]* \(.+\)", lines[-1]) if lines else None
+            if not verdict:
+                sys.exit("scenario stopped without a final verdict")
+            if verdict[1] == "FAIL":
+                sys.exit(1)
+            if verdict[1] == "INCOMPLETE":
+                sys.exit(2)
+            if state == "failed":
+                sys.exit("scenario service failed after reporting PASS")
             return
         if time.monotonic() >= deadline:
             sys.exit("still running")
@@ -103,14 +144,17 @@ def cmd_wait(args) -> None:
 
 def cmd_fetch(args) -> None:
     run = args.run or remote(f"cat {ARCHIVE}/latest", capture=True).stdout.decode().strip()
-    run = run if run.startswith("/") else f"{ARCHIVE}/{run}"
+    directory, name = os.path.split(run)
+    if name in ("", ".", ".."):
+        sys.exit("invalid archived run")
+    directory = (shlex.quote(directory) if run.startswith("/") else
+                 f"{ARCHIVE}/{shlex.quote(directory or '.')}")
     dest = Path(args.dest)
     dest.mkdir(parents=True, exist_ok=True)
-    data = remote(f"tar -cf - -C {shlex.quote(os.path.dirname(run))} {shlex.quote(os.path.basename(run))}",
-                  capture=True).stdout
+    data = remote(f"tar -cf - -C {directory} -- {shlex.quote(name)}", capture=True).stdout
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
         archive.extractall(dest, filter="data")
-    print(dest / os.path.basename(run))
+    print(dest / name)
 
 
 def cmd_lab(args) -> None:
@@ -118,8 +162,10 @@ def cmd_lab(args) -> None:
 
 
 def cmd_shot(args) -> None:
-    remote(f"{TOOLS}/lab/lab.sh shot {shlex.quote(args.instance)} /tmp/labctl-shot.png >/dev/null")
-    Path(args.out).write_bytes(remote("cat /tmp/labctl-shot.png && rm -f /tmp/labctl-shot.png", capture=True).stdout)
+    script = ("shot=$(mktemp -t theys-gone-lab-shot.XXXXXXXX) || exit 1; "
+              "trap 'rm -f -- \"$shot\"' EXIT; "
+              f"{TOOLS}/lab/lab.sh shot {shlex.quote(args.instance)} \"$shot\" >/dev/null && cat \"$shot\"")
+    Path(args.out).write_bytes(remote(script, capture=True).stdout)
     print(args.out)
 
 
@@ -134,7 +180,7 @@ def main(argv: list[str] | None = None) -> None:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("sync")
     run = sub.add_parser("run")
-    run.add_argument("scenario")
+    run.add_argument("scenario", type=scenario_name)
     run.add_argument("--asi", default=str(REPO / "package" / "TheysGone.asi"))
     run.add_argument("--build", action="store_true", help="make build first")
     run.add_argument("--config", nargs="*", default=[], metavar="KEY=VALUE",

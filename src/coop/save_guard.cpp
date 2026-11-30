@@ -20,6 +20,9 @@ using namespace savepolicy;
 
 using CreateFileWFn = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 using CreateFileAFn = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+using CreateFileMappingWFn = HANDLE(WINAPI*)(HANDLE, LPSECURITY_ATTRIBUTES, DWORD, DWORD, DWORD, LPCWSTR);
+using CreateFileMappingAFn = HANDLE(WINAPI*)(HANDLE, LPSECURITY_ATTRIBUTES, DWORD, DWORD, DWORD, LPCSTR);
+using WriteFileFn = BOOL(WINAPI*)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
 using DeleteFileWFn = BOOL(WINAPI*)(LPCWSTR);
 using MoveFileWFn = BOOL(WINAPI*)(LPCWSTR, LPCWSTR);
 using GetFileAttributesWFn = DWORD(WINAPI*)(LPCWSTR);
@@ -33,6 +36,9 @@ using SetFileInformationByHandleFn = BOOL(WINAPI*)(HANDLE, FILE_INFO_BY_HANDLE_C
 struct Real {
     CreateFileWFn createFileW = CreateFileW;
     CreateFileAFn createFileA = CreateFileA;
+    CreateFileMappingWFn createFileMappingW = CreateFileMappingW;
+    CreateFileMappingAFn createFileMappingA = CreateFileMappingA;
+    WriteFileFn writeFile = WriteFile;
     DeleteFileWFn deleteFileW = DeleteFileW;
     MoveFileWFn moveFileW = MoveFileW;
     GetFileAttributesWFn getFileAttributesW = GetFileAttributesW;
@@ -44,12 +50,33 @@ struct Real {
     SetFileInformationByHandleFn setFileInformationByHandle = SetFileInformationByHandle;
 } real;
 
-std::wstring g_root, g_discard;
+std::wstring g_root, g_sandbox, g_discard, g_recovery;
+uint64_t g_recoverySerial = 0;
+bool g_blocked = false;
 SRWLOCK g_lock = SRWLOCK_INIT;
+SRWLOCK g_transition = SRWLOCK_INIT;
 std::set<std::wstring> g_deleted; // lower-case relative paths deleted during this session
 std::set<std::wstring> g_pinned;  // lower-case adopted names protected until the next load completes
-std::atomic<bool> g_installed{false}, g_active{false}, g_exclusive{false};
+std::atomic<bool> g_installed{false}, g_active{false}, g_exclusive{false}, g_adopted{false};
 std::atomic<int> g_notes{0}, g_readNotes{0}, g_trace{0};
+
+// A file operation must finish mapping and opening before a sandbox transition can replace its files.
+struct FileOperation {
+    FileOperation() { AcquireSRWLockShared(&g_transition); }
+    ~FileOperation() {
+        DWORD error = GetLastError();
+        ReleaseSRWLockShared(&g_transition);
+        SetLastError(error);
+    }
+    FileOperation(const FileOperation&) = delete;
+    FileOperation& operator=(const FileOperation&) = delete;
+};
+struct SandboxTransition {
+    SandboxTransition() { AcquireSRWLockExclusive(&g_transition); }
+    ~SandboxTransition() { ReleaseSRWLockExclusive(&g_transition); }
+    SandboxTransition(const SandboxTransition&) = delete;
+    SandboxTransition& operator=(const SandboxTransition&) = delete;
+};
 
 struct Mapped {
     bool guarded = false;
@@ -89,6 +116,26 @@ void SetDeleted(const std::wstring& relative, bool deleted) {
     ReleaseSRWLockExclusive(&g_lock);
 }
 
+// Caller holds both the transition and bookkeeping locks exclusively.
+bool SwitchToRecovery(std::string& error) {
+    std::error_code code;
+    std::filesystem::create_directories(g_recovery, code);
+    auto next = std::filesystem::path(g_recovery) / std::to_wstring(++g_recoverySerial);
+    bool created = !code && std::filesystem::create_directory(next, code);
+    if (!created && !code) code = std::make_error_code(std::errc::file_exists);
+    if (created)
+        g_root = next.wstring();
+    else
+        error = code.message();
+    g_deleted.clear();
+    g_pinned.clear();
+    g_blocked = !created;
+    g_exclusive = !created;
+    g_adopted = false;
+    g_readNotes = 0;
+    return created;
+}
+
 std::string Narrow(const std::wstring& value) {
     std::string out;
     for (wchar_t c : value) out.push_back(c > 0 && c < 0x80 ? static_cast<char>(c) : '?');
@@ -106,6 +153,27 @@ void Note(const char* operation, const std::wstring& relative, const char* detai
 void Trace(const char* operation, const wchar_t* path, long result) {
     if (g_trace.load() <= 0 || --g_trace < 0) return;
     Log("save guard trace: %s %s -> %ld", operation, Narrow(path ? path : L"(null)").c_str(), result);
+}
+
+bool RefuseOriginalHandle(HANDLE file, const char* operation) {
+    if (!g_active || GetFileType(file) != FILE_TYPE_DISK) return false;
+    DWORD size = GetFinalPathNameByHandleW(file, nullptr, 0, FILE_NAME_NORMALIZED);
+    if (!size) {
+        Log("save guard: cannot identify a disk handle (error %lu); refusing %s", GetLastError(), operation);
+        return true;
+    }
+    std::wstring path(size, L'\0');
+    DWORD length = GetFinalPathNameByHandleW(file, path.data(), size, FILE_NAME_NORMALIZED);
+    if (!length || length >= size) {
+        DWORD error = length ? ERROR_INSUFFICIENT_BUFFER : GetLastError();
+        Log("save guard: cannot identify a disk handle (error %lu); refusing %s", error, operation);
+        return true;
+    }
+    path.resize(length);
+    auto relative = Guarded(path);
+    if (!relative) return false;
+    Note(operation, *relative, " (refused, opened before sandbox)");
+    return true;
 }
 
 void NotePinnedRead(const Mapped& mapped, DWORD access, DWORD disposition, HANDLE file, DWORD error) {
@@ -130,7 +198,7 @@ Mapped Map(const wchar_t* path, bool write, bool copyOnWrite) {
     if (!relative) return mapped;
     mapped.guarded = true;
     mapped.relative = *relative;
-    if (!SafeRelative(*relative)) {
+    if (g_blocked || !SafeRelative(*relative)) {
         mapped.refused = true;
         return mapped;
     }
@@ -155,8 +223,8 @@ Mapped Map(const wchar_t* path, bool write, bool copyOnWrite) {
     return mapped;
 }
 
-HANDLE WINAPI HookCreateFileW(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
-                              DWORD disposition, DWORD flags, HANDLE templateFile) {
+HANDLE CreateFileMapped(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
+                        DWORD disposition, DWORD flags, HANDLE templateFile) {
     if (!name) return real.createFileW(name, access, share, security, disposition, flags, templateFile);
     bool write = IsWriteOpen(access, disposition);
     auto mapped = Map(name, write, NeedsCopyOnWrite(disposition));
@@ -177,24 +245,62 @@ HANDLE WINAPI HookCreateFileW(LPCWSTR name, DWORD access, DWORD share, LPSECURIT
     return file;
 }
 
+HANDLE WINAPI HookCreateFileW(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
+                              DWORD disposition, DWORD flags, HANDLE templateFile) {
+    FileOperation operation;
+    return CreateFileMapped(name, access, share, security, disposition, flags, templateFile);
+}
+
 HANDLE WINAPI HookCreateFileA(LPCSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
                               DWORD disposition, DWORD flags, HANDLE templateFile) {
+    FileOperation operation;
     if (name) {
         int length = MultiByteToWideChar(CP_ACP, 0, name, -1, nullptr, 0);
         if (length > 0) {
             std::wstring wide(static_cast<size_t>(length), L'\0');
             MultiByteToWideChar(CP_ACP, 0, name, -1, wide.data(), length);
             if (Guarded(wide.c_str()))
-                return HookCreateFileW(wide.c_str(), access, share, security, disposition, flags, templateFile);
+                return CreateFileMapped(wide.c_str(), access, share, security, disposition, flags, templateFile);
         }
     }
     return real.createFileA(name, access, share, security, disposition, flags, templateFile);
 }
 
+BOOL WINAPI HookWriteFile(HANDLE file, LPCVOID buffer, DWORD size, LPDWORD written, LPOVERLAPPED overlapped) {
+    FileOperation operation;
+    if (RefuseOriginalHandle(file, "write")) {
+        if (written) *written = 0;
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return real.writeFile(file, buffer, size, written, overlapped);
+}
+
+HANDLE WINAPI HookCreateFileMappingW(HANDLE file, LPSECURITY_ATTRIBUTES attributes, DWORD protect,
+                                     DWORD maximumHigh, DWORD maximumLow, LPCWSTR name) {
+    FileOperation operation;
+    if (RefuseOriginalHandle(file, "create mapping")) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    return real.createFileMappingW(file, attributes, protect, maximumHigh, maximumLow, name);
+}
+
+HANDLE WINAPI HookCreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTES attributes, DWORD protect,
+                                     DWORD maximumHigh, DWORD maximumLow, LPCSTR name) {
+    FileOperation operation;
+    if (RefuseOriginalHandle(file, "create mapping")) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    return real.createFileMappingA(file, attributes, protect, maximumHigh, maximumLow, name);
+}
+
 BOOL WINAPI HookDeleteFileW(LPCWSTR name) {
+    FileOperation operation;
     auto relative = name ? Guarded(name) : std::nullopt;
     if (!relative) return real.deleteFileW(name);
-    if (!SafeRelative(*relative)) {
+    if (g_blocked || !SafeRelative(*relative)) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
@@ -203,8 +309,14 @@ BOOL WINAPI HookDeleteFileW(LPCWSTR name) {
         Note("delete", *relative, " (ignored, host save pinned)");
         return TRUE;
     }
-    bool existed = Exists(sandbox) || (!g_exclusive && !Deleted(*relative) && Exists(name));
-    if (Exists(sandbox)) real.deleteFileW(sandbox.c_str());
+    bool sandboxExists = Exists(sandbox);
+    bool existed = sandboxExists || (!g_exclusive && !Deleted(*relative) && Exists(name));
+    if (sandboxExists && !real.deleteFileW(sandbox.c_str())) {
+        DWORD error = GetLastError();
+        Note("delete", *relative, " (failed)");
+        SetLastError(error);
+        return FALSE;
+    }
     SetDeleted(*relative, true);
     Note("delete", *relative, existed ? "" : " (missing)");
     if (!existed) {
@@ -215,6 +327,7 @@ BOOL WINAPI HookDeleteFileW(LPCWSTR name) {
 }
 
 BOOL WINAPI HookMoveFileW(LPCWSTR from, LPCWSTR to) {
+    FileOperation operation;
     auto fromRelative = from ? Guarded(from) : std::nullopt;
     auto toRelative = to ? Guarded(to) : std::nullopt;
     if (!fromRelative && !toRelative) return real.moveFileW(from, to);
@@ -224,6 +337,10 @@ BOOL WINAPI HookMoveFileW(LPCWSTR from, LPCWSTR to) {
     }
     auto source = Map(from, false, false);
     auto target = toRelative ? Map(to, true, false) : Mapped{false, false, to, {}};
+    if (source.refused || target.refused) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     BOOL ok;
     // Never move a real save or a pinned host save; copy it instead and hide the original for the
     // rest of the session.
@@ -238,22 +355,33 @@ BOOL WINAPI HookMoveFileW(LPCWSTR from, LPCWSTR to) {
 }
 
 DWORD WINAPI HookGetFileAttributesW(LPCWSTR name) {
+    FileOperation operation;
     if (!name) return real.getFileAttributesW(name);
-    auto path = Map(name, false, false).path;
-    DWORD result = real.getFileAttributesW(path.c_str());
-    Trace("attributes", path.c_str(), static_cast<long>(result));
+    auto mapped = Map(name, false, false);
+    if (mapped.refused) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_FILE_ATTRIBUTES;
+    }
+    DWORD result = real.getFileAttributesW(mapped.path.c_str());
+    Trace("attributes", mapped.path.c_str(), static_cast<long>(result));
     return result;
 }
 
 BOOL WINAPI HookGetFileAttributesExW(LPCWSTR name, GET_FILEEX_INFO_LEVELS level, LPVOID info) {
+    FileOperation operation;
     if (!name) return real.getFileAttributesExW(name, level, info);
-    auto path = Map(name, false, false).path;
-    BOOL result = real.getFileAttributesExW(path.c_str(), level, info);
-    Trace("attributes-ex", path.c_str(), result);
+    auto mapped = Map(name, false, false);
+    if (mapped.refused) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    BOOL result = real.getFileAttributesExW(mapped.path.c_str(), level, info);
+    Trace("attributes-ex", mapped.path.c_str(), result);
     return result;
 }
 
 BOOL WINAPI HookSetFileAttributesW(LPCWSTR name, DWORD attributes) {
+    FileOperation operation;
     if (!name) return real.setFileAttributesW(name, attributes);
     auto mapped = Map(name, true, true);
     if (mapped.refused) {
@@ -264,6 +392,7 @@ BOOL WINAPI HookSetFileAttributesW(LPCWSTR name, DWORD attributes) {
 }
 
 BOOL WINAPI HookCreateDirectoryW(LPCWSTR name, LPSECURITY_ATTRIBUTES security) {
+    FileOperation operation;
     if (!name) return real.createDirectoryW(name, security);
     auto mapped = Map(name, true, false);
     if (mapped.refused) {
@@ -274,9 +403,10 @@ BOOL WINAPI HookCreateDirectoryW(LPCWSTR name, LPSECURITY_ATTRIBUTES security) {
 }
 
 BOOL WINAPI HookRemoveDirectoryW(LPCWSTR name) {
+    FileOperation operation;
     auto relative = name ? Guarded(name) : std::nullopt;
     if (!relative) return real.removeDirectoryW(name);
-    if (!SafeRelative(*relative)) {
+    if (g_blocked || !SafeRelative(*relative)) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
@@ -285,17 +415,28 @@ BOOL WINAPI HookRemoveDirectoryW(LPCWSTR name) {
 }
 
 HANDLE WINAPI HookFindFirstFileW(LPCWSTR pattern, LPWIN32_FIND_DATAW data) {
+    FileOperation operation;
     if (!pattern) return real.findFirstFileW(pattern, data);
     std::wstring value = pattern;
     Trace("find", pattern, g_exclusive);
+    auto mapped = Map(pattern, false, false);
+    if (mapped.refused) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
     // Exact lookups follow the sandbox; wildcard listings enumerate the real folder unless the host's
     // saves were adopted, in which case the sandbox is the only visible SaveGames folder.
     if (value.find_first_of(L"*?") == std::wstring::npos || g_exclusive)
-        return real.findFirstFileW(Map(pattern, false, false).path.c_str(), data);
+        return real.findFirstFileW(mapped.path.c_str(), data);
     return real.findFirstFileW(pattern, data);
 }
 
 BOOL WINAPI HookSetFileInformationByHandle(HANDLE file, FILE_INFO_BY_HANDLE_CLASS type, LPVOID info, DWORD size) {
+    FileOperation operation;
+    if (RefuseOriginalHandle(file, "set file information")) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     if ((type != FileRenameInfo && type != static_cast<FILE_INFO_BY_HANDLE_CLASS>(22)) || !info ||
         size < offsetof(FILE_RENAME_INFO, FileName))
         return real.setFileInformationByHandle(file, type, info, size);
@@ -362,13 +503,19 @@ bool Patch(HMODULE module, const char* function, Fn hook, Fn& original) {
 } // namespace
 
 bool InstallSaveGuard(const std::wstring& sandboxRoot) {
-    g_root = Normalize(sandboxRoot);
-    g_discard = g_root + L"-discard";
+    g_sandbox = Normalize(sandboxRoot);
+    g_root = g_sandbox;
+    g_discard = g_sandbox + L"-discard";
+    g_recovery = g_sandbox + L"-recovery";
     HMODULE exe = GetModuleHandleW(nullptr);
     // Write paths are mandatory; without them the real saves would not be protected.
     bool ok = Patch(exe, "CreateFileW", HookCreateFileW, real.createFileW) &&
+              Patch(exe, "WriteFile", HookWriteFile, real.writeFile) &&
+              Patch(exe, "CreateFileMappingW", HookCreateFileMappingW, real.createFileMappingW) &&
+              Patch(exe, "CreateFileMappingA", HookCreateFileMappingA, real.createFileMappingA) &&
               Patch(exe, "DeleteFileW", HookDeleteFileW, real.deleteFileW) &&
-              Patch(exe, "MoveFileW", HookMoveFileW, real.moveFileW);
+              Patch(exe, "MoveFileW", HookMoveFileW, real.moveFileW) &&
+              Patch(exe, "SetFileInformationByHandle", HookSetFileInformationByHandle, real.setFileInformationByHandle);
     if (!ok) {
         Log("save guard: FAILED to install write hooks; joining a host will not protect your saves");
         return false;
@@ -380,19 +527,23 @@ bool InstallSaveGuard(const std::wstring& sandboxRoot) {
     Patch(exe, "CreateDirectoryW", HookCreateDirectoryW, real.createDirectoryW);
     Patch(exe, "RemoveDirectoryW", HookRemoveDirectoryW, real.removeDirectoryW);
     Patch(exe, "FindFirstFileW", HookFindFirstFileW, real.findFirstFileW);
-    Patch(exe, "SetFileInformationByHandle", HookSetFileInformationByHandle, real.setFileInformationByHandle);
     g_installed = true;
     Log("save guard: hooks ready (passthrough until you join a host)");
     return true;
 }
 
 bool SaveGuardEnable() {
+    SandboxTransition transition;
     if (g_active) return true;
     if (!g_installed) return false;
+    g_root = g_sandbox;
+    g_recoverySerial = 0;
+    g_blocked = false;
     std::error_code error;
     std::filesystem::remove_all(g_discard, error);
-    std::filesystem::remove_all(g_root, error);
-    std::filesystem::create_directories(g_discard, error);
+    if (!error) std::filesystem::remove_all(g_sandbox, error);
+    if (!error) std::filesystem::remove_all(g_recovery, error);
+    if (!error) std::filesystem::create_directories(g_discard, error);
     if (!error) std::filesystem::create_directories(g_root, error);
     if (error) {
         Log("save guard: cannot prepare sandbox %s (%s)", Narrow(g_root).c_str(), error.message().c_str());
@@ -404,7 +555,7 @@ bool SaveGuardEnable() {
 }
 
 bool SaveGuardActive() { return g_active; }
-bool SaveGuardAdopted() { return g_exclusive; }
+bool SaveGuardAdopted() { return g_adopted; }
 
 bool SaveGuardPinned() {
     AcquireSRWLockShared(&g_lock);
@@ -414,6 +565,7 @@ bool SaveGuardPinned() {
 }
 
 bool SaveGuardAdopt(const std::vector<AdoptedFile>& files, std::string& error) {
+    SandboxTransition transition;
     if (!g_active) {
         error = "save guard is not active";
         return false;
@@ -423,35 +575,77 @@ bool SaveGuardAdopt(const std::vector<AdoptedFile>& files, std::string& error) {
             error = "invalid file name";
             return false;
         }
-    // Publish the new contents under the lock so no game read sees a half-written bundle.
+    // Keep deletion and pin bookkeeping synchronized while replacing the files.
     AcquireSRWLockExclusive(&g_lock);
     std::error_code code;
-    for (const auto& entry : std::filesystem::directory_iterator(g_root, code)) {
-        std::error_code ignored;
-        std::filesystem::remove_all(entry.path(), ignored);
+    std::vector<std::filesystem::path> old;
+    for (std::filesystem::directory_iterator it(g_root, code), end; !code && it != end; it.increment(code))
+        old.push_back(it->path());
+    for (const auto& path : old) {
+        if (code) break;
+        std::filesystem::remove_all(path, code);
     }
     bool ok = !code;
+    if (!ok) error = "cannot clear sandbox: " + code.message();
     for (const auto& file : files) {
         if (!ok) break;
         std::ofstream out(std::filesystem::path(SandboxPath(g_root, file.name)), std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char*>(file.data.data()), static_cast<std::streamsize>(file.data.size()));
+        out.close();
         ok = static_cast<bool>(out);
         if (!ok) error = "cannot write " + Narrow(file.name);
     }
-    g_deleted.clear();
-    g_pinned.clear();
-    if (ok)
+    bool recovered = false;
+    if (ok) {
+        g_deleted.clear();
+        g_pinned.clear();
         for (const auto& file : files) g_pinned.insert(LowerCopy(file.name));
-    g_exclusive = true; // even on failure, never fall back to the guest's own saves
-    g_readNotes = 0;
+        g_blocked = false;
+        g_exclusive = true;
+        g_adopted = true;
+        g_readNotes = 0;
+    } else {
+        std::string recoveryError;
+        recovered = SwitchToRecovery(recoveryError);
+        if (!recovered) error += "; recovery sandbox unavailable: " + recoveryError;
+    }
     ReleaseSRWLockExclusive(&g_lock);
     if (!ok && error.empty()) error = "cannot clear sandbox";
-    Log("save guard: %s %u host save files; real SaveGames folder hidden%s", ok ? "adopted" : "FAILED to adopt",
-        static_cast<unsigned>(files.size()), ok ? ", pinned until the next load" : "");
+    if (ok)
+        Log("save guard: adopted %u host save files; real SaveGames folder hidden, pinned until the next load",
+            static_cast<unsigned>(files.size()));
+    else if (recovered)
+        Log("save guard: FAILED to adopt %u host save files; recovery sandbox active; own saves readable, writes protected",
+            static_cast<unsigned>(files.size()));
+    else
+        Log("save guard: FAILED to adopt %u host save files; recovery sandbox unavailable; SaveGames access blocked: %s",
+            static_cast<unsigned>(files.size()), error.c_str());
     return ok;
 }
 
+bool SaveGuardRecover(std::string& error) {
+    SandboxTransition transition;
+    if (!g_active) {
+        error = "save guard is not active";
+        return false;
+    }
+    if (g_blocked) {
+        error = "recovery sandbox unavailable; SaveGames access remains blocked";
+        return false;
+    }
+    if (!g_exclusive) return true;
+    AcquireSRWLockExclusive(&g_lock);
+    bool recovered = SwitchToRecovery(error);
+    ReleaseSRWLockExclusive(&g_lock);
+    if (recovered)
+        Log("save guard: failed transfer; recovery sandbox active; own saves readable, writes protected");
+    else
+        Log("save guard: failed transfer; recovery sandbox unavailable; SaveGames access blocked: %s", error.c_str());
+    return recovered;
+}
+
 void SaveGuardLoaded() {
+    SandboxTransition transition;
     AcquireSRWLockExclusive(&g_lock);
     bool had = !g_pinned.empty();
     g_pinned.clear();
@@ -462,11 +656,14 @@ void SaveGuardLoaded() {
 void SaveGuardTrace(int calls) { g_trace = calls; }
 
 void SaveGuardRelease() {
+    SandboxTransition transition;
     if (!g_active) return;
     AcquireSRWLockExclusive(&g_lock);
     g_pinned.clear();
     g_deleted.clear();
     g_exclusive = false;
+    g_adopted = false;
+    g_blocked = false;
     g_active = false;
     ReleaseSRWLockExclusive(&g_lock);
     g_notes = 0;

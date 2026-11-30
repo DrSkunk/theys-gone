@@ -30,6 +30,37 @@ win64() { echo "$(dir_of "$1")/game/BendGame/Binaries/Win64"; }
 unit_of() { echo "theys-gone-lab-$1"; }
 running() { systemctl --user is-active --quiet "$(unit_of "$1")"; }
 
+require_game_exited() {
+    local name="$1" status pids pid args expected wine_path
+    expected="$(win64 "$name")/DaysGone.exe"
+    wine_path="Z:${expected//\//\\}"
+    if pids="$(pgrep -x DaysGone.exe)"; then
+        [ -n "$pids" ] || die "cannot check whether $name has exited (no process IDs)"
+        for pid in $pids; do
+            [[ "$pid" =~ ^[0-9]+$ ]] || die "cannot check whether $name has exited (invalid process ID)"
+            args="$(ps -ww -p "$pid" -o args=)" || die "cannot inspect game process $pid"
+            [ -n "$args" ] || die "cannot inspect game process $pid"
+            if [[ "$args" == "$expected" || "$args" == "$expected "* ||
+                  "$args" == "$wine_path" || "$args" == "$wine_path "* ]]; then
+                die "$name is still running; quit the game through its menu first"
+            fi
+        done
+    else
+        status=$?
+        [ "$status" -eq 1 ] || die "cannot check whether $name has exited (pgrep status $status)"
+    fi
+}
+
+service_state() {
+    local name="$1" state
+    state="$(systemctl --user show "$(unit_of "$name")" --property=ActiveState --value)" ||
+        die "cannot check $name's lab service"
+    case "$state" in
+        active|activating|deactivating|reloading|refreshing|inactive|failed) echo "$state" ;;
+        *) die "cannot check $name's lab service (state: $state)" ;;
+    esac
+}
+
 # The gamescope Wayland socket and X display of a running instance, from its gamescope log.
 gamescope_socket() {
     sed -n "s/.*Running compositor on wayland display '\([^']*\)'.*/\1/p" "$(dir_of "$1")/gamescope.log" | tail -1
@@ -97,9 +128,11 @@ cmd_create() {
 }
 
 cmd_destroy() {
-    local name="${1:?instance name}" dir
+    local name="${1:?instance name}" dir state
     dir="$(dir_of "$name")"
-    running "$name" && die "$name is running (lab.sh stop $name first)"
+    require_game_exited "$name"
+    state="$(service_state "$name")"
+    [[ "$state" == inactive || "$state" == failed ]] || die "$name's lab service is still active (lab.sh stop $name first)"
     [ -d "$dir" ] || die "no instance $name"
     [[ "$dir" == "$LAB"/* ]] || die "refusing to remove $dir"
     rm -rf --one-file-system "$dir"
@@ -155,7 +188,7 @@ cmd_deploy() {
 
 # start <name> [--steam-home DIR]
 cmd_start() {
-    local name="${1:?instance name}" dir steam_home="" inner
+    local name="${1:?instance name}" dir steam_home="" inner state
     shift
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -166,7 +199,9 @@ cmd_start() {
     need gamescope
     dir="$(dir_of "$name")"
     [ -d "$dir" ] || die "no instance $name"
-    running "$name" && die "$name is already running"
+    require_game_exited "$name"
+    state="$(service_state "$name")"
+    [[ "$state" == inactive || "$state" == failed ]] || die "$name's lab service is already running"
     if [ -n "$steam_home" ]; then
         seed_saves "$dir" "$(steam_account "$steam_home/.local/share/Steam")"
     else
@@ -210,14 +245,21 @@ cmd_start() {
 }
 
 cmd_stop() {
-    local name="${1:?instance name}"
-    running "$name" || { echo "$name is not running"; return 0; }
-    systemctl --user stop "$(unit_of "$name")"
-    for _ in $(seq 1 30); do
-        pgrep -f "$(win64 "$name")/DaysGone[.]exe" >/dev/null || { echo "stopped $name"; return 0; }
-        sleep 2
-    done
-    die "$name did not exit"
+    local name="${1:?instance name}" state working_directory
+    require_game_exited "$name"
+    state="$(service_state "$name")"
+    if [[ "$state" != inactive && "$state" != failed ]]; then
+        working_directory="$(systemctl --user show "$(unit_of "$name")" --property=WorkingDirectory --value)" ||
+            die "cannot check $name's lab service working directory"
+        [[ "$working_directory" == "$(win64 "$name")" ]] ||
+            die "$name's lab service belongs to a different instance; refusing to stop it"
+        require_game_exited "$name"
+        systemctl --user stop "$(unit_of "$name")" || die "cannot stop $name's lab service"
+        state="$(service_state "$name")"
+        [[ "$state" == inactive || "$state" == failed ]] || die "$name's lab service did not exit"
+    fi
+    require_game_exited "$name"
+    echo "$name is not running"
 }
 
 # key <name> <xdotool key names...>, sent to the instance's own X display only.
@@ -288,22 +330,26 @@ cmd_enter() {
     done
     until cmd_debug "$name" continue-title 2>/dev/null | grep -q '^ok'; do
         [ $((SECONDS - start)) -lt "$timeout" ] || die "$name: Continue never became available"
-        # Enter passes the splash; on a title menu without Continue it would start a new game instead.
+        # Down can dismiss the splash without confirming a potentially unsafe title-menu row.
         if grep -q "native ui: Continue refused" "$log"; then
             die "$name: the title menu offers no Continue (no saves for this Steam account?)"
         fi
-        cmd_key "$name" Return
+        cmd_key "$name" Down
         sleep 6
     done
     while :; do
-        cmd_debug "$name" status >/dev/null 2>&1 || true
-        sleep 1
-        local line
-        line="$(grep 'debug: status' "$log" | tail -1)"
-        case "$line" in
-            *playerHealth=0.000*|"") ;;
-            *) echo "$name in gameplay: ${line#*debug: }"; return 0 ;;
-        esac
+        local offset line health
+        offset="$(wc -c < "$log")"
+        if cmd_debug "$name" status >/dev/null 2>&1; then
+            line="$(tail -c "+$((offset + 1))" "$log" | grep 'debug: status' | tail -1 || true)"
+            if [[ "$line" =~ playerHealth=([-+]?[0-9]+([.][0-9]+)?) ]]; then
+                health="${BASH_REMATCH[1]}"
+                if awk -v health="$health" 'BEGIN { exit !(health > 0) }'; then
+                    echo "$name in gameplay: ${line#*debug: }"
+                    return 0
+                fi
+            fi
+        fi
         [ $((SECONDS - start)) -lt "$timeout" ] || die "$name: no gameplay after ${timeout}s"
         sleep 5
     done
@@ -350,7 +396,8 @@ lab.sh - headless Days Gone instances (lab: $LAB, base: $BASE)
   shot <name> <out.png>          screenshot through gamescope
   debug <name> <command> [...]   tools/debug_control.py against the instance
   log <name> [tail args]         show TheysGone.log
-  stop <name> | destroy <name> | list
+  stop <name>                    stop lab helpers only after the game has exited; never kills the game
+  destroy <name> | list
   steam-login <dir>              one-time: sign a sandboxed Steam client in to another account
 EOF
 }

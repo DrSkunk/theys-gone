@@ -5300,13 +5300,13 @@ void HordeTransformProbeTick(double now) {
     g_hordeTransformUntil = 0;
 }
 
-// wake-horde [info | generate N | manager N | place | activate | frenzy | scan | hibernate N | members | move | promote | burn]:
+// wake-horde [info | generate N | manager N | place | place-ground | poi-info | activate | frenzy | scan | hibernate N | members | move | promote | burn]:
 // the nearest non-global crowd group (horde groups first) with its generators and controller; generate asks its first generator for N
 // members 20 m ahead of the player that chase the player; manager asks the crowd manager for N members of the
 // group there; activate turns every generator on with a 300 m activation radius; frenzy sets the group's
 // controller frenzied. The nearest group can be a horde sub-map's empty Horde_Group blueprint while its
 // generators belong to the Horde*_HordeGroup next to it; scan and hibernate go through the generators instead.
-bool WakeHorde(UObject* localPawn, const std::string& arg, double now, std::string& summary) {
+bool WakeHorde(UObject* localPawn, const std::string& arg, double now, WorldTrace trace, std::string& summary) {
     std::string mode = "info";
     int count = 10;
     {
@@ -5316,11 +5316,12 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, std::stri
         if (words >> m) mode = m;
         if (words >> c) count = std::max(1, std::min(60, c));
     }
-    if (mode != "info" && mode != "generate" && mode != "manager" && mode != "place" &&
+    if (mode != "info" && mode != "generate" && mode != "manager" && mode != "place" && mode != "place-ground" &&
+        mode != "poi-info" &&
         mode != "activate" && mode != "frenzy" &&
         mode != "scan" && mode != "hibernate" && mode != "members" && mode != "move" && mode != "promote" &&
         mode != "burn") {
-        summary = "mode must be info, generate, manager, place, activate, frenzy, scan, hibernate, members, move, promote or burn";
+        summary = "mode must be info, generate, manager, place, place-ground, poi-info, activate, frenzy, scan, hibernate, members, move, promote or burn";
         return false;
     }
     auto me = ActorLocation(localPawn);
@@ -5330,7 +5331,7 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, std::stri
     if (mode == "hibernate") return WakeHibernating(localPawn, me, count, summary);
     UObject* group = nullptr;
     float best = 1e30f;
-    if (mode == "place") {
+    if (mode == "place" || mode == "place-ground" || mode == "poi-info") {
         for (auto generator : LiveOf("BendCrowdGenerator")) {
             UObject* owner = PropOr<UObject*>(generator, "Group", nullptr);
             if (!IsLive(owner)) owner = ResolveWeak(PropOr<uint64_t>(generator, "GroupPtr", 0));
@@ -5361,6 +5362,36 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, std::stri
         FullName(group).c_str(), best / 100, IntCall(group, "GetNumMembers"), IntCall(group, "GetNumMembersAlive"),
         IntCall(group, "GetNumMembersEverSpawned"), IntCall(group, "GetNumMembersDied"),
         IsLive(controller) ? FullName(controller).c_str() : "none", static_cast<int>(generators.size()));
+    if (mode == "poi-info") {
+        Call current(group, "GetPOI");
+        if (!current.invoke()) { summary = "could not read the group POI"; return false; }
+        UObject* active = current.get<UObject*>("ReturnValue");
+        Log("horde-poi: group current POI %s", IsLive(active) ? FullName(active).c_str() : "none");
+        struct Candidate { UObject* actor; UObject* component; FVector location; float distance; };
+        std::vector<Candidate> candidates;
+        auto componentClass = FindClass("BendCrowdPOIComponent");
+        if (!componentClass || !FindClass("BendCrowdPOI")) { summary = "crowd POI classes unavailable"; return false; }
+        for (auto poi : LiveOf("BendCrowdPOI")) {
+            Call location(poi, "K2_GetActorLocation");
+            if (!location.invoke()) continue;
+            UObject* component = PropOr<UObject*>(poi, "POIComponent", nullptr);
+            if (!IsLive(component) || !IsA(component, componentClass)) continue;
+            auto position = location.get<FVector>("ReturnValue");
+            if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z)) continue;
+            candidates.push_back({poi, component, position, Distance(position, me)});
+        }
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; });
+        for (size_t i = 0; i < candidates.size() && i < 16; ++i) {
+            const auto& poi = candidates[i];
+            Log("horde-poi: actor %s at %.0f %.0f %.0f, %.0f m from player; component %s, configured slots %d",
+                FullName(poi.actor).c_str(), poi.location.x, poi.location.y, poi.location.z, poi.distance / 100,
+                FullName(poi.component).c_str(), PropOr<int32_t>(poi.component, "NumSlots", -1));
+        }
+        summary = std::to_string(candidates.size()) + " live crowd POI actors with components; current " +
+                  (IsLive(active) ? FullName(active) : std::string("none"));
+        return true;
+    }
     for (size_t k = 0; k < generators.size() && k < 12; ++k) {
         auto g = generators[k];
         if (!IsLive(g)) continue;
@@ -5380,7 +5411,7 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, std::stri
         Log("wake-horde: crowd manager %s: max active members %d, any frenzied %d", FullName(manager).c_str(),
             IntCall(manager, "GetMaxCrowdMembersActive"), frenzied.invoke() && frenzied.get<bool>("ReturnValue"));
     }
-    if (mode == "manager" || mode == "place") {
+    if (mode == "manager" || mode == "place" || mode == "place-ground") {
         if (!manager) { summary = "no crowd manager"; return false; }
         Call facing(localPawn, "K2_GetActorRotation");
         float yaw = facing.invoke() ? facing.get<FRotator>("ReturnValue").yaw : 0.f;
@@ -5388,10 +5419,55 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, std::stri
         // FTransform: rotation quaternion, translation, scale, each padded to 16 bytes.
         struct alignas(16) Transform { float q[4]; float t[4]; float s[4]; };
         int called = 0;
-        int spawnCount = mode == "place" ? 1 : count;
+        bool placementProbe = mode == "place" || mode == "place-ground";
+        int spawnCount = placementProbe ? 1 : count;
         FVector probeTarget{};
+        std::vector<FVector> visibleLocations;
+        if (placementProbe) {
+            for (auto component : LiveOf("CrowdSkeletalMeshComponent")) {
+                Call visible(component, "IsVisible"), location(component, "K2_GetComponentLocation");
+                if (visible.invoke() && visible.get<bool>("ReturnValue") && location.invoke())
+                    visibleLocations.push_back(location.get<FVector>("ReturnValue"));
+            }
+        }
+        auto baselineDistance = [&](const FVector& target) {
+            float nearest = -1.f;
+            for (const auto& visible : visibleLocations) {
+                float d = Distance(visible, target);
+                if (nearest < 0.f || d < nearest) nearest = d;
+            }
+            return nearest;
+        };
+        if (mode == "place-ground") {
+            if (!trace) { summary = "world trace unavailable"; return false; }
+            bool found = false;
+            for (float distance : {6000.f, 4000.f, 2000.f}) {
+                for (int direction = 0; direction < 8; ++direction) {
+                    float angle = rad + 3.14159265f / 2.f + direction * 3.14159265f / 4.f;
+                    FVector point{me.x + std::cos(angle) * distance, me.y + std::sin(angle) * distance, me.z};
+                    FVector ground{};
+                    int hit = trace({point.x, point.y, point.z + 1500.f},
+                                    {point.x, point.y, point.z - 3000.f}, &ground, true, nullptr);
+                    if (hit < 0) { summary = "ground trace failed"; return false; }
+                    if (!hit) continue;
+                    FVector target{ground.x, ground.y, ground.z + 100.f};
+                    float baseline = baselineDistance(target);
+                    if (baseline <= 500.f) continue;
+                    probeTarget = target;
+                    g_hordeSpawnProbeBaselineDistance = baseline;
+                    Log("horde-spawn-probe: collision-supported target %.0f %.0f %.0f; ground z %.0f, "
+                        "baseline %.0f cm", target.x, target.y, target.z, ground.z, baseline);
+                    found = true;
+                    break;
+                }
+                if (found) break;
+            }
+            if (!found) { summary = "no isolated collision-supported spawn point"; return false; }
+        }
         for (int k = 0; k < spawnCount; ++k) {
-            FVector at = mode == "place"
+            FVector at = mode == "place-ground"
+                             ? probeTarget
+                             : mode == "place"
                              ? FVector{me.x - std::sin(rad) * 6000.f, me.y + std::cos(rad) * 6000.f, me.z}
                              : FVector{me.x + std::cos(rad) * 2000.f + (k % 5) * 150.f,
                                        me.y + std::sin(rad) * 2000.f + (k / 5) * 150.f, me.z};
@@ -5399,34 +5475,34 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, std::stri
             Transform tr{{0, 0, std::sin((rad + 3.14159265f) / 2), std::cos((rad + 3.14159265f) / 2)},
                          {at.x, at.y, at.z, 0},
                          {1, 1, 1, 0}};
-            if (mode == "place" && k == 0) {
-                g_hordeSpawnProbeBaselineDistance = 1e30f;
-                for (auto component : LiveOf("CrowdSkeletalMeshComponent")) {
-                    Call visible(component, "IsVisible"), location(component, "K2_GetComponentLocation");
-                    if (!visible.invoke() || !visible.get<bool>("ReturnValue") || !location.invoke()) continue;
-                    g_hordeSpawnProbeBaselineDistance =
-                        std::min(g_hordeSpawnProbeBaselineDistance,
-                                 Distance(location.get<FVector>("ReturnValue"), probeTarget));
-                }
-                if (g_hordeSpawnProbeBaselineDistance >= 1e30f) g_hordeSpawnProbeBaselineDistance = -1.f;
+            if (placementProbe && k == 0) {
+                g_hordeSpawnProbeBaselineDistance = baselineDistance(probeTarget);
                 g_hordeSpawnProbeTarget = probeTarget;
                 g_hordeSpawnProbeExistingHandles.clear();
                 UObject* crowdFunctions = FindDefaultObject("BendCrowdFunctionLibrary");
-                for (int bodyIndex = 0; IsLive(crowdFunctions) && bodyIndex < 256; ++bodyIndex) {
+                if (!IsLive(crowdFunctions)) { summary = "crowd handle library unavailable"; return false; }
+                for (int bodyIndex = 0; bodyIndex < 256; ++bodyIndex) {
                     Call getHandle(crowdFunctions, "GetCrowdMemberHandle");
-                    if (!getHandle.set("BodyIndex", bodyIndex).invoke()) break;
+                    if (!getHandle.set("BodyIndex", bodyIndex).invoke()) {
+                        summary = "could not capture existing crowd handles";
+                        return false;
+                    }
                     uint16_t member = getHandle.get<uint16_t>("ReturnValue");
                     if (member != kInvalidCrowdMemberHandle &&
                         std::find(g_hordeSpawnProbeExistingHandles.begin(), g_hordeSpawnProbeExistingHandles.end(),
                                   member) == g_hordeSpawnProbeExistingHandles.end())
                         g_hordeSpawnProbeExistingHandles.push_back(member);
                 }
+                if (g_hordeSpawnProbeExistingHandles.size() >= 256) {
+                    summary = "crowd handle scan is full";
+                    return false;
+                }
             }
             called += Call(manager, "GenerateCrowdMember").set("Transform", tr).set("Group", group).invoke() ? 1 : 0;
         }
         Log("wake-horde: after manager generate: members %d, alive %d, ever spawned %d", IntCall(group, "GetNumMembers"),
             IntCall(group, "GetNumMembersAlive"), IntCall(group, "GetNumMembersEverSpawned"));
-        if (mode == "place") {
+        if (placementProbe) {
             g_hordeSpawnProbeUntil = called ? now + 30.0 : 0;
             g_hordeSpawnProbeHandle = kInvalidCrowdMemberHandle;
             g_hordeSpawnProbeHandleResolved = false;
@@ -5435,7 +5511,8 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, std::stri
                 called ? "accepted" : "failed");
             std::string readback;
             bool read = called && HordeMembers(localPawn, me, "members", now, readback);
-            summary = "CrowdManagerActor.GenerateCrowdMember at 60 m right: " +
+            summary = std::string("CrowdManagerActor.GenerateCrowdMember at ") +
+                      (mode == "place-ground" ? "collision-supported target: " : "60 m right: ") +
                       std::string(called ? "accepted" : "failed") + (read ? "; " + readback : "");
             return called && read;
         }

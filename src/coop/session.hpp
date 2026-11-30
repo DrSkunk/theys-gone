@@ -154,7 +154,13 @@ struct View {
     std::vector<std::string> lanHosts;
     PlayerSettings settings;
     std::string notice; // save transfer, friendly fire or error status, shown under the page status
+    std::string titleWarning;
 };
+
+// Keep a title-screen join failure visible until another join begins or gameplay starts.
+inline bool NextJoinWarning(bool current, bool newJoin, bool inGame, bool failed) {
+    return !inGame && (failed || (current && !newJoin));
+}
 
 // Whether to open this player's own Steam lobby now. Hosting starts with gameplay, never on the title
 // menu, and not while playing on a borrowed (sandboxed) host save.
@@ -173,7 +179,7 @@ inline bool ShouldAutoHost(const AutoHostState& s) {
 // A guest leaves the session as soon as it is over, so it never waits on a host that is gone. On a borrowed
 // (sandboxed) host save the guest then returns to the main menu, since nothing it does there is kept.
 
-enum class GuestEnd : uint8_t { None, Left, HostEnded, HostGone, Unreachable };
+enum class GuestEnd : uint8_t { None, Left, HostEnded, HostGone, Unreachable, SaveFailed };
 
 constexpr double kHostGoneSeconds = 15;        // connected host silent this long: it is gone
 constexpr double kHostUnreachableSeconds = 20; // joined, but the host never answered
@@ -205,9 +211,13 @@ inline std::string GuestEndText(GuestEnd end, const std::string& host, bool sand
     case GuestEnd::HostEnded: text = (host.empty() ? "The host" : host) + " ended the session."; break;
     case GuestEnd::HostGone: text = (host.empty() ? "The host" : host) + " stopped responding; the session has ended."; break;
     case GuestEnd::Unreachable: text = "Couldn't reach " + name + "."; break;
+    case GuestEnd::SaveFailed: text = "Host save failed; the session has ended. See TheysGone.log for details."; break;
     default: return {};
     }
     if (!sandboxed) return text;
+    if (inGame && end == GuestEnd::SaveFailed)
+        return text + " Your own saves remain protected. Returning to the main menu in " +
+               std::to_string(static_cast<int>(kReturnToTitleSeconds)) + " s.";
     if (inGame)
         return text + " Nothing you do on this copy of their save is kept. Returning to the main menu in " +
                std::to_string(static_cast<int>(kReturnToTitleSeconds)) + " s, where your own save is available again.";

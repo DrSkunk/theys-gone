@@ -1,7 +1,9 @@
-.PHONY: test test-protocol mutation inspect build dist
+.PHONY: test test-protocol test-save-guard-build mutation inspect build dist
 
 VERSION ?= $(shell tr -d '[:space:]' < version.txt)
 DIST := dist/TheysGone-$(VERSION)
+WIN_CXX ?= x86_64-w64-mingw32-g++
+SAVE_GUARD_TEST_DIR := build/test-save-guard
 
 test: test-protocol
 	poetry run python -m unittest discover -s tools -p 'test_*.py' -v
@@ -10,6 +12,14 @@ test-protocol:
 	@bin=$$(mktemp /tmp/theys-gone-protocol.XXXXXX); \
 	trap 'rm -f "$$bin"' EXIT; \
 	$(CXX) -std=c++20 -Wall -Wextra -Werror tools/test_protocol.cpp -o "$$bin" && "$$bin"
+
+test-save-guard-build:
+	mkdir -p "$(SAVE_GUARD_TEST_DIR)"
+	$(WIN_CXX) -std=c++20 -O2 -Wall -Wextra -Werror -static -shared -DCOOP_SAVE_GUARD_TEST_DLL \
+		tools/test_save_guard_win.cpp src/coop/save_guard.cpp src/coop/save_transfer.cpp src/coop/log.cpp -lbcrypt \
+		-Wl,--out-implib,"$(SAVE_GUARD_TEST_DIR)/libsaveguard-test.a" -o "$(SAVE_GUARD_TEST_DIR)/saveguard-test.dll"
+	$(WIN_CXX) -std=c++20 -O2 -Wall -Wextra -Werror -static -municode tools/test_save_guard_win.cpp \
+		"$(SAVE_GUARD_TEST_DIR)/libsaveguard-test.a" -o "$(SAVE_GUARD_TEST_DIR)/saveguard-test.exe"
 
 # Each rule twin disables one save, story or mission rule; the tests must fail for every twin.
 mutation:

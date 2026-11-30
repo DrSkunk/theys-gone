@@ -20,7 +20,7 @@ or Steam.
 
 | Area | QA level | Evidence and limits |
 |---|---|---|
-| Sessions and players | two-PC | Two-PC UDP tests covered avatars and animation, held items, motorcycles, passenger riding, appearance, friendly fire, time and weather. On 2026-11-06 a no-INI two-PC Steam run covered JOIN A FRIEND, host-save transfer (7.5 MB in about 36 s, with Steam send-limit failures), avatars, PLAYER SETTINGS with a gamepad, teleport and passenger riding; the riding has known defects (item 4). Internet/NAT behavior and native Windows also remain unverified. The drop-in CO-OP menu (automatic friends lobby in gameplay, merged JOIN GAME list, automatic guest start on the title menu) replaced that menu afterwards, and a guest now leaves a session that has ended (protocol v14 goodbye, 15 s host silence, 20 s unanswered join) and returns from a borrowed host save to the main menu. The menu itself has not been rerun on two PCs. **Drop-in/out** is `automated` on one PC over LAN (2026-11-29, `dropinout` scenario, 26 of 26 checks): join from the title, leave with a goodbye, return through `GoToMainMenu` (`ClientReturnToMainMenu` hung), sandbox release and the guest's own save continuing, a hot rejoin from gameplay (in-place reload in about 30 s), a guest crash, and the host removing the departed avatar; both games' real saves were unchanged. Steam lobbies, two PCs and more than two players are untested. The `coop` scenario (2026-11-29, one PC, LAN, 50 of 50) covered flashlights both ways, time, weather, 8 debug-spawned enemies, the players 100–800 m apart, a guest checkpoint reload at the prologue's play-area edge (session, avatars and story held) and teleports both ways. |
+| Sessions and players | two-PC | Two-PC UDP tests covered avatars and animation, held items, motorcycles, passenger riding, appearance, friendly fire, time and weather. On 2026-11-06 a no-INI two-PC Steam run covered JOIN A FRIEND, host-save transfer (7.5 MB in about 36 s, with Steam send-limit failures), avatars, PLAYER SETTINGS with a gamepad, teleport and passenger riding; the riding has known defects (item 4). Internet/NAT behavior and native Windows also remain unverified. The drop-in CO-OP menu (automatic friends lobby in gameplay, merged JOIN GAME list, automatic guest start on the title menu) replaced that menu afterwards, and a guest now leaves a session that has ended (protocol v14 goodbye, 15 s host silence, 20 s unanswered join) and returns from a borrowed host save to the main menu. The menu itself has not been rerun on two PCs. **Drop-in/out** was exercised on one PC over LAN (2026-11-29, historical `dropinout` scenario): join from the title, leave with a goodbye, return through `GoToMainMenu` (`ClientReturnToMainMenu` hung), sandbox release and the guest's own save continuing, and hot rejoin from gameplay. A forced guest process termination triggered host timeout and avatar removal; it was not a natural crash. The current safety-preserving scenario skips crash injection. The guest's guarded saves and the base copy were unchanged at their checks. Steam lobbies, two PCs and more than two players are untested. The `coop` scenario (2026-11-29, one PC, LAN, 50 of 50) covered flashlights both ways, time, weather, 8 debug-spawned enemies, the players 100–800 m apart, a guest checkpoint reload at the prologue's play-area edge (session, avatars and story held) and teleports both ways. |
 | Host saves and story | two-PC (save transfer; catch-up of a debug-driven job start and completion) | Two PCs transferred and loaded a host save with the guest sandbox active. Forced divergence, an objective autosave, and one job's start/completion exercised catch-up. Full campaign progression and joining mid-mission need more testing. A running host story mission defers catch-up until a later host save. On one PC over LAN (2026-11-29) a guest joining inside the host's next mission trigger no longer starts that mission itself, and a host mission start kept the session (`story` scenario, 25 of 25). The story signature no longer follows position: open-world activities such as ambush zones activate as a player comes near, so they count only once complete (story datagram v4). The `catchup` scenario (2026-11-29, one PC, LAN, 26 of 26) covered catch-up in free roam: the host completed an open job and autosaved, and the guest reloaded onto that save in place and stood beside the host 31 s later; through a chained mission (PBC2 into PBC3) the guest waited without reloading and stayed connected. A host crash during that mission transition (the enemy stream read a freed pawn) is fixed. Guest catch-up after a host mission ends without chaining is untested: the mission-ending debug path did not end PBC3. A guest joining during a host story mission used to load the mission-start save and run the mission alone behind a black screen; the host now serves its open-world save during story missions, and the `midjoin` scenario (2026-11-29, one PC, LAN, 24 of 24) joined during PBC2 and stayed beside the host into PBC3. |
 | Enemies and free roam | two-PC (debug-spawned) | **Broken for natural enemies:** in the 2026-11-06 two-PC Steam run the host streamed no enemies at all while a swarm attacked; the guest had despawned its own AI and took damage from enemies it could not see (item 2). Earlier two-PC tests covered host-owned enemies, guest damage and split/regroup ownership using debug-spawned enemies. `FreeRoam=1` is opt-in and decided by the host. The v9 guest-side host proxy has **not** been proven to make naturally spawned guest-owned enemies attack and damage the host after regrouping. Lab `standin` (one PC): debug-spawned swarmers keep attacking the guest's stand-in after the host walks 60 m away, once the host stopped re-sending awareness to enemies already targeting it (that had stopped their swings). |
 | Mission policy | paired-lab | In a one-PC paired `OBR` test, a riding guest was let off and could not re-board while the story reserved the seat. In `AON1`, 9 of 13 Rippers targeted the stand-in before the stealth rule and 0 after. More missions and natural combat remain open. |
@@ -32,10 +32,13 @@ or Steam.
 Important limits for players:
 
 - A guest whose save sandbox cannot start leaves the session (one-PC lab run),
-  but the sandbox only covers the game executable's own file calls. Back up saves. After a session the
+  but the sandbox hooks only selected game-executable calls; pre-existing
+  mapped views and pending writes may bypass it. Back up saves. After a session the
   sandbox stays active until the guest is back on the title menu, then
-  releases so the guest's own saves load again. A cached transfer snapshot
-  may also lag a recent host save.
+  releases. A one-PC LAN test recovered the guest's different story progress
+  and found its guarded files unchanged during the session; other save contents
+  after solo reload and separate-PC recovery remain unverified. A cached
+  transfer snapshot may also lag a recent host save.
 - Missions, inventory, pickups and doors are not shared live.
   Completed-objective sync is on by default but experimental (tested on one
   job) and does not replace host-save catch-up. The host decides `HostSave`,
@@ -72,10 +75,59 @@ with the host's missions.
    *Status:* both paths passed a one-PC lab run on 2026-11-06, and the
    leaving notice passed a second run that day (research log). Since
    2026-11-29 the sandbox releases on the title menu instead of at restart;
-   the `dropinout` lab scenario checks that both games' real saves stay
-   unchanged across a join, leave, rejoin and crash. Remaining: at the title screen the block shows only in the CO-OP menu status
-   and status, because the HUD notice is unavailable there; show it in the
-   title menu itself.
+   the `dropinout` lab scenario checks the guest's own saves during guarded
+   sessions; crash injection is now skipped. The `saveguard` scenario
+   (2026-11-29, one PC, LAN, 18 of 18 checks) blocked a forced sandbox failure,
+   verified the persistent warning in a screenshot, and found no guest save
+   changes between the title-screen baseline and the blocked join. The normal
+   join path connected and matched story, but its cleanup sent Return twice
+   while waiting for the title and gameplay resumed; the guest's fallback
+   saves then changed after the guard had released. In a follow-up the join
+   passed, but cleanup retained the guest because the splash stayed visible
+   over an active menu. The guest was safely quit, and its guarded files and
+   base saves matched their baselines after exit. The runner now avoids confirming the splash
+   and verifies native rows before navigating beneath it. The `save-recovery`
+   scenario then passed 26 of 26 checks: a guest with different progress
+   hot-joined, kept its own files unchanged during the session, and recovered
+   its original story progress after leaving. A subsequent fake-host test
+   exposed damage being applied before a forced sandbox failure rejected the
+   join. An early protection check blocked the same queued strike in a
+   one-PC regression, and a real sandbox-cleanup failure now blocks the join
+   at its immediate check. The latter run failed overall because native
+   cleanup timed out; after a later verified exit one guest `profile.sav`
+   differed from its pre-join baseline. Its last modification was after the
+   return to title, but its writer and first content-change time are unknown.
+   A title-join test rejected a host-save adoption cleanup failure and preserved
+   the guest's files, but the splash initially covered its warning. After moving
+   the warning, the `guard-adopt-filesystem` scenario passed all 21 checks:
+   screenshots showed the warning below the splash immediately and ten seconds
+   later, and the guest recovered its own save. An in-game adoption failure
+   then disconnected the guest and preserved its measured saves, but got
+   stuck at a load-failure dialog before sandbox release; final save checks
+   were skipped and the clone was retained.
+   A fresh recovery sandbox now permits protected reads of the guest's saves,
+   or blocks all save access if recovery cannot be prepared. Synthetic Wine
+   tests cover cleanup and partial-write failures. A one-game fake-host probe
+   reached the title splash, but its runner waited for sandbox release before
+   revealing the menu. Cleanup later observed release, but lacked a normal-exit
+   log; the run failed, and the clone was retained. Subsequent stopped-clone
+   and base hashes matched. A later one-game fake-host probe reached its own
+   title and continued the save, but failed its solo check while a black screen
+   and an automatically created Steam lobby were present. A subsequent run
+   failed because OCR data was missing. With OCR configured, a fresh one-game
+   fake-host run passed 23 checks, including protected return to the title and
+   recovery of the original story identity; the fake host served a copy of the
+   guest's own save, so paired recovery remains unverified. Synthetic Wine
+   tests also found concurrent writes
+   could corrupt an adopted host save and a refused sandbox deletion was
+   reported as successful. A later failed resync also left the previously
+   adopted host save visible; recovery now quarantines it or blocks access.
+   Pre-opened real-save handles also permitted writes, truncation and new
+   mappings; the hooks now deny these operations in synthetic Wine tests.
+   Existing mapped views and pending writes remain unprotected. These fixes
+   pass synthetic Wine regressions; successful adoption with the
+   changed guard still needs paired-game testing. Steam and two PCs have not
+   tested the new title warning or these recovery paths.
 2. **Show every host enemy on the guest.** The 16-enemy cap is not
    acceptable: a seamless session must show whole swarms and hordes. In the
    2026-11-06 two-PC run the host streamed no enemies while a swarm attacked
@@ -181,9 +233,16 @@ with the host's missions.
    calls but still left the moved member 2937 cm from its target during the
    override and 3147 cm away afterward. This does not establish that native
    movement resumed, since the override never held the position.
-   *Next:* retest `CrowdManagerActor.GenerateCrowdMember(Transform, Group)` at
-   a known terrain-supported position, then test group waypoint/POI steering.
-   No reflected per-member position writer was found. Then verify lifecycle,
+   A collision-supported placement later produced one new guest-local member
+   113 cm from the requested point, with a matching visible component; it
+   remained 101 cm away about three seconds later
+   ([grounded run](REPLICATION-RESEARCH.md#grounded-crowd-placement-2026-11-29-one-pc-two-games-lan)).
+   This is not horde replication.
+   *Next:* test group waypoint/POI steering and validate the statically traced
+   crowd matrix table against live reflected transforms. No reflected
+   per-member position writer was found, and the table's role in simulation
+   is unknown ([getter trace](REPLICATION-RESEARCH.md#crowd-matrix-getter-trace-2026-11-29-static-analysis)).
+   Then verify lifecycle,
    100+ member performance, damage attribution and two-PC behavior.
    *Start:* `FinishEnemyScan` and `SharedEnemy` in `coop.cpp`,
    `src/coop/enemy.hpp` (`kEnemyMaxStreamed`, packets), `BendCrowdGroupHorde`

@@ -1,0 +1,450 @@
+#ifdef COOP_SAVE_GUARD_TEST_DLL
+
+#include "../src/coop/net.hpp"
+#include "../src/coop/save_guard.hpp"
+#include "../src/coop/save_transfer.hpp"
+#include "../src/coop/savesync.hpp"
+
+#include <windows.h>
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+// The guard patches the executable's imports, so it must run from a separate DLL.
+extern "C" __declspec(dllexport) bool GuardInstall(const wchar_t* path) {
+    return coop::InstallSaveGuard(path);
+}
+extern "C" __declspec(dllexport) bool GuardEnable() { return coop::SaveGuardEnable(); }
+extern "C" __declspec(dllexport) bool GuardActive() { return coop::SaveGuardActive(); }
+extern "C" __declspec(dllexport) bool GuardAdopted() { return coop::SaveGuardAdopted(); }
+extern "C" __declspec(dllexport) bool GuardPinned() { return coop::SaveGuardPinned(); }
+extern "C" __declspec(dllexport) bool GuardAdopt(const unsigned char* data, size_t size) {
+    std::string error;
+    std::vector<coop::AdoptedFile> files{{L"slot.sav", std::vector<uint8_t>(data, data + size)}};
+    bool ok = coop::SaveGuardAdopt(files, error);
+    if (!ok) std::fprintf(stderr, "adoption failed: %s\n", error.c_str());
+    return ok;
+}
+extern "C" __declspec(dllexport) bool GuardAdoptPartial() {
+    std::string error;
+    // A component longer than the filesystem limit fails after slot.sav has been written.
+    std::vector<coop::AdoptedFile> files{{L"slot.sav", {'H', 'O', 'S', 'T'}},
+                                         {std::wstring(256, L'x') + L".sav", {'X'}}};
+    bool ok = coop::SaveGuardAdopt(files, error);
+    if (!ok) std::fprintf(stderr, "adoption failed: %s\n", error.c_str());
+    return ok;
+}
+extern "C" __declspec(dllexport) void GuardLoaded() { coop::SaveGuardLoaded(); }
+extern "C" __declspec(dllexport) void GuardRelease() { coop::SaveGuardRelease(); }
+extern "C" __declspec(dllexport) bool GuardProbeExists(const wchar_t* path) {
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+class FixtureTransport final : public coop::Transport {
+public:
+    void SendRaw(const void*, int) override {}
+    bool Receive(coop::StatePacket&, const std::function<void(const char*, int)>&) override { return false; }
+    bool HasPeer() const override { return true; }
+    std::string PeerText() const override { return "fixture"; }
+};
+
+extern "C" __declspec(dllexport) bool GuardFailResyncVerification() {
+    using namespace coop::savesync;
+    FixtureTransport transport;
+    coop::SaveTransferGuestReset();
+    coop::SaveTransferConfigure(false, true);
+    coop::SaveTransferContext context{};
+    context.net = &transport;
+    context.session = 1;
+    context.peerSession = 2;
+    context.connected = true;
+    coop::SaveTransferTick(context);
+    for (uint32_t transfer = 1; transfer <= 3; ++transfer) {
+        OfferPacket offer{MakeHeader(kOffer, context.peerSession, transfer), 1, {}};
+        ChunkPacket chunk{};
+        chunk.header = MakeHeader(kChunk, context.peerSession, transfer);
+        chunk.size = 1;
+        chunk.data[0] = 'X';
+        if (!coop::SaveTransferHandle(reinterpret_cast<const char*>(&offer), sizeof(offer), context) ||
+            !coop::SaveTransferHandle(reinterpret_cast<const char*>(&chunk),
+                                      static_cast<int>(offsetof(ChunkPacket, data) + chunk.size), context))
+            return false;
+        context.now += 1;
+        coop::SaveTransferTick(context);
+    }
+    return coop::SaveTransferFailed();
+}
+
+#else
+
+#include <windows.h>
+
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <thread>
+#include <vector>
+
+extern "C" __declspec(dllimport) bool GuardInstall(const wchar_t*);
+extern "C" __declspec(dllimport) bool GuardEnable();
+extern "C" __declspec(dllimport) bool GuardActive();
+extern "C" __declspec(dllimport) bool GuardAdopted();
+extern "C" __declspec(dllimport) bool GuardPinned();
+extern "C" __declspec(dllimport) bool GuardAdopt(const unsigned char*, size_t);
+extern "C" __declspec(dllimport) bool GuardAdoptPartial();
+extern "C" __declspec(dllimport) void GuardLoaded();
+extern "C" __declspec(dllimport) void GuardRelease();
+extern "C" __declspec(dllimport) bool GuardProbeExists(const wchar_t*);
+extern "C" __declspec(dllimport) bool GuardFailResyncVerification();
+
+namespace fs = std::filesystem;
+
+bool TestDeleteFailure(const fs::path& real, const fs::path& saved) {
+    HANDLE file = CreateFileW(real.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        std::cerr << "cannot create sandbox deletion fixture\n";
+        return false;
+    }
+    CloseHandle(file);
+    bool readOnly = SetFileAttributesW(saved.c_str(), FILE_ATTRIBUTE_READONLY) != 0;
+    bool deleted = DeleteFileW(real.c_str()) != 0;
+    DWORD deletionError = deleted ? ERROR_SUCCESS : GetLastError();
+    bool remained = GuardProbeExists(saved.c_str());
+    bool restored = SetFileAttributesW(saved.c_str(), FILE_ATTRIBUTE_NORMAL) != 0;
+    bool removed = DeleteFileW(real.c_str()) != 0;
+    bool gone = !GuardProbeExists(saved.c_str());
+    bool ok = readOnly && !deleted && deletionError == ERROR_ACCESS_DENIED && remained && restored && removed && gone;
+    std::cout << (ok ? "PASS" : "FAIL") << " sandbox delete failure: reported=" << !deleted
+              << " error=" << deletionError << " remained=" << remained << " retry-removed=" << (removed && gone)
+              << '\n';
+    return ok;
+}
+
+bool TestAdoption(const fs::path& root) {
+    auto real = root / L"Saved" / L"test" / L"SaveGames" / L"slot.sav";
+    auto sandbox = root / L"sandbox";
+    fs::create_directories(real.parent_path());
+    {
+        std::ofstream original(real, std::ios::binary);
+        original << "own save";
+        if (!original) {
+            std::cerr << "cannot create guest save fixture\n";
+            return false;
+        }
+    }
+    // Ensure the executable imports the mandatory hooks even though this test only writes.
+    DeleteFileW((root / L"absent").c_str());
+    MoveFileW((root / L"absent").c_str(), (root / L"also-absent").c_str());
+    if (!GuardInstall(sandbox.c_str()) || !GuardEnable()) {
+        std::cerr << "cannot enable save guard\n";
+        return false;
+    }
+
+    auto saved = sandbox / L"slot.sav";
+    bool deleteFailureHandled = TestDeleteFailure(real, saved);
+    std::vector<unsigned char> host(64u << 20, 'H');
+    std::atomic<bool> run{true}, start{false}, done{false}, adopted{false};
+    std::atomic<int> ready{0}, overlapping{0}, writes{0};
+    std::vector<std::thread> writers;
+    for (int i = 0; i < 8; ++i) {
+        writers.emplace_back([&] {
+            ++ready;
+            while (!start && !done) std::this_thread::yield();
+            while (run) {
+                if (!done) ++overlapping;
+                HANDLE file = CreateFileW(real.c_str(), GENERIC_WRITE,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                          nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (file != INVALID_HANDLE_VALUE) {
+                    DWORD written = 0;
+                    if (WriteFile(file, "guest", 5, &written, nullptr) && written == 5) ++writes;
+                    CloseHandle(file);
+                }
+            }
+        });
+    }
+    while (ready != 8) std::this_thread::yield();
+    std::thread adopter([&] {
+        adopted = GuardAdopt(host.data(), host.size());
+        done = true;
+    });
+    while (!done && !GuardProbeExists(saved.c_str())) std::this_thread::yield();
+    bool observed = !done;
+    start = true;
+    adopter.join();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    run = false;
+    for (auto& writer : writers) writer.join();
+
+    std::error_code error;
+    auto size = fs::file_size(saved, error);
+    std::vector<unsigned char> loaded(host.size());
+    std::ifstream adoptedFile(saved, std::ios::binary);
+    adoptedFile.read(reinterpret_cast<char*>(loaded.data()), static_cast<std::streamsize>(loaded.size()));
+    bool hostUnchanged = !error && size == host.size() && adoptedFile && loaded == host;
+    adoptedFile.close();
+
+    GuardLoaded();
+    HANDLE progress = CreateFileW(real.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD written = 0;
+    bool progressWritten = progress != INVALID_HANDLE_VALUE &&
+                           WriteFile(progress, "progress", 8, &written, nullptr) && written == 8;
+    if (progress != INVALID_HANDLE_VALUE) CloseHandle(progress);
+    std::ifstream progressFile(saved, std::ios::binary);
+    std::string progressValue((std::istreambuf_iterator<char>(progressFile)), {});
+    progressFile.close();
+
+    GuardRelease();
+    std::ifstream original(real, std::ios::binary);
+    std::string originalValue((std::istreambuf_iterator<char>(original)), {});
+    bool ownUnchanged = original && originalValue == "own save";
+    bool concurrencyOk = adopted && observed && overlapping > 0 && writes > 0 && hostUnchanged &&
+                         progressWritten && progressValue == "progress" && ownUnchanged;
+    std::cout << (concurrencyOk ? "PASS" : "FAIL") << " adoption concurrency: adopted=" << adopted
+              << " observed-writing=" << observed << " overlapping=" << overlapping << " writes=" << writes
+              << " host-unchanged=" << hostUnchanged
+              << " progress-after-load=" << (progressWritten && progressValue == "progress")
+              << " own-save-unchanged=" << ownUnchanged << '\n';
+    return deleteFailureHandled && concurrencyOk;
+}
+
+bool ReadFileContents(const fs::path& path, std::string& value) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    char buffer[64]{};
+    DWORD read = 0;
+    bool ok = ReadFile(file, buffer, sizeof(buffer), &read, nullptr) != 0;
+    CloseHandle(file);
+    if (ok) value.assign(buffer, read);
+    return ok;
+}
+
+bool WriteFileContents(const fs::path& path, const char* value, DWORD size) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = WriteFile(file, value, size, &written, nullptr) && written == size;
+    CloseHandle(file);
+    return ok;
+}
+
+bool TestFailedAdoption(const fs::path& root) {
+    const auto real = root / L"Saved" / L"test" / L"SaveGames" / L"slot.sav";
+    const auto sandbox = root / L"sandbox";
+    const auto recovery = root / L"sandbox-recovery";
+    const auto sentinel = sandbox / L"readonly";
+    const auto partial = sandbox / L"slot.sav";
+    const unsigned char host[] = {'H', 'O', 'S', 'T'};
+    if (!GuardEnable() || !WriteFileContents(sentinel, "lock", 4) ||
+        !SetFileAttributesW(sentinel.c_str(), FILE_ATTRIBUTE_READONLY)) {
+        std::cerr << "cannot create adoption cleanup failure fixture\n";
+        return false;
+    }
+
+    bool rejected = !GuardAdopt(host, sizeof(host));
+    bool guarded = GuardActive() && !GuardAdopted() && !GuardPinned();
+    std::string value;
+    bool ownReadable = ReadFileContents(real, value) && value == "own save";
+    bool redirected = WriteFileContents(real, "recovery", 8) &&
+                      ReadFileContents(real, value) && value == "recovery";
+    bool restored = SetFileAttributesW(sentinel.c_str(), FILE_ATTRIBUTE_NORMAL) != 0;
+    bool partialRejected = !GuardAdoptPartial();
+    bool partialWritten = ReadFileContents(recovery / L"1" / L"slot.sav", value) && value == "HOST";
+    bool partialHidden = partialWritten && GuardActive() && !GuardAdopted() && !GuardPinned() &&
+                         ReadFileContents(real, value) && value == "own save";
+    GuardRelease();
+    bool ownUnchanged = ReadFileContents(real, value) && value == "own save";
+    bool recovered = rejected && guarded && ownReadable && redirected && restored &&
+                     partialRejected && partialHidden && ownUnchanged;
+    std::cout << (recovered ? "PASS" : "FAIL") << " failed adoption recovery: rejected=" << rejected
+              << " guarded=" << guarded << " own-readable=" << ownReadable << " redirected=" << redirected
+              << " partial-written=" << partialWritten << " partial-hidden=" << partialHidden
+              << " own-unchanged=" << ownUnchanged << '\n';
+
+    if (!GuardEnable() || !WriteFileContents(recovery, "block", 5) ||
+        !WriteFileContents(sentinel, "lock", 4) || !WriteFileContents(partial, "partial", 7) ||
+        !SetFileAttributesW(sentinel.c_str(), FILE_ATTRIBUTE_READONLY) ||
+        !SetFileAttributesW(partial.c_str(), FILE_ATTRIBUTE_READONLY)) {
+        std::cerr << "cannot create unavailable recovery fixture\n";
+        return false;
+    }
+    bool rejectedAgain = !GuardAdopt(host, sizeof(host));
+    value.clear();
+    bool readBlocked = !ReadFileContents(real, value) && GetLastError() == ERROR_ACCESS_DENIED;
+    bool writeBlocked = !WriteFileContents(real, "bad", 3) && GetLastError() == ERROR_ACCESS_DENIED;
+    bool attributesBlocked = GetFileAttributesW(real.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                             GetLastError() == ERROR_ACCESS_DENIED;
+    WIN32_FILE_ATTRIBUTE_DATA attributes{};
+    bool attributesExBlocked = !GetFileAttributesExW(real.c_str(), GetFileExInfoStandard, &attributes) &&
+                               GetLastError() == ERROR_ACCESS_DENIED;
+    bool setAttributesBlocked = !SetFileAttributesW(real.c_str(), FILE_ATTRIBUTE_NORMAL) &&
+                                GetLastError() == ERROR_ACCESS_DENIED;
+    WIN32_FIND_DATAW found{};
+    HANDLE listing = FindFirstFileW((real.parent_path() / L"*").c_str(), &found);
+    bool listingBlocked = listing == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED;
+    if (listing != INVALID_HANDLE_VALUE) FindClose(listing);
+    bool deleteBlocked = !DeleteFileW(real.c_str()) && GetLastError() == ERROR_ACCESS_DENIED;
+    bool moveBlocked = !MoveFileW(real.c_str(), (real.parent_path() / L"other.sav").c_str()) &&
+                       GetLastError() == ERROR_ACCESS_DENIED;
+    bool createDirectoryBlocked = !CreateDirectoryW((real.parent_path() / L"other").c_str(), nullptr) &&
+                                  GetLastError() == ERROR_ACCESS_DENIED;
+    bool removeDirectoryBlocked = !RemoveDirectoryW(real.parent_path().c_str()) && GetLastError() == ERROR_ACCESS_DENIED;
+    bool closed = rejectedAgain && GuardActive() && !GuardAdopted() && !GuardPinned() &&
+                  readBlocked && writeBlocked && attributesBlocked && attributesExBlocked && setAttributesBlocked &&
+                  listingBlocked && deleteBlocked && moveBlocked && createDirectoryBlocked && removeDirectoryBlocked;
+    restored = SetFileAttributesW(sentinel.c_str(), FILE_ATTRIBUTE_NORMAL) != 0 &&
+               SetFileAttributesW(partial.c_str(), FILE_ATTRIBUTE_NORMAL) != 0;
+    GuardRelease();
+    ownUnchanged = ReadFileContents(real, value) && value == "own save";
+    bool reenabled = GuardEnable() && WriteFileContents(real, "fresh", 5) &&
+                     GuardProbeExists((sandbox / L"slot.sav").c_str());
+    GuardRelease();
+    bool finalUnchanged = ReadFileContents(real, value) && value == "own save";
+    bool failClosed = closed && restored && ownUnchanged && reenabled && finalUnchanged;
+    std::cout << (failClosed ? "PASS" : "FAIL") << " unavailable recovery: rejected=" << rejectedAgain
+              << " read-blocked=" << readBlocked << " write-blocked=" << writeBlocked
+              << " attributes-blocked=" << (attributesBlocked && attributesExBlocked && setAttributesBlocked)
+              << " listing-blocked=" << listingBlocked
+              << " delete-blocked=" << deleteBlocked << " move-blocked=" << moveBlocked << " reenabled=" << reenabled
+              << " directory-blocked=" << (createDirectoryBlocked && removeDirectoryBlocked)
+              << " own-unchanged=" << (ownUnchanged && finalUnchanged) << '\n';
+    return recovered && failClosed;
+}
+
+bool TestFailedResync(const fs::path& root, bool blockRecovery) {
+    const auto real = root / L"Saved" / L"test" / L"SaveGames" / L"slot.sav";
+    const auto recovery = root / L"sandbox-recovery";
+    const unsigned char host[] = {'H', 'O', 'S', 'T'};
+    if (!GuardEnable() || (blockRecovery && !WriteFileContents(recovery, "block", 5)) ||
+        !GuardAdopt(host, sizeof(host))) {
+        std::cerr << "cannot create failed resync fixture\n";
+        return false;
+    }
+    GuardLoaded();
+    std::string value;
+    bool hostVisible = ReadFileContents(real, value) && value == "HOST";
+    bool failed = GuardFailResyncVerification();
+    bool guarded = GuardActive() && !GuardAdopted() && !GuardPinned();
+    bool recovered = false;
+    if (blockRecovery) {
+        bool readBlocked = !ReadFileContents(real, value) && GetLastError() == ERROR_ACCESS_DENIED;
+        bool writeBlocked = !WriteFileContents(real, "bad", 3) && GetLastError() == ERROR_ACCESS_DENIED;
+        recovered = readBlocked && writeBlocked;
+    } else {
+        bool ownReadable = ReadFileContents(real, value) && value == "own save";
+        bool redirected = WriteFileContents(real, "recovery", 8) &&
+                          ReadFileContents(real, value) && value == "recovery";
+        recovered = ownReadable && redirected;
+    }
+    GuardRelease();
+    bool ownUnchanged = ReadFileContents(real, value) && value == "own save";
+    bool ok = hostVisible && failed && guarded && recovered && ownUnchanged;
+    std::cout << (ok ? "PASS" : "FAIL") << " failed resync" << (blockRecovery ? " without recovery" : "")
+              << ": host-visible=" << hostVisible << " rejected=" << failed << " guarded=" << guarded
+              << " recovered=" << recovered << " own-unchanged=" << ownUnchanged << '\n';
+    return ok;
+}
+
+bool TestPreopenedSaveHandle(const fs::path& root) {
+    const auto real = root / L"Saved" / L"test" / L"SaveGames" / L"slot.sav";
+    HANDLE preopened = CreateFileW(real.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (preopened == INVALID_HANDLE_VALUE || !GuardEnable()) {
+        std::cerr << "cannot create pre-opened save handle fixture\n";
+        if (preopened != INVALID_HANDLE_VALUE) CloseHandle(preopened);
+        return false;
+    }
+    HANDLE wideMapping = CreateFileMappingW(preopened, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+    bool wideMappingBlocked = !wideMapping && GetLastError() == ERROR_ACCESS_DENIED;
+    if (wideMapping) CloseHandle(wideMapping);
+    HANDLE ansiMapping = CreateFileMappingA(preopened, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+    bool ansiMappingBlocked = !ansiMapping && GetLastError() == ERROR_ACCESS_DENIED;
+    if (ansiMapping) CloseHandle(ansiMapping);
+    DWORD written = 1;
+    bool blocked = !WriteFile(preopened, "HOST", 4, &written, nullptr);
+    DWORD error = GetLastError();
+    FILE_END_OF_FILE_INFO end{};
+    bool truncateBlocked = !SetFileInformationByHandle(preopened, FileEndOfFileInfo, &end, sizeof(end)) &&
+                           GetLastError() == ERROR_ACCESS_DENIED;
+    CloseHandle(preopened);
+    bool redirected = WriteFileContents(real, "sandbox", 7);
+    HANDLE sandbox = CreateFileW(real.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE sandboxMapping = sandbox != INVALID_HANDLE_VALUE
+                                ? CreateFileMappingW(sandbox, nullptr, PAGE_READWRITE, 0, 0, nullptr)
+                                : nullptr;
+    auto view = sandboxMapping ? static_cast<char*>(MapViewOfFile(sandboxMapping, FILE_MAP_WRITE, 0, 0, 0)) : nullptr;
+    bool sandboxMapped = view != nullptr;
+    if (view) {
+        *view = 'S';
+        bool flushed = FlushViewOfFile(view, 0) != 0;
+        bool unmapped = UnmapViewOfFile(view) != 0;
+        sandboxMapped = flushed && unmapped;
+    }
+    if (sandboxMapping) CloseHandle(sandboxMapping);
+    std::string sandboxValue;
+    sandboxMapped = sandboxMapped && ReadFileContents(real, sandboxValue) && sandboxValue == "Sandbox";
+    end.EndOfFile.QuadPart = 3;
+    bool sandboxTruncated = sandbox != INVALID_HANDLE_VALUE &&
+                            SetFileInformationByHandle(sandbox, FileEndOfFileInfo, &end, sizeof(end));
+    if (sandbox != INVALID_HANDLE_VALUE) CloseHandle(sandbox);
+    bool unrelated = WriteFileContents(root / L"unrelated", "allowed", 7);
+    HANDLE other = CreateFileW((root / L"unrelated").c_str(), GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE otherMapping = other != INVALID_HANDLE_VALUE
+                              ? CreateFileMappingA(other, nullptr, PAGE_READWRITE, 0, 0, nullptr)
+                              : nullptr;
+    bool unrelatedMapped = otherMapping != nullptr;
+    if (otherMapping) CloseHandle(otherMapping);
+    if (other != INVALID_HANDLE_VALUE) CloseHandle(other);
+    HANDLE anonymous = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, nullptr);
+    bool anonymousMapped = anonymous != nullptr;
+    if (anonymous) CloseHandle(anonymous);
+    GuardRelease();
+    std::string original;
+    bool ownUnchanged = ReadFileContents(real, original) && original == "own save";
+    bool ok = wideMappingBlocked && ansiMappingBlocked && blocked && error == ERROR_ACCESS_DENIED &&
+              written == 0 && truncateBlocked &&
+              redirected && sandboxMapped && sandboxTruncated && unrelated && unrelatedMapped &&
+              anonymousMapped && ownUnchanged;
+    std::cout << (ok ? "PASS" : "FAIL") << " pre-opened save handle: blocked=" << blocked
+              << " error=" << error << " bytes-written=" << written << " redirected=" << redirected
+              << " mappings-blocked=" << (wideMappingBlocked && ansiMappingBlocked)
+              << " sandbox-mapped=" << sandboxMapped << " unrelated-mapped=" << unrelatedMapped
+              << " anonymous-mapped=" << anonymousMapped
+              << " truncate-blocked=" << truncateBlocked << " sandbox-truncated=" << sandboxTruncated
+              << " unrelated=" << unrelated << " own-unchanged=" << ownUnchanged << '\n';
+    return ok;
+}
+
+int wmain() {
+    auto root = fs::temp_directory_path() / (L"theys-gone-guard-test-" + std::to_wstring(GetCurrentProcessId()));
+    std::error_code error;
+    if (!fs::create_directory(root, error)) {
+        std::cerr << "cannot create isolated test directory: " << error.message() << '\n';
+        return 1;
+    }
+    bool ok = TestAdoption(root);
+    if (!TestFailedAdoption(root)) ok = false;
+    if (!TestFailedResync(root, false)) ok = false;
+    if (!TestFailedResync(root, true)) ok = false;
+    if (!TestPreopenedSaveHandle(root)) ok = false;
+    fs::remove_all(root, error);
+    if (error) {
+        std::cerr << "cannot remove isolated test directory: " << error.message() << '\n';
+        return 1;
+    }
+    return ok ? 0 : 1;
+}
+
+#endif

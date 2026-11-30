@@ -1152,6 +1152,11 @@ void TestSaveSync() {
 
 void TestSession() {
     using namespace coop::session;
+    assert(NextJoinWarning(false, true, false, true));
+    assert(NextJoinWarning(true, false, false, false));
+    assert(!NextJoinWarning(true, true, false, false));
+    assert(!NextJoinWarning(true, false, true, false));
+    assert(!NextJoinWarning(false, false, true, true));
     EventLog log;
     log.Add("");
     assert(log.Serial() == 0);
@@ -1311,6 +1316,11 @@ void TestSession() {
            "You left the host's session. Your own save is available again in a moment.");
     assert(GuestEndText(GuestEnd::HostGone, "", false, true) == "The host stopped responding; the session has ended.");
     assert(GuestEndText(GuestEnd::Unreachable, "Boozer", false, false) == "Couldn't reach Boozer.");
+    assert(GuestEndText(GuestEnd::SaveFailed, "", true, true) ==
+           "Host save failed; the session has ended. See TheysGone.log for details. Your own saves remain protected. "
+           "Returning to the main menu in 10 s.");
+    assert(GuestEndText(GuestEnd::SaveFailed, "", true, false) ==
+           "Host save failed; the session has ended. See TheysGone.log for details. Your own save is available again in a moment.");
     assert(GuestEndText(GuestEnd::None, "Boozer", true, true).empty());
 
     // Friend lobbies: only the friend's own lobby with a free slot; unknown data keeps the friend listed.
