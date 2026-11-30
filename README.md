@@ -141,6 +141,9 @@ exercised on one PC over LAN: the guest's guarded files stayed unchanged and
 its prior story progress returned. Other save contents and separate-PC
 recovery still need testing. Back up saves before playing. You can join again
 from your own game later.
+While on the host's save, use **CO-OP → LEAVE SESSION** and allow the automatic
+return rather than the pause menu's native **QUIT TO MAIN MENU**. The native
+return path with different host and guest saves has not been verified.
 
 ### LAN
 
@@ -180,6 +183,9 @@ PlayerName=Partner
   or authentication.
 - With the host's `HostSave=1` and an active guest sandbox, the host's save
   transfers automatically; see below.
+- When a host ends a borrowed-save session, an automatic LAN guest leaves the
+  session so its sandbox can release; rejoin manually to reconnect. This path
+  has not yet been live-tested.
 - Settings are read when the game starts. Restart after editing
   `TheysGone.ini`;
   switching sessions from CO-OP does not require a restart.
@@ -201,6 +207,10 @@ This is the host's choice; the joining player follows it automatically:
    and are reloaded onto it. Catch-up is deferred while the host is running a
    story mission and waits for a later host save.
 
+Before activating, the guard attempts read-sharing locks on existing local
+save files. If it cannot acquire them, the join is blocked. These locks do not
+establish complete save protection; keep backups.
+
 > [!WARNING]
 > If the sandbox cannot start, the joining player leaves the session at once
 > and sees *Join blocked: the save sandbox failed*; their real saves are not
@@ -209,8 +219,10 @@ This is the host's choice; the joining player follows it automatically:
 > `save guard: guest save sandbox active` after joining. If the host's save
 > fails verification or installation, the join is cancelled; an in-game guest
 > attempts to return to the title with its sandbox active until it is safe to
-> release. One fake-host lab test recovered the guest's own save; recovery
-> with a different host's save, Steam and two PCs is unverified.
+> release. If the game says your saves cannot be prepared for the main menu,
+> quit to desktop before retrying. With the latest guard changes, a fake-host
+> lab test recovered the guest's own save; recovery with a different host's
+> save, Steam and two PCs is unverified.
 
 With the sandbox active, guest progress is disposable, including after the
 host leaves, until the guest is back on the main menu. To play on separate saves

@@ -27,7 +27,7 @@ struct AdoptedFile {
 // sandbox cannot be prepared, hooked SaveGames access stays blocked until release. Partial host files
 // are never published, and the bundle is not marked adopted or pinned.
 bool SaveGuardAdopt(const std::vector<AdoptedFile>& files, std::string& error);
-// On transfer failure, quarantine any previously adopted host save before returning to the title.
+// Quarantine any adopted host save and permit protected reads of the guest's own saves.
 // If recovery cannot be prepared, hooked SaveGames access remains blocked until release.
 bool SaveGuardRecover(std::string& error);
 bool SaveGuardAdopted();

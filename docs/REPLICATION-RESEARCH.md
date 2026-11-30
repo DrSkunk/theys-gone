@@ -27,6 +27,7 @@ Sections are not in chronological order. Index by date:
 | 2026-11-01 | Native host load and fast travel; Death, sleep and travel follow-up |
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
 | 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review; Native crowd manager spawn placement; Grounded crowd placement; Title sandbox diagnostics; Title sandbox failure regression; Crowd matrix getter trace; Hot-join adoption failure |
+| 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -5305,6 +5306,12 @@ separate-PC behavior.
   matrix offset `0x30` for translation. The accessor selects a table reached
   through a global object pointer when it is present, otherwise a fallback
   table; the global object's type is not established.
+- **Read-only follow-up:** the global-object path passes through RVAs
+  `0x50c280` and `0x4eb470` and selects `*(global + 0xd08) + 0x310`.
+  The table has a data pointer at `+0x8` and an end pointer at `+0x10`;
+  another native loop divides their difference by `0x40` and reads the
+  translation row. A swarm-related routine also reads all four rows. These
+  are static observations, not live validation of the table or its writers.
 - **Derived:** this is a candidate source for a read-only runtime comparison
   with reflected member transforms, not yet a verified writable state.
 - **Unknown:** table bounds, thread ownership, how its matrices are updated,
@@ -5768,3 +5775,130 @@ separate-PC behavior.
   save, paired-game recovery, native Windows, Steam and two PCs. This does
   not close the pre-existing mapped-view safety gap.
 - **Archive:** `<archive>/guard-adopt-solo-20261130T002145/`.
+
+## Read-sharing locks on original saves (2026-11-30, synthetic Wine)
+
+- **Setup:** synthetic local account and fallback save folders, with a writable
+  mapped view created before activation. Its file and mapping handles were
+  closed while the view remained. No game installation or real saves were used.
+- **Observed:** attempting to lock existing files for read-only sharing
+  rejected activation with that view present. Any locks acquired before the
+  conflict were released. A separately opened writable handle also blocked
+  activation. After closing it and unmapping, activation succeeded, read
+  access and copy-on-write worked, writes and deletion through another module
+  were denied for existing saves, and all locks released on exit. A forced sandbox
+  preparation failure also released the locks and allowed a later retry.
+  Malformed account and direct save folders and missing `LOCALAPPDATA`
+  rejected activation.
+- **Limits:** this is a synthetic Wine test, not native Windows. Existing
+  views outside the enumerated trees, already-pending writes, new files and
+  calls outside hooked imports remain unproven; back up saves.
+
+## Failed hot-join recovery with save locks (2026-11-30, one PC, one game, fake host)
+
+- **Build:** protocol v15, ASI SHA-256
+  `0657e9b789a69c9832dd7fdccc9701e50fa03195adaa7b85bd7f7d1e54cdbeb8`.
+- **Setup:** a disposable guest hot-joined a fake host serving a copy of its
+  own save; a read-only sentinel forced adoption cleanup to fail.
+- **Observed:** PASS, 23 of 23 checks. The guard logged 33 original files
+  locked; the failure was reported and the guest's 48 files matched their
+  baseline while guarded and before continuing. The original four story
+  fields matched after the guest resumed its own save.
+- **Cleanup:** native menu exit and clone destruction were verified; the 26
+  base files matched. Changes after solo play were not compared against the
+  earlier guest baseline.
+- **Unknown:** a divergent host save, paired games, native Windows, Steam and
+  two PCs. This run does not establish protection from pending writes.
+- **Archive:** `<archive>/guard-adopt-solo-20261130T003218/`.
+
+## Successful hot-join with save locks (2026-11-30, one PC, one game, fake host)
+
+- **Build:** protocol v15, ASI SHA-256
+  `071c00073b163ac295f1efaa401aef3675ecaf7ccbedfe28bb7c8bb7a505b80c`.
+- **Setup:** a disposable guest hot-joined a fake host serving a copy of that
+  guest's own save, then left and continued solo.
+- **Observed:** PASS, 17 of 17 checks. The guard logged 33 locked original
+  files, adopted 11 files, and released their pins after loading. The fake
+  host supplied no saved story signature, so the load was not independently
+  verified against a host. The 48 guest save-tree files matched their baseline
+  while guarded and before continuing; the four original story fields matched
+  after solo reload.
+- **Cleanup:** native menu exit and clone destruction were verified; the 26
+  base files matched. Changes after solo play were not compared against the
+  earlier guest baseline.
+- **Unknown:** a divergent host save, paired games, native Windows, Steam and
+  two PCs; this run does not establish protection from pending writes.
+- **Archive:** `<archive>/guard-join-solo-20261130T003837/`.
+
+## Retained load-failure follow-up (2026-11-30, one PC, one game)
+
+- **Setup:** the guest retained by
+  `<archive>/guard-adopt-hotjoin-20261129T231426/`, still running with its
+  guard active after the failed adoption.
+- **Observed:** its 48 files and the base copy's 26 files still matched the
+  archived baselines. The guest had no pawn and showed `LOAD FAILED: Unable
+  to load game`. A Return tap and a 0.6-second hold did not visibly dismiss
+  the dialog; the guard remained active. A later object census found 4,225
+  popup widgets. A trace of another Return showed one popup's confirmation
+  and destruction, with the same dialog still visible underneath. A click
+  on the displayed OK also did not visibly clear it.
+- **Unknown:** why the initial load failed and whether the game can return to
+  the title after the stacked dialogs are dismissed. No safe native exit was
+  verified; the earlier scenario remains FAIL.
+
+## Divergent fake-host return failure (2026-11-30, one PC, one game, LAN)
+
+- **Build:** protocol v15, game build 19221447, ASI SHA-256
+  `0bca3ad7cdefe7a0fcd4072d84afff4555d0c56e60bd05df1df917fe2e834192`.
+- **Setup:** a disposable guest hot-joined a fake host serving a copy of the
+  guest's `profile.sav` and a later `slot01.sav`, but no `mainmenu.sav`.
+  This synthetic bundle was not produced by a real host; its internal
+  consistency is unknown.
+- **Result:** FAIL: 11 checks passed, three failed and three were skipped.
+  The guest loaded later story identity `(435582d4, 70, 204, 4)` from its
+  original `(0cb9fb73, 0, 203, 2)`, with its 48 files unchanged during the
+  session. After leaving, the game showed `LOAD FAILED: Unable to load game`
+  and neither reached the title nor released the guard. Cleanup did not verify
+  native exit, so the clone was retained and after-exit checks were skipped.
+- **Investigation:** a trace recorded 12 `GoToMainMenu`, 12 `OnLoadFailure`
+  and 12 popup constructions in 2.4 seconds, although the plugin logged only
+  one return request. The game's save probe reported the sandbox's `mainmenu`
+  slot as `exists=0, corrupt=1`. After the scenario finished, copying the
+  clone's own `mainmenu.sav` into the disposable sandbox changed that result
+  to `exists=1, corrupt=0`; a subsequent 2.3-second trace recorded none of
+  those repeated calls. The game still showed the error with thousands of
+  stacked popups, a black screen and the guard active. The guest's 48 files
+  and base copy's 26 files still matched their baselines while it was running.
+- **Derived:** the missing menu save was associated with the repeated failure
+  loop in this synthetic run. This does not establish a successful title
+  transition or prove the behavior of a complete real-host bundle.
+- **Candidate:** before an automatic return, quarantine an adopted host save
+  and use a recovery sandbox that permits protected reads of the guest's own
+  files. If recovery cannot be prepared, stay in gameplay and report the
+  failure instead of starting the return. A synthetic Wine regression found
+  the previously hidden guest menu and save readable after recovery, with
+  writes to both redirected and the originals unchanged; an unavailable
+  recovery blocked reads and writes. The actual engine transition, native
+  Windows and a real host still need verification.
+- **Derived:** an automatic LAN guest previously kept its session after a
+  host goodbye, so the guard could not release at the title. The candidate
+  leaves that session when the guard is active; a rules test covers retention
+  with and without the sandbox. `save-recovery-autolan` is prepared for a
+  paired live check, but has not yet been run.
+- **Archive:** `<archive>/guard-join-divergent-20261130T004601/`.
+
+### Retained games after clearing dialogs
+
+- **Observed:** verified dialog confirmations, checked individually near the
+  end, cleared the stacked `LOAD FAILED` dialogs in both retained games. Each
+  still reported no pawn or title menu, a black screen and an active guard;
+  the title widget was collapsed and outside the viewport. The older game's
+  native reload call was invoked, and its log reported `returned=0`, but its
+  state did not change. A single non-confirming pause key on that verified
+  black screen showed no menu.
+- **Safety:** both games remain running. Each guest's 48 files and the
+  isolated base's 26 files still match their recorded hashes. No native exit
+  or after-exit check is established, so neither clone was destroyed.
+- **Unknown:** how to recover either game to a native quit menu and whether
+  the candidate return path works in a fresh game. Both Steam accounts remain
+  occupied, preventing the planned live regressions.

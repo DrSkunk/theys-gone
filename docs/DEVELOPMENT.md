@@ -51,7 +51,11 @@ access. It also fails a later transfer after a host save was adopted and
 checks that the host sandbox is quarantined or save access fails closed.
 It also verifies that writes, file-information changes and new mappings of
 pre-opened real-save handles are denied, while sandbox and unrelated
-operations still work.
+operations still work. A writable view opened before activation must prevent
+the original-save locks from being acquired; after unmapping, activation,
+copy-on-write and lock release must succeed. It checks external deletion and
+rollback after sandbox preparation fails. Malformed save folders and a missing
+`LOCALAPPDATA` must also block activation.
 It does not use a game installation. Never run it in the default Wine prefix:
 
 ```sh
@@ -702,6 +706,11 @@ sandbox then refuses to start. Passed a one-PC lab run on 2026-11-06.
 - Writes, file-information changes and new mappings through handles to real
   saves are denied; this includes read-only mappings. Disk handles whose
   paths cannot be resolved are also denied for these operations.
+- Activation attempts read-sharing locks on existing files in the local
+  `Saved\SaveGames` and `Saved\<account>\SaveGames` trees, and rejects
+  malformed folders, reparse points or incompatible open handles. The locks
+  last until release. A synthetic Wine test showed an existing writable view
+  blocked activation, even after its file and mapping handles were closed.
 - The path rules are pure functions in `src/coop/save_policy.hpp`, covered by
   `make test`.
 
@@ -716,8 +725,9 @@ Known limits:
 - Until a host save is adopted, wildcard directory listings (the **Load Game**
   list) still show only the real folder.
 - Only the executable's own imports are hooked.
-- Pre-existing mapped views and writes already pending when the guard starts
-  are not protected by these hooks.
+- The locks have not been tested on native Windows. Pre-existing views outside
+  the enumerated trees, already-pending writes and files created after
+  enumeration remain unverified.
 - While the guard is active, guest progress is disposable, even after
   disconnect. Set `HostSave=0` to play your own save instead.
 
@@ -770,7 +780,10 @@ leaves rather than continuing on a partial host save. A title-screen warning
 widget persists until another join or gameplay; one paired-lab
 adoption-failure run showed it below the splash immediately and ten seconds
 later. A guest already in gameplay attempts to return to the title with the
-sandbox active until release.
+sandbox active until release. Before an automatic return, an adopted host
+sandbox is quarantined and a recovery sandbox exposes the guest's own files
+for protected reads. If recovery cannot be prepared, save access stays blocked
+and the guest is told to quit to desktop instead of starting the return.
 
 All datagrams carry the sender's session id and are ignored unless it matches
 the connected partner. File names are limited to `[A-Za-z0-9_.-]` ending in

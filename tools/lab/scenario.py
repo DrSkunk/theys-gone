@@ -136,6 +136,11 @@ def has_quit_confirmation(text: str) -> bool:
     return "QUIT TO DESKTOP" in text and "UNSAVED PROGRESS" in text
 
 
+def has_load_failure(text: str) -> bool:
+    text = re.sub(r"[^A-Z]+", " ", text.upper())
+    return "LOAD FAILED" in text and "UNABLE TO LOAD GAME" in text
+
+
 def has_join_warning(text: str, reason: str, headline: str = "JOIN BLOCKED") -> bool:
     text = re.sub(r"[^A-Z]+", " ", text.upper())
     return headline in text and reason in text
@@ -368,6 +373,8 @@ class Lab:
                     return None, "could not capture the title screen"
                 image = self.out / f"{name}-title-ready.png"
                 text = screenshot_text(image)
+                if has_load_failure(text):
+                    return None, "native LOAD FAILED dialog is visible"
                 ready = state.get("titleMenu") is True and state.get("save", {}).get("guard") is False
                 if ready and has_title_menu(text) and not has_quit_confirmation(text):
                     return state, ""
@@ -397,6 +404,10 @@ class Lab:
             if not state:
                 return False, "session did not end"
         if state.get("pawn") is False and (state.get("black") is True or state.get("save", {}).get("loading") is True):
+            if not self.shot(name, "cleanup-load-state"):
+                return False, "could not capture the loading screen before cleanup"
+            if has_load_failure(screenshot_text(self.out / f"{name}-cleanup-load-state.png")):
+                return False, "native LOAD FAILED dialog is visible; clone retained"
             state = self.wait_for(name, lambda s: s.get("kind") == "none" and s.get("connected") is False
                                   and s.get("black") is False and s.get("save", {}).get("loading") is False
                                   and (s.get("pawn") is True or
@@ -1025,8 +1036,48 @@ def scenario_guard_adopt_hotjoin(lab: Lab, checks: Checks) -> None:
         check_failed_adoption(lab, checks, hotjoin=True, original=original)
 
 
-def scenario_guard_adopt_solo(lab: Lab, checks: Checks) -> None:
-    """A single disposable game hot-joins a fake save host and tests failed-adoption recovery."""
+def check_successful_solo_adoption(lab: Lab, checks: Checks, guest: str,
+                                   original: tuple[int, int, int, int], *, later_story: bool = False) -> None:
+    joined = lab.wait_for(guest, lambda s: settled_guest(s) and s.get("guest") is True
+                          and s.get("black") is False, timeout=420, interval=6)
+    if not checks.check("guest loads the fake host's save with the sandbox active", joined is not None):
+        return
+    if later_story:
+        def loaded_later_story(state: dict) -> bool:
+            identity = story_identity(state)
+            return (settled_guest(state) and state.get("guest") is True and state.get("black") is False
+                    and identity is not None and identity[0] != original[0] and identity[1] > original[1])
+
+        later = lab.wait_for(guest, loaded_later_story, timeout=90, interval=3)
+        if not checks.check("guest loads the fake host's later story", later is not None,
+                            f"before {original}, joined {story_identity(later or joined)}"):
+            return
+    changes = lab.observe_saves(guest, "during successful fake-host adoption", lab.guarded[guest])
+    if not checks.check("guest's own saves unchanged during the shared session", not changes, ", ".join(changes[:5])):
+        return
+    ok, detail = lab.debug(guest, "leave-session")
+    if not checks.check("guest leaves the fake-host session", ok, detail):
+        return
+    returned = lab.wait_for(guest, lambda s: s.get("kind") == "none" and s.get("connected") is False
+                            and s.get("pawn") is False, timeout=180, interval=3)
+    if not checks.check("guest leaves gameplay after the fake-host session", returned is not None):
+        return
+    title, detail = lab.reveal_title(guest, timeout=120, allow_splash_menu=True)
+    if not checks.check("guest returns to its title menu and releases the sandbox", title is not None, detail):
+        return
+    if not lab.check_saves(checks, guest, "guest's own saves remain unchanged before solo play"):
+        return
+    entered = lab.sh("enter", guest, "600", check=False)
+    if not checks.check("guest can continue its own save after leaving", entered.returncode == 0,
+                        entered.stdout.strip()[-200:]):
+        return
+    check_recovered_story(lab, checks, guest, original)
+
+
+def run_guard_solo(lab: Lab, checks: Checks, *, fail_adoption: bool, later_story: bool = False) -> None:
+    if later_story and not LATE_SAVE.is_file():
+        checks.skip("fake host serves a later save", f"no save at {LATE_SAVE}")
+        return
     guest, host_port, guest_port = f"recovery-{uuid4().hex[:12]}", 27851, 27852
     lab.create(guest, Transport="menu", PeerHost="", Port=str(guest_port), PeerPort=str(host_port),
                PlayerName="Recovery")
@@ -1038,13 +1089,21 @@ def scenario_guard_adopt_solo(lab: Lab, checks: Checks) -> None:
     lab.settle_saves(guest)
     initial = lab.wait_for(guest, lambda s: solo_gameplay(s) and story_identity(s) is not None, timeout=60)
     original = story_identity(initial or {})
-    if not checks.check("guest's original solo story is readable", original is not None):
+    if original is None:
+        checks.check("guest's original solo story is readable", False)
         return
+    checks.check("guest's original solo story is readable", True)
     lab.guard_saves(guest)
     folders = [folder for folder in lab.saves(guest).glob("*/SaveGames") if (folder / "profile.sav").is_file()]
     if not checks.check("a disposable save folder is available for the fake host", bool(folders)):
         return
     folder = max(folders, key=lambda path: (path / "profile.sav").stat().st_mtime_ns)
+    if later_story:
+        host_folder = lab.win64(guest) / "TheysGone-lab-host-saves"
+        host_folder.mkdir()
+        shutil.copyfile(folder / "profile.sav", host_folder / "profile.sav")
+        shutil.copyfile(LATE_SAVE, host_folder / "slot01.sav")
+        folder = host_folder
     peer_log = lab.out / "fake-host.log"
     with peer_log.open("w", encoding="utf-8") as output:
         peer = subprocess.Popen([sys.executable, "-u", str(HERE.parent / "fake_peer.py"),
@@ -1062,8 +1121,10 @@ def scenario_guard_adopt_solo(lab: Lab, checks: Checks) -> None:
                 return
             ok, detail = lab.debug(guest, "join-lan", f"127.0.0.1:{host_port}")
             if checks.check("guest attempts to hot-join the fake host", ok, detail):
-                check_failed_adoption(lab, checks, hotjoin=True, guest=guest, host=None,
-                                      original=original)
+                if fail_adoption:
+                    check_failed_adoption(lab, checks, hotjoin=True, guest=guest, host=None, original=original)
+                else:
+                    check_successful_solo_adoption(lab, checks, guest, original, later_story=later_story)
             checks.check("fake host remained available during the probe", peer.poll() is None)
         finally:
             if peer.poll() is None:
@@ -1072,6 +1133,21 @@ def scenario_guard_adopt_solo(lab: Lab, checks: Checks) -> None:
                     checks.check("fake host stops", False, stopped.stderr.strip())
                 else:
                     peer.wait(timeout=30)
+
+
+def scenario_guard_adopt_solo(lab: Lab, checks: Checks) -> None:
+    """A single disposable game hot-joins a fake save host and tests failed-adoption recovery."""
+    run_guard_solo(lab, checks, fail_adoption=True)
+
+
+def scenario_guard_join_solo(lab: Lab, checks: Checks) -> None:
+    """A single disposable game joins a fake save host, leaves and recovers its own save."""
+    run_guard_solo(lab, checks, fail_adoption=False)
+
+
+def scenario_guard_join_divergent(lab: Lab, checks: Checks) -> None:
+    """A disposable game joins a fake host's later save, then recovers its own story."""
+    run_guard_solo(lab, checks, fail_adoption=False, later_story=True)
 
 
 def leave_to_own_save(lab: Lab, checks: Checks, guest: str = "guest") -> dict:
@@ -1365,6 +1441,72 @@ def check_host_mission(lab: Lab, checks: Checks, mission_id: int) -> None:
                  f"host connected {host.get('connected')} avatar {host.get('avatar')} guest connected "
                  f"{guest.get('connected')} story host {host.get('story', {}).get('hash', 0):08x} "
                  f"guest {guest.get('story', {}).get('hash', 0):08x} pending {guest.get('story', {}).get('pendingResync')}")
+
+
+def scenario_save_recovery_autolan(lab: Lab, checks: Checks) -> None:
+    """An automatic LAN guest recovers its own story after the host ends the session."""
+    if not LATE_SAVE.is_file():
+        checks.skip("host plays a later save", f"no save at {LATE_SAVE}")
+        return
+    suffix = uuid4().hex[:12]
+    host, guest = f"auto-host-{suffix}", f"auto-guest-{suffix}"
+    lab.create(guest, Transport="udp", PeerHost="127.0.0.1", Port=str(HOST_PORT + 1),
+               PeerPort=str(HOST_PORT), PlayerName="Guest")
+    lab.sh("start", guest, "--steam-home", str(SECOND_STEAM))
+    entered = lab.sh("enter", guest, "600", check=False)
+    if not checks.check("automatic LAN guest starts its own save while the host is offline",
+                        entered.returncode == 0, entered.stdout.strip()[-200:]):
+        return
+    lab.settle_saves(guest)
+    initial = lab.wait_for(guest, lambda s: s.get("kind") == "lan-join" and s.get("connected") is False
+                           and s.get("pawn") is True and s.get("black") is False
+                           and s.get("save", {}).get("guard") is False and story_identity(s) is not None, timeout=60)
+    original = story_identity(initial or {})
+    if not checks.check("automatic LAN guest's original story is readable", original is not None):
+        return
+    lab.guard_saves(guest)
+    if not start_host(lab, checks, name=host, save=LATE_SAVE):
+        return
+    host_state = lab.wait_for(host, lambda s: story_identity(s) is not None, timeout=60)
+    host_story = story_identity(host_state or {})
+    if not checks.check("host and automatic LAN guest start with different story progress",
+                        host_story is not None and host_story[0] != original[0],
+                        f"guest {original}, host {host_story}"):
+        return
+    if not check_joined(lab, checks, host, guest, "automatic LAN recovery"):
+        return
+    adopted = lab.wait_for(guest, lambda s: settled_guest(s) and s.get("black") is False
+                           and story_identity(s) == host_story, timeout=90)
+    if not checks.check("automatic LAN guest loads the host's later story", adopted is not None):
+        return
+    changes = lab.observe_saves(guest, "during automatic LAN session", lab.guarded[guest])
+    if not checks.check("automatic LAN guest's own saves unchanged during the session",
+                        not changes, ", ".join(changes[:5])):
+        return
+    ok, detail = lab.debug(host, "leave-session")
+    if not checks.check("host ends the automatic LAN session", ok, detail):
+        return
+    goodbye = wait_log(lab, guest, "session: guest session ended (host ended", timeout=30)
+    if not checks.check("automatic LAN guest receives the host goodbye", goodbye is not None):
+        return
+    left = lab.wait_for(guest, lambda s: s.get("kind") == "none" and s.get("connected") is False, timeout=30)
+    if not checks.check("automatic LAN guest leaves after the host goodbye", left is not None):
+        return
+    returned = lab.wait_for(guest, lambda s: s.get("kind") == "none" and s.get("connected") is False
+                            and s.get("pawn") is False,
+                            timeout=180, interval=3)
+    if not checks.check("automatic LAN guest leaves the borrowed game", returned is not None):
+        return
+    title, detail = lab.reveal_title(guest, timeout=120, allow_splash_menu=True)
+    if not checks.check("automatic LAN guest reaches the title and releases the sandbox", title is not None, detail):
+        return
+    if not lab.check_saves(checks, guest, "automatic LAN guest's own saves unchanged before solo play"):
+        return
+    entered = lab.sh("enter", guest, "600", check=False)
+    if not checks.check("automatic LAN guest continues its own save", entered.returncode == 0,
+                        entered.stdout.strip()[-200:]):
+        return
+    check_recovered_story(lab, checks, guest, original)
 
 
 def scenario_story(lab: Lab, checks: Checks) -> None:
@@ -2093,7 +2235,10 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "guard-adopt-filesystem": scenario_guard_adopt_filesystem,
     "guard-adopt-hotjoin": scenario_guard_adopt_hotjoin,
     "guard-adopt-solo": scenario_guard_adopt_solo,
+    "guard-join-solo": scenario_guard_join_solo,
+    "guard-join-divergent": scenario_guard_join_divergent,
     "save-recovery": scenario_save_recovery,
+    "save-recovery-autolan": scenario_save_recovery_autolan,
     "story": scenario_story,
     "catchup": scenario_catchup,
     "midjoin": scenario_midjoin,

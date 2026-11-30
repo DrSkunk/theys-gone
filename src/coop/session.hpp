@@ -1,6 +1,7 @@
 #pragma once
 // Platform-independent co-op session model: the event log, Steam lobby visibility, the native CO-OP menu
 // pages and the LAN discovery beacon. The game-facing code in coop.cpp and native_ui.cpp renders this.
+#include "mutation.hpp"
 #include "protocol.hpp"
 
 #include <algorithm>
@@ -202,6 +203,12 @@ inline GuestEnd CheckGuestLink(const GuestLink& l) {
     return l.sinceJoin >= kHostUnreachableSeconds ? GuestEnd::Unreachable : GuestEnd::None;
 }
 
+// A sandboxed guest must leave even a configured LAN session before the guard can release.
+inline bool KeepGuestSession(GuestEnd end, bool autoLan, bool sandboxed) {
+    if (COOP_MUTANT_IS(15)) sandboxed = false;
+    return autoLan && !sandboxed && end != GuestEnd::Left && end != GuestEnd::SaveFailed;
+}
+
 // One notification that says what happened and what happens next.
 inline std::string GuestEndText(GuestEnd end, const std::string& host, bool sandboxed, bool inGame) {
     std::string name = host.empty() ? "the host" : host;
@@ -216,7 +223,7 @@ inline std::string GuestEndText(GuestEnd end, const std::string& host, bool sand
     }
     if (!sandboxed) return text;
     if (inGame && end == GuestEnd::SaveFailed)
-        return text + " Your own saves remain protected. Returning to the main menu in " +
+        return text + " The save sandbox stays active. Returning to the main menu in " +
                std::to_string(static_cast<int>(kReturnToTitleSeconds)) + " s.";
     if (inGame)
         return text + " Nothing you do on this copy of their save is kept. Returning to the main menu in " +

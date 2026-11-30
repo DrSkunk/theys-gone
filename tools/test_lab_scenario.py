@@ -154,6 +154,8 @@ class TitleSafetyTests(unittest.TestCase):
     def test_screenshot_text_must_show_the_confirmation_and_warning(self):
         self.assertTrue(scenario.has_quit_confirmation("QUIT TO DESKTOP\nYou will lose any unsaved progress."))
         self.assertFalse(scenario.has_quit_confirmation("CONTINUE\nQUIT TO DESKTOP"))
+        self.assertTrue(scenario.has_load_failure("LOAD FAILED\nUnable to load game."))
+        self.assertFalse(scenario.has_load_failure("LOAD FAILED\nUnable to load profile."))
         self.assertTrue(scenario.has_join_warning("CO-OP JOIN BLOCKED\nSave sandbox failed.", "SANDBOX FAILED"))
         self.assertFalse(scenario.has_join_warning("THEYS GONE\nPRESS ANY KEY", "SANDBOX FAILED"))
         self.assertTrue(scenario.has_join_warning("CO-OP JOIN BLOCKED\nHost save failed.", "HOST SAVE FAILED"))
@@ -291,6 +293,27 @@ class TitleSafetyTests(unittest.TestCase):
         self.assertIn("session started", detail)
         lab.sh.assert_not_called()
 
+    def test_title_and_cleanup_stop_without_input_on_a_load_failure(self):
+        lab = scenario.Lab.__new__(scenario.Lab)
+        lab.out = Path("/unused")
+        lab.snapshot = mock.Mock(return_value={"pawn": False, "kind": "none", "connected": False,
+                                               "black": True, "save": {"loading": True}})
+        lab.shot = mock.Mock(return_value=True)
+        lab.sh = mock.Mock()
+        lab.debug = mock.Mock()
+        lab.wait_for = mock.Mock()
+        with (mock.patch.object(scenario, "screenshot_text", return_value="LOAD FAILED\nUnable to load game."),
+              mock.patch.object(scenario.shutil, "which", return_value="/usr/bin/tesseract")):
+            title, detail = lab.reveal_title("guest")
+            self.assertIsNone(title)
+            self.assertIn("LOAD FAILED", detail)
+            ok, detail = lab.quit_via_menu("guest")
+        self.assertFalse(ok)
+        self.assertIn("LOAD FAILED", detail)
+        lab.sh.assert_not_called()
+        lab.debug.assert_not_called()
+        lab.wait_for.assert_not_called()
+
     def test_ocr_uses_lab_local_english_model_when_available(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -335,14 +358,17 @@ class TitleSafetyTests(unittest.TestCase):
 
     def test_quit_waits_for_an_inflight_save_load_before_returning_to_title(self):
         lab = scenario.Lab.__new__(scenario.Lab)
+        lab.out = Path("/unused")
         loading = {"kind": "none", "connected": False, "pawn": False, "black": True,
                    "save": {"loading": True}}
         gameplay = {"kind": "none", "connected": False, "pawn": True, "black": False,
                     "save": {"loading": False}}
         lab.snapshot = mock.Mock(return_value=loading)
+        lab.shot = mock.Mock(return_value=True)
         lab.wait_for = mock.Mock()
         lab.debug = mock.Mock(return_value=(False, "test stops here"))
-        with mock.patch.object(scenario.shutil, "which", return_value="/usr/bin/tesseract"):
+        with (mock.patch.object(scenario.shutil, "which", return_value="/usr/bin/tesseract"),
+              mock.patch.object(scenario, "screenshot_text", return_value="")):
             lab.wait_for.return_value = None
             ok, detail = lab.quit_via_menu("guest")
             self.assertFalse(ok)
@@ -962,6 +988,116 @@ class GuestStateTests(unittest.TestCase):
             lab.debug.assert_not_called()
             adoption.assert_not_called()
 
+    def test_successful_solo_join_requires_a_guarded_load_and_unchanged_guest_saves(self):
+        for guard, changes, expected in ((True, [], "PASS"), (False, [], "FAIL"),
+                                         (True, ["slot.sav"], "FAIL")):
+            with self.subTest(guard=guard, changes=changes):
+                lab = mock.Mock()
+                joined = {"kind": "udp", "pawn": True, "guest": True, "connected": True,
+                          "black": False, "health": 100,
+                          "save": {"guard": guard, "adopted": True, "pinned": False,
+                                   "loading": False, "verifying": False}}
+                title = {"kind": "none", "connected": False, "pawn": False, "save": {"guard": False}}
+                solo = {"pawn": True, "guest": False, "connected": False, "black": False,
+                        "save": {"guard": False, "loading": False, "verifying": False},
+                        "story": {"valid": True, "hash": 1, "completed": 2, "unlocked": 3, "episode": 4}}
+                lab.wait_for.side_effect = lambda name, predicate, **kw: next(
+                    (state for state in (joined, title, solo) if predicate(state)), None)
+                lab.guarded = {"recovery": {"slot.sav": "unchanged"}}
+                lab.observe_saves.return_value = changes
+                lab.debug.return_value = (True, "")
+                lab.reveal_title.return_value = (title, "")
+                lab.check_saves.return_value = True
+                lab.sh.return_value = SimpleNamespace(returncode=0, stdout="")
+                lab.snapshot.return_value = solo
+                checks = scenario.Checks()
+                scenario.check_successful_solo_adoption(lab, checks, "recovery", (1, 2, 3, 4))
+                self.assertEqual(checks.verdict(), expected)
+                if expected == "PASS":
+                    lab.debug.assert_called_once_with("recovery", "leave-session")
+                else:
+                    lab.debug.assert_not_called()
+
+    def test_divergent_solo_join_requires_a_later_story_before_leaving(self):
+        for progress, expected in (((1, 2, 3, 4), "FAIL"), ((5, 2, 3, 4), "FAIL"),
+                                   ((1, 6, 7, 8), "FAIL"), ((5, 6, 7, 8), "PASS")):
+            with self.subTest(progress=progress):
+                lab = mock.Mock()
+                joined = {"pawn": True, "guest": True, "connected": True, "black": False, "health": 100,
+                          "save": {"guard": True, "adopted": True, "pinned": False,
+                                   "loading": False, "verifying": False},
+                          "story": dict(zip(("hash", "completed", "unlocked", "episode"), progress), valid=True)}
+                title = {"kind": "none", "connected": False, "pawn": False, "save": {"guard": False}}
+                solo = {"pawn": True, "guest": False, "connected": False, "black": False,
+                        "save": {"guard": False, "loading": False, "verifying": False},
+                        "story": {"valid": True, "hash": 1, "completed": 2, "unlocked": 3, "episode": 4}}
+                lab.wait_for.side_effect = lambda name, predicate, **kw: next(
+                    (state for state in (joined, title, solo) if predicate(state)), None)
+                lab.guarded = {"recovery": {"slot.sav": "unchanged"}}
+                lab.observe_saves.return_value = []
+                lab.debug.return_value = (True, "")
+                lab.reveal_title.return_value = (title, "")
+                lab.check_saves.return_value = True
+                lab.sh.return_value = SimpleNamespace(returncode=0, stdout="")
+                checks = scenario.Checks()
+                scenario.check_successful_solo_adoption(lab, checks, "recovery", (1, 2, 3, 4), later_story=True)
+                self.assertEqual(checks.verdict(), expected)
+                if expected == "PASS":
+                    lab.debug.assert_called_once_with("recovery", "leave-session")
+                else:
+                    lab.debug.assert_not_called()
+
+    def test_divergent_fake_host_uses_a_copy_of_the_later_save(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            saves = root / "saves" / "account" / "SaveGames"
+            saves.mkdir(parents=True)
+            (saves / "profile.sav").write_bytes(b"profile")
+            (saves / "slot01.sav").write_bytes(b"own")
+            late = root / "later.sav"
+            late.write_bytes(b"later")
+            win64 = root / "win64"
+            win64.mkdir()
+            lab = mock.Mock()
+            lab.out = root
+            lab.saves.return_value = root / "saves"
+            lab.win64.return_value = win64
+            lab.sh.return_value = SimpleNamespace(returncode=0, stdout="")
+            lab.debug.return_value = (True, "joined")
+            lab.wait_for.return_value = {"story": {"valid": True, "hash": 1, "completed": 2,
+                                                   "unlocked": 3, "episode": 4}}
+            peer = mock.Mock(pid=1234)
+            peer.poll.return_value = None
+
+            def start_peer(*args, stdout, **kwargs):
+                stdout.write("serving 10 byte save bundle\n")
+                stdout.flush()
+                return peer
+
+            checks = scenario.Checks()
+            with (mock.patch.object(scenario, "LATE_SAVE", late),
+                  mock.patch.object(scenario.subprocess, "Popen", side_effect=start_peer) as popen,
+                  mock.patch.object(scenario.subprocess, "run",
+                                    return_value=SimpleNamespace(returncode=0, stderr="")),
+                  mock.patch.object(scenario, "check_successful_solo_adoption") as adoption):
+                scenario.scenario_guard_join_divergent(lab, checks)
+            host = win64 / "TheysGone-lab-host-saves"
+            self.assertEqual((host / "profile.sav").read_bytes(), b"profile")
+            self.assertEqual((host / "slot01.sav").read_bytes(), b"later")
+            self.assertEqual((saves / "slot01.sav").read_bytes(), b"own")
+            self.assertEqual(popen.call_args.args[0][-1], str(host))
+            self.assertTrue(adoption.call_args.kwargs["later_story"])
+            self.assertEqual(checks.verdict(), "PASS")
+
+    def test_divergent_fake_host_skips_without_a_later_save(self):
+        lab = mock.Mock()
+        checks = scenario.Checks()
+        with tempfile.TemporaryDirectory() as temp:
+            with mock.patch.object(scenario, "LATE_SAVE", Path(temp) / "missing.sav"):
+                scenario.scenario_guard_join_divergent(lab, checks)
+        self.assertEqual(checks.verdict(), "INCOMPLETE")
+        lab.create.assert_not_called()
+
     def test_guard_burst_without_a_guest_does_not_send(self):
         peer = mock.Mock()
         peer.recvfrom.side_effect = socket.timeout
@@ -1162,6 +1298,61 @@ class GuestStateTests(unittest.TestCase):
             checks = scenario.Checks()
             scenario.scenario_save_recovery(lab, checks)
         self.assertEqual(checks.verdict(), "PASS")
+
+    def test_autolan_recovery_requires_host_goodbye_and_original_solo_story(self):
+        guest, host = "auto-guest-123456789abc", "auto-host-123456789abc"
+        own_story = {"valid": True, "hash": 1, "completed": 2, "unlocked": 3, "episode": 4}
+        host_story = {"valid": True, "hash": 5, "completed": 6, "unlocked": 7, "episode": 8}
+        initial = {"kind": "lan-join", "connected": False, "pawn": True, "black": False,
+                   "save": {"guard": False}, "story": own_story}
+        adopted = {"kind": "lan-join", "connected": True, "pawn": True, "black": False, "health": 100,
+                   "save": {"guard": True, "adopted": True, "pinned": False, "loading": False, "verifying": False},
+                   "story": host_story}
+        left = {"kind": "none", "connected": False, "pawn": True}
+        returned = {"kind": "none", "connected": False, "pawn": False}
+        solo = {"kind": "none", "guest": False, "connected": False, "pawn": True, "black": False,
+                "save": {"guard": False, "loading": False, "verifying": False}, "story": own_story}
+        for outcome in ("pass", "no goodbye", "session retained"):
+            with self.subTest(outcome=outcome):
+                lab = mock.Mock()
+                lab.guarded = {guest: {"slot01.sav": "hash"}}
+                lab.sh.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+                lab.debug.return_value = (True, "host left")
+                lab.observe_saves.return_value = []
+                lab.reveal_title.return_value = ({"kind": "none", "save": {"guard": False}}, "")
+                lab.check_saves.return_value = True
+                states = iter([initial, {"story": host_story}, adopted, left if outcome == "pass" else None,
+                               returned, solo])
+
+                def wait(_name, predicate, **_kwargs):
+                    state = next(states)
+                    if state is not None:
+                        self.assertTrue(predicate(state))
+                    if state is left:
+                        self.assertFalse(predicate({"kind": "lan-join", "connected": False}))
+                    if state is solo:
+                        self.assertFalse(predicate({**solo, "story": host_story}))
+                    return state
+
+                lab.wait_for.side_effect = wait
+                checks = scenario.Checks()
+                with (mock.patch.object(scenario, "uuid4", return_value=SimpleNamespace(hex="123456789abc")),
+                      mock.patch.object(scenario, "LATE_SAVE", SimpleNamespace(is_file=lambda: True)),
+                      mock.patch.object(scenario, "start_host", return_value=True),
+                      mock.patch.object(scenario, "check_joined", return_value=True),
+                      mock.patch.object(scenario, "wait_log", return_value=None if outcome == "no goodbye" else "seen")):
+                    scenario.scenario_save_recovery_autolan(lab, checks)
+                self.assertEqual(checks.verdict(), "PASS" if outcome == "pass" else "FAIL")
+                lab.create.assert_called_once_with(guest, Transport="udp", PeerHost="127.0.0.1",
+                                                   Port=str(scenario.HOST_PORT + 1), PeerPort=str(scenario.HOST_PORT),
+                                                   PlayerName="Guest")
+                lab.debug.assert_called_once_with(host, "leave-session")
+                if outcome == "pass":
+                    lab.reveal_title.assert_called_once()
+                    lab.check_saves.assert_called_once()
+                else:
+                    lab.reveal_title.assert_not_called()
+                    lab.check_saves.assert_not_called()
 
 
 class UseSaveTests(unittest.TestCase):

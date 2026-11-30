@@ -87,6 +87,9 @@ stop leftover gamescope or sandbox helpers; `destroy` also refuses a running
 or uncheckable instance. Service names are shared across lab roots, so `stop`
 also refuses a service belonging to a different clone. A pre-existing clone
 is never removed automatically by a new scenario.
+If cleanup sees the native `LOAD FAILED` dialog, it sends no confirmation
+and retains the running clone. The game can stack repeated failure dialogs, so
+inspect the clone before starting another test.
 
 ## Scenarios
 
@@ -124,7 +127,10 @@ tools/lab/labctl.py fetch               # retrieve the archive even after a fail
 | `guard-adopt-filesystem` | A title join must report an adoption cleanup failure and a protected recovery sandbox, show a warning and recover the guest's own save |
 | `guard-adopt-hotjoin` | The same failure during an in-game join must show a failure notice, disconnect, retain the guard until the title and recover the guest's own save |
 | `guard-adopt-solo` | The hot-join failure test with one disposable game and a fake host serving a copy of that game's saves; checks restored story identity, not a paired-game test |
+| `guard-join-solo` | A disposable game joins a fake host serving its own saves, then leaves and checks its original story; tests successful adoption, not a paired-game session |
+| `guard-join-divergent` | A disposable game joins a fake host serving a profile and later save without a main-menu save, checks for later story progress, then leaves and recovers its own story |
 | `save-recovery` | A guest with different story progress hot-joins, leaves, and reloads its exact prior story progress |
+| `save-recovery-autolan` | An automatic LAN guest starts offline, joins a later host save, receives the host's goodbye, and recovers its own story |
 | `dropinout` | Join from the title, leave, own save again, hot rejoin; crash injection is SKIP |
 | `coop` | Flashlights, time, weather, enemies, 100–800 m apart, a guest checkpoint reload, teleports, story |
 | `story` | A guest joins a host further ahead, inside the host's next mission trigger; the host starts that mission |
@@ -139,7 +145,8 @@ tools/lab/labctl.py fetch               # retrieve the archive even after a fail
 The filesystem-failure scenarios need a lab user that cannot delete a file
 from a read-only directory; otherwise they report INCOMPLETE, not PASS.
 
-`save-recovery`, `story`, `catchup`, `midjoin`, `travel`, `horde`, `sleep` and `edges-late` need a later save (`THEYS_GONE_LAB_LATE_SAVE`,
+`guard-join-divergent`, `save-recovery`, `save-recovery-autolan`, `story`, `catchup`, `midjoin`,
+`travel`, `horde`, `sleep` and `edges-late` need a later save (`THEYS_GONE_LAB_LATE_SAVE`,
 default `tools/saves/deck-missionstart-823.sav`, not committed). On the
 base save the prologue's play area ends about 1100 m east of the start;
 walking past it reloads the checkpoint.

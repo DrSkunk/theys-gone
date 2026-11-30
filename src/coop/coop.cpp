@@ -6427,10 +6427,10 @@ std::string g_guestHost;       // the host's name, kept for the message when the
 // Ends this guest's session with one message saying what happened and what comes next. On a borrowed
 // (sandboxed) host save nothing the guest does is kept, so gameplay returns to the main menu shortly after.
 void EndGuestSession(session::GuestEnd end, double now) {
-    bool keep = g_cfg.autoLan && end != session::GuestEnd::Left && end != session::GuestEnd::SaveFailed;
+    bool sandboxed = SaveGuardActive(), inGame = IsLive(g_pawn);
+    bool keep = session::KeepGuestSession(end, g_cfg.autoLan, sandboxed);
     g_announcedPartner.clear(); // this message replaces "X disconnected"
     if (!keep) LeaveSession();
-    bool sandboxed = SaveGuardActive(), inGame = IsLive(g_pawn);
     static const char* const kNames[] = {"none", "left", "host ended", "host gone", "host unreachable", "save failed"};
     Log("session: guest session ended (%s, host %s, sandbox %d, in game %d)", kNames[static_cast<int>(end)],
         g_guestHost.empty() ? "?" : g_guestHost.c_str(), sandboxed, inGame);
@@ -6476,12 +6476,28 @@ void UpdateReturnToTitle(double now) {
     // The pause menu's QUIT TO MAIN MENU ends in this game-mode event. PlayerController.ClientReturnToMainMenu
     // travels to "?closed" instead, which hung the game thread on build 19221447.
     Call back(FindLive("BendGameMode"), "GoToMainMenu");
-    if (back.ok() && back.invoke()) {
+    if (!back.ok()) {
+        Log("session: BendGameMode.GoToMainMenu is unavailable; the guest stays in the world");
+        ui::Notify("CO-OP", "Cannot return safely to the main menu. Quit to desktop before trying again.");
+        return;
+    }
+    if (SaveGuardActive()) {
+        std::string recoveryError;
+        if (!SaveGuardRecover(recoveryError)) {
+            Log("session: cannot prepare the guest's saves for the main menu: %s", recoveryError.c_str());
+            g_events.Add("Cannot prepare your saves for the main menu; quit to desktop");
+            ui::Notify("CO-OP", "Cannot prepare your saves for the main menu. Quit to desktop before trying again.");
+            return;
+        }
+        // A LAN reconnect must request a new host save after the old one was quarantined.
+        SaveTransferGuestReset();
+    }
+    if (back.invoke()) {
         Log("session: returning to the main menu (BendGameMode.GoToMainMenu)");
         return;
     }
     Log("session: BendGameMode.GoToMainMenu is unavailable; the guest stays in the world");
-    ui::Notify("CO-OP", "Quit to the main menu from the pause menu to play your own save again.");
+    ui::Notify("CO-OP", "Cannot return safely to the main menu. Quit to desktop before trying again.");
 }
 
 // Drop-in hosting: once in gameplay, a player outside any session opens their own Steam lobby, and its

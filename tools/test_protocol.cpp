@@ -1308,6 +1308,11 @@ void TestSession() {
     assert(CheckGuestLink(link) == GuestEnd::HostEnded);
     link.guest = false;
     assert(CheckGuestLink(link) == GuestEnd::None);
+    assert(!KeepGuestSession(GuestEnd::HostEnded, true, true));
+    assert(KeepGuestSession(GuestEnd::HostEnded, true, false));
+    assert(!KeepGuestSession(GuestEnd::HostEnded, false, false));
+    assert(!KeepGuestSession(GuestEnd::Left, true, false));
+    assert(!KeepGuestSession(GuestEnd::SaveFailed, true, false));
     assert(GuestEndText(GuestEnd::HostEnded, "Boozer", false, true) == "Boozer ended the session.");
     assert(GuestEndText(GuestEnd::HostEnded, "Boozer", true, true) ==
            "Boozer ended the session. Nothing you do on this copy of their save is kept. Returning to the main menu "
@@ -1317,7 +1322,7 @@ void TestSession() {
     assert(GuestEndText(GuestEnd::HostGone, "", false, true) == "The host stopped responding; the session has ended.");
     assert(GuestEndText(GuestEnd::Unreachable, "Boozer", false, false) == "Couldn't reach Boozer.");
     assert(GuestEndText(GuestEnd::SaveFailed, "", true, true) ==
-           "Host save failed; the session has ended. See TheysGone.log for details. Your own saves remain protected. "
+           "Host save failed; the session has ended. See TheysGone.log for details. The save sandbox stays active. "
            "Returning to the main menu in 10 s.");
     assert(GuestEndText(GuestEnd::SaveFailed, "", true, false) ==
            "Host save failed; the session has ended. See TheysGone.log for details. Your own save is available again in a moment.");

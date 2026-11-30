@@ -51,6 +51,7 @@ struct Real {
 } real;
 
 std::wstring g_root, g_sandbox, g_discard, g_recovery;
+std::vector<HANDLE> g_originalSaveLocks;
 uint64_t g_recoverySerial = 0;
 bool g_blocked = false;
 SRWLOCK g_lock = SRWLOCK_INIT;
@@ -140,6 +141,105 @@ std::string Narrow(const std::wstring& value) {
     std::string out;
     for (wchar_t c : value) out.push_back(c > 0 && c < 0x80 ? static_cast<char>(c) : '?');
     return out;
+}
+
+void CloseSaveLocks(std::vector<HANDLE>& locks) {
+    for (HANDLE file : locks)
+        if (!CloseHandle(file)) Log("save guard: cannot release an original save lock (error %lu)", GetLastError());
+    locks.clear();
+}
+
+bool LockSaveFolder(const std::filesystem::path& folder, std::vector<HANDLE>& locks, std::string& error) {
+    DWORD attributes = real.getFileAttributesW(folder.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        DWORD code = GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) return true;
+        error = "cannot inspect " + Narrow(folder.wstring()) + " (error " + std::to_string(code) + ")";
+        return false;
+    }
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        error = "save folder is not a regular directory: " + Narrow(folder.wstring());
+        return false;
+    }
+    std::error_code code;
+    for (std::filesystem::recursive_directory_iterator it(folder, code), end; !code && it != end; it.increment(code)) {
+        const auto& path = it->path();
+        attributes = real.getFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            error = "cannot inspect " + Narrow(path.wstring()) + " (error " + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            error = "save tree contains a reparse point: " + Narrow(path.wstring());
+            return false;
+        }
+        if (attributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        HANDLE file = real.createFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            error = "cannot lock " + Narrow(path.wstring()) + " (error " + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        locks.push_back(file);
+    }
+    if (code) {
+        error = "cannot enumerate " + Narrow(folder.wstring()) + ": " + code.message();
+        return false;
+    }
+    return true;
+}
+
+bool LockOriginalSaves(std::vector<HANDLE>& locks, std::string& error) {
+    DWORD size = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+    if (!size) {
+        error = "LOCALAPPDATA is unavailable (error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    std::wstring local(size, L'\0');
+    DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local.data(), size);
+    if (!length || length >= size) {
+        error = "cannot read LOCALAPPDATA";
+        return false;
+    }
+    local.resize(length);
+    auto saved = std::filesystem::path(local) / L"BendGame" / L"Saved";
+    DWORD attributes = real.getFileAttributesW(saved.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        DWORD code = GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
+            Log("save guard: no existing SaveGames directory to lock");
+            return true;
+        }
+        error = "cannot inspect the saved directory (error " + std::to_string(code) + ")";
+        return false;
+    }
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        error = "saved directory is not a regular directory";
+        return false;
+    }
+    std::error_code code;
+    for (std::filesystem::directory_iterator it(saved, code), end; !code && it != end; it.increment(code)) {
+        const auto& path = it->path();
+        attributes = real.getFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            error = "cannot inspect " + Narrow(path.wstring()) + " (error " + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        bool isSaveFolder = LowerCopy(path.filename().wstring()) == L"savegames";
+        if (!isSaveFolder && !(attributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        auto folder = isSaveFolder ? path : path / L"SaveGames";
+        DWORD folderAttributes = real.getFileAttributesW(folder.c_str());
+        if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) && folderAttributes != INVALID_FILE_ATTRIBUTES) {
+            error = "save directory parent is a reparse point: " + Narrow(path.wstring());
+            return false;
+        }
+        if (!LockSaveFolder(folder, locks, error)) return false;
+    }
+    if (code) {
+        error = "cannot enumerate the saved directory: " + code.message();
+        return false;
+    }
+    return true;
 }
 
 void Note(const char* operation, const std::wstring& relative, const char* detail = "") {
@@ -536,6 +636,13 @@ bool SaveGuardEnable() {
     SandboxTransition transition;
     if (g_active) return true;
     if (!g_installed) return false;
+    std::vector<HANDLE> locks;
+    std::string lockError;
+    if (!LockOriginalSaves(locks, lockError)) {
+        CloseSaveLocks(locks);
+        Log("save guard: cannot protect the original saves: %s", lockError.c_str());
+        return false;
+    }
     g_root = g_sandbox;
     g_recoverySerial = 0;
     g_blocked = false;
@@ -546,11 +653,14 @@ bool SaveGuardEnable() {
     if (!error) std::filesystem::create_directories(g_discard, error);
     if (!error) std::filesystem::create_directories(g_root, error);
     if (error) {
+        CloseSaveLocks(locks);
         Log("save guard: cannot prepare sandbox %s (%s)", Narrow(g_root).c_str(), error.message().c_str());
         return false;
     }
+    g_originalSaveLocks = std::move(locks);
     g_active = true;
-    Log("save guard: guest save sandbox active until you leave to the title menu; SaveGames writes go to %s", Narrow(g_root).c_str());
+    Log("save guard: guest save sandbox active until you leave to the title menu; SaveGames writes go to %s; "
+        "%u original files locked", Narrow(g_root).c_str(), static_cast<unsigned>(g_originalSaveLocks.size()));
     return true;
 }
 
@@ -638,9 +748,9 @@ bool SaveGuardRecover(std::string& error) {
     bool recovered = SwitchToRecovery(error);
     ReleaseSRWLockExclusive(&g_lock);
     if (recovered)
-        Log("save guard: failed transfer; recovery sandbox active; own saves readable, writes protected");
+        Log("save guard: recovery sandbox active; own saves readable, writes protected");
     else
-        Log("save guard: failed transfer; recovery sandbox unavailable; SaveGames access blocked: %s", error.c_str());
+        Log("save guard: recovery sandbox unavailable; SaveGames access blocked: %s", error.c_str());
     return recovered;
 }
 
@@ -666,6 +776,7 @@ void SaveGuardRelease() {
     g_blocked = false;
     g_active = false;
     ReleaseSRWLockExclusive(&g_lock);
+    CloseSaveLocks(g_originalSaveLocks);
     g_notes = 0;
     g_readNotes = 0;
     Log("save guard: released on the title menu; your own saves load and save normally again");

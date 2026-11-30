@@ -124,10 +124,31 @@ with the host's missions.
    adopted host save visible; recovery now quarantines it or blocks access.
    Pre-opened real-save handles also permitted writes, truncation and new
    mappings; the hooks now deny these operations in synthetic Wine tests.
-   Existing mapped views and pending writes remain unprotected. These fixes
-   pass synthetic Wine regressions; successful adoption with the
-   changed guard still needs paired-game testing. Steam and two PCs have not
-   tested the new title warning or these recovery paths.
+   The guard now attempts read-sharing locks on existing local saves; a
+   pre-existing writable view blocked activation in synthetic Wine. A
+   one-game fake-host failure run with locks passed 23 checks, including
+   original story recovery and unchanged guarded files. A separate fake-host
+   success run passed 17 checks with the guest's own save as the bundle, but
+   the fake host supplied no story signature. A divergent fake-host run
+   loaded later story progress but failed returning to the title; its synthetic
+   bundle lacked `mainmenu.sav`, and the game repeatedly created load-failure
+   dialogs. Copying that file into the disposable sandbox stopped the repeated
+   callbacks in a short trace, but did not establish recovery. A candidate
+   switches to protected guest-save reads before an automatic return; it needs
+   a new live run. Pending writes, files outside the enumerated trees and native
+   Windows behavior remain unverified.
+   Automatic LAN joining previously kept its session after a host goodbye,
+   preventing guard release at the title. It now leaves when the sandbox is
+   active; the retention rule has a unit test but needs a live run.
+   Successful adoption with the changed guard still needs paired-game testing.
+   The native pause-menu return while playing a borrowed save does not use
+   the automatic-return recovery path and needs separate validation.
+   Steam and two PCs have not tested the new title warning or these recovery paths.
+   The stacked dialogs in both failed clones were cleared, with individual
+   verification near the end, but both games remain black without a title
+   menu or pawn. A native reload and the pause key did not recover the older
+   clone. Both remain running; guest and base hashes match, but native exits
+   and after-exit checks have not been verified.
 2. **Show every host enemy on the guest.** The 16-enemy cap is not
    acceptable: a seamless session must show whole swarms and hordes. In the
    2026-11-06 two-PC run the host streamed no enemies while a swarm attacked
@@ -317,9 +338,9 @@ with the host's missions.
    `tools/test_protocol.cpp`; method in coop-anything's automated QA page.
    *Done when:* a `make` target runs every twin and fails if any twin passes.
    *Status:* done. `make mutation` (also in CI) rebuilds the tests once per
-   `COOP_MUTANT_IS(n)` twin in the rule headers; all 14 twins (save sandbox
-   paths and writes, guest leave, story resync and packet order, mission
-   flags, passenger seat, stealth awareness) fail the tests.
+   `COOP_MUTANT_IS(n)` twin in the rule headers; all 15 twins (save sandbox
+   paths and writes, guest leave and LAN recovery, story resync and packet
+   order, mission flags, passenger seat, stealth awareness) fail the tests.
 9. **Broaden mission policy coverage.** Test the `RBC` Lisa seat, an already
    fighting enemy in stealth, additional cutscenes, and the partner's return
    after flashbacks. `OBR`, `AON1` and `WNG` do not cover every mission.

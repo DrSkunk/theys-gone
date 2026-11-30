@@ -541,8 +541,13 @@ it cannot start, the guest leaves the session so its real saves are never used
 for co-op. If active, the joining player
 downloads the host's newest saves (`DGSV`) and loads them, reloading in place with
 `BendGameMission.ReloadBecauseOfJobFailure` when already in gameplay. After the
-session the sandbox lasts until the player is on the title menu; releasing it
-also resets the transfer, so a later join downloads the host's save again.
+session, an automatic return first switches from the adopted host files to a
+recovery sandbox with protected reads of the guest's own saves and resets the
+transfer. The guard lasts until the player is on the title menu outside a
+session; a later join downloads the host's save again. After a host goodbye,
+an automatic LAN guest with an active sandbox leaves its configured session
+so the guard can release; it must rejoin manually. This path is not yet
+live-tested. Automatic LAN continues waiting through silence as before.
 
 For story progress, each side hashes `BendJobManager`'s jobs and missions into
 a signature. Open-world activities (infestation zones `IZ_*`, ambush zones
@@ -683,9 +688,10 @@ and the story-divergence test does not establish complete campaign co-op.
   commands (see [DEVELOPMENT.md](DEVELOPMENT.md#debug-tools)).
 - The guest save sandbox (the host's `HostSave=1`) redirects supported
   game-executable file operations when active. If the hook or activation
-  fails, the guest leaves the session (*Join blocked*). Pre-existing mapped
-  views, pending writes and other modules' file operations may bypass it;
-  back up saves. Host saves are checked with
+  fails, the guest leaves the session (*Join blocked*). It also attempts
+  read-sharing locks on existing local saves; a pre-existing writable view
+  blocked activation in a synthetic Wine test. Pending writes, other paths
+  and native Windows behavior remain unverified; back up saves. Host saves are checked with
   SHA-256 and strict file-name rules before adoption; see
   [DEVELOPMENT.md](DEVELOPMENT.md#guest-save-sandbox-hostsave).
 
