@@ -6098,8 +6098,9 @@ separate-PC behavior.
   generation but not replication of the host's crowd.
 - **POI probe:** with `[Research] HordePoiControl=1`, the group-level
   `SetPOI` call did not change `GetPOI` to the selected candidate. The
-  immediate readback stayed on the original POI, and rollback readback
-  verified that original state. No steering/movement measurement followed
+  immediate readback stayed on the original POI, and the rollback call's
+  immediate readback matched it. This did not verify all controller state.
+  No steering/movement measurement followed
   because the setter did not select the target. This does not establish that
   the group setter is the only viable POI API.
 - **Placement and transform:** a manager-spawned member was 108 cm from the
@@ -6128,9 +6129,8 @@ separate-PC behavior.
   exit log. The screenshot and logs do not establish why shutdown hung.
 - **Derived and next:** natural horde replication and the component transform
   override remain unresolved; the measured damage-ordering guard passed this
-  run. After the retained process is safely exited and lab preflight is idle,
-  test `SetPOIActor` and controller POI setters individually, requiring
-  readback and verified rollback before measuring movement.
+  run. A subsequent actor-setter run and static trace are documented below;
+  neither immediate readback establishes complete rollback.
 - **Archive:** `~/TheysGone-lab/archive/horde-20261130T151024/`, including
   `results.json`, logs, snapshots and screenshots.
 
@@ -6183,3 +6183,23 @@ separate-PC behavior.
 - **Archive:** `~/TheysGone-lab/archive/horde-20261130T154712/`, including
   results, logs, snapshots and screenshots. OS coredump metadata identifies
   the host process; it does not explain the guest's disappearance.
+
+## POI controller state follow-up (build 19221447, static analysis)
+
+- **Observed in disassembly:** the group `SetPOI` and `SetPOIActor` paths
+  reach controller routine RVA `0x4c67c0`. The actor path reads an actor
+  pointer at offset `0x348`. Group `GetPOI` reads through controller offset
+  `0x588`, while setter branches also modify state at `0x590`, `0x598` and
+  controller flags at `0x5b0`/`0x5b1`.
+- **Derived:** an immediate `GetPOI` match alone cannot establish that all
+  state touched by a setter was restored, or rule out a delayed effect.
+  The roles of those other fields and the setters' later effects have not
+  been verified live. The two preceding runs established only the reported
+  immediate readbacks, not complete rollback.
+- **Safety:** group POI mutation and restoration commands are disabled,
+  including when the former `HordePoiControl` option is present. The lab
+  scenario records steering as SKIP and does not issue those commands.
+  Read-only `poi-info` remains available.
+- **Next:** understand and independently observe the complete state and
+  restoration mechanism before attempting another isolated mutation; also
+  investigate the abnormal shutdowns before relying on unattended runs.

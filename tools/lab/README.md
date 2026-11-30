@@ -112,7 +112,10 @@ snapshots, screenshots, save hash baselines and `results.json`. Cleanup leaves
 the session, returns to the title, verifies the Quit to Desktop row and
 confirmation, and quits through the game menu. Save hashes are checked after
 the games exit. If exit or cleanup cannot be verified, the run cannot pass and
-the affected clone is retained for inspection.
+the affected clone is retained for inspection. A quit check's PASS establishes
+that Return was sent at the visible quit confirmation, the processes stopped
+and the plugin logged process detach; it does not rule out a crash during
+shutdown. Inspect OS crash records separately when evaluating clean exit.
 
 Title-join scenarios first reach the title without joining, wait for their own
 startup writes to settle, and record a save baseline before joining over LAN.
@@ -155,7 +158,7 @@ idle. Quit existing games through their menus before stopping their helpers.
 | `midjoin` | A guest joins while the host plays PBC2: it gets the host's open-world save, runs no mission copy and stays beside the host into PBC3 |
 | `travel` | The host fast travels: a guest nearby travels along and lands beside it with its bike; a guest 450 m away stays and teleports instead |
 | `standin` | The host (god mode) spawns a pack, the guest steps into it and the host backs off 60 m in 30 m steps; swings at the guest's stand-in must reach the guest after the host has left |
-| `horde` | The host wakes 100+ natural crowd members; the guest must display them and must not take damage before horde replicas arrive; if crowd replication is missing, probe guest-local generation, manager spawn at an isolated collision-traced point and component-transform persistence. Pass `--config Research.HordePoiControl=1` for the gated group component setter or `=2` for the actor setter; both require verified restoration |
+| `horde` | The host wakes 100+ natural crowd members; the guest must display them and must not take damage before horde replicas arrive; if crowd replication is missing, probe guest-local generation, manager spawn at an isolated collision-traced point and component-transform persistence. Group POI steering is skipped until full controller-state restoration can be verified; the former `Research.HordePoiControl` setting cannot enable it |
 | `sleep` | At Iron Mike's, the guest's bedroll moves both clocks to dusk, then the host's moves both past midnight to morning (`interact` debug command) |
 | `edges` / `edges-late` | The host alone walks out in four directions to find where the play area ends (base or later save) |
 

@@ -294,7 +294,8 @@ with the host's missions.
    A second gated run, `horde-20261130T151024` (30 PASS, 5 FAIL, 4 SKIP),
    again showed 122 host natural members and 0 on the guest; the guest
    generated 120 locally. Group `SetPOI` left `GetPOI` on its original
-   target, and rollback verified that state. The grounded manager spawn
+   target, and the rollback call's immediate readback also matched the
+   original. This did not verify all controller state. The grounded manager spawn
    remained 103 cm from its target; the component transform override missed
    by 2,946 cm. Five replicas preceded 114 hit events, with none early, and
    five unstreamed stand-in hits were blocked. Cleanup retained the guest
@@ -315,10 +316,11 @@ with the host's missions.
    and the guest clone was archived intact
    ([actor setter run](REPLICATION-RESEARCH.md#horde-poi-actor-and-shutdown-follow-up-2026-11-30-one-pc-two-games-lan)).
    *Next:* investigate the shutdown failures before treating lab cleanup as
-   reliable. Test controller POI setters
-   individually, verify readback and rollback, then measure movement only for
-   a setter that actually changes the target. Also test group waypoint
-   steering and validate the statically traced
+   reliable. Determine how to observe and restore all POI controller state
+   before any further setter probes: static analysis shows that `GetPOI`
+   does not expose every field the setters can modify. Group POI mutation
+   probes are disabled until then. Investigate group waypoint steering
+   with the same safety requirement and validate the statically traced
    crowd matrix table against live reflected transforms. No reflected
    per-member position writer was found, and the table's role in simulation
    is unknown ([getter trace](REPLICATION-RESEARCH.md#crowd-matrix-getter-trace-2026-11-29-static-analysis)).
