@@ -44,8 +44,10 @@ Live mission state, inventory, pickups, doors and camp NPCs are not shared.
 > for the joining player at all, while their attacks still hurt them. Until
 > this is fixed, expect invisible enemies in fights.
 
-Up to 16 nearby hostile and friendly companion pawns share the stream limit,
-so hordes are incomplete. Enemy melee damage is estimated; real aimed attacks
+Up to 16 nearby hostile and friendly companion pawns share the stream limit.
+Natural hordes are not shown to the joining player at all: their members are
+crowd objects the enemy stream does not carry yet. Enemy melee damage is
+estimated; real aimed attacks
 and ranged enemy damage need further testing. Projectiles and hit effects,
 motorcycle physics, fuel, damage and upgrades are not synchronized. Your
 partner uses your outfit model with their chosen colors.

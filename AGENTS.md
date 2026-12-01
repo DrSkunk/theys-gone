@@ -4,8 +4,11 @@ Theys Gone is a two-player co-op ASI plugin for Days Gone PC, Steam build
 19221447 (UE4 BendGame 4.11). Read the relevant guide before changing code.
 
 **Focus:** a guest joins the host's save and helps with the host's missions;
-story progress stays on the host's save. Prioritize save safety, joining and
-mission co-op; separated free-roam play is later work (see the roadmap).
+story progress stays on the host's save. Sessions are two-player only.
+
+**Start every task with the [co-op roadmap](docs/COOP-ROADMAP.md):** its
+status table is the single source of current state, and its numbered list is
+the plan. History and run details belong in the research log, not there.
 
 | Need | Start here |
 |---|---|
@@ -51,6 +54,12 @@ threads); see [prerequisites](docs/DEVELOPMENT.md#prerequisites). Run
   any claim the evidence contradicts.
 - **Scripts before playtests.** Prefer a repeatable lab scenario with a
   PASS/FAIL result; a SKIP or a check that never ran is not a pass.
+- **No loops.** Before a live run, write down the hypothesis and which result
+  would change the plan. Do not rerun a scenario without a code change or
+  such a hypothesis. After two runs that change nothing, stop and revise the
+  approach in the roadmap instead of adding probes.
+- **Keep the roadmap short.** Update its status row and item in a few lines,
+  link the research-log entry, and move finished items to *Done*.
 - **Build-specific offsets.** Addresses and offsets target build 19221447
   only. Derive them with reflection or `tools/re/`; never guess.
 - **Protocol changes.** Changing a packet layout or meaning bumps
