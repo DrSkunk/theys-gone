@@ -6408,8 +6408,15 @@ separate-PC behavior.
   normal startups log `perf` about 7 s later. The display stayed black. The
   process kept using CPU (about 70% of one core over 20 s, 11 minutes
   after launch). Escape changed nothing and the debug control never
-  answered. No process was killed; the game was still running when this
-  entry was written.
+  answered.
+  - A 10 s `/proc` sample showed one worker thread using about 47% of a
+    core, repeatedly calling the ntsync wait ioctl with a timeout. The
+    main thread used about 4% and mostly waited in `ntsync_schedule`. The
+    audio threads were active.
+  - A stack sample was not possible: `ptrace_scope` is 1 and there is no
+    passwordless sudo.
+  - No process was killed; the game was still running when this entry was
+    written.
 - **Saves:** the guest's own save tree matched its baseline in runs 1 and 2.
   The base-copy check was SKIP because the host's exit was not verified.
 - **Scope:** paired one-PC LAN only. The scorer behaved as designed on real
