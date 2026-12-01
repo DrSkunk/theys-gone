@@ -31,7 +31,9 @@ QA levels are defined in [DEVELOPMENT.md](DEVELOPMENT.md#qa-levels-and-evidence)
 | Distance, checkpoint reload, teleports, fast-travel regroup | Automated (`coop`, `travel`) | Untested | Works on one PC; map fast travel untested |
 | Shared menu pause, weapon wheel | Paired-lab | Partial | Works; tutorial popups pause one player only (**broken**) |
 | Passenger riding | — | Two-PC: works with defects (attack, weapon, prompt, label) | Defective |
-| Game shutdown in the lab | Both games SIGSEGV on menu quit, also without the co-op ASI | Not observed | Lab environment issue; cause unknown |
+| Game shutdown in the lab | Both games SIGSEGV on menu quit, also without the co-op ASI; now scored `KNOWN`, separately from gameplay | Not observed | Lab environment issue; cause unknown |
+| Host stability with far-region enemy replicas | 1 host access violation in 7 comparable `coop` runs, shortly after replica rebuilds | Untested | **Unexplained**; [log](REPLICATION-RESEARCH.md#separate-gameplay-and-shutdown-verdicts-host-fault-and-startup-hang-2026-12-01-one-pc-two-games-lan) |
+| Lab game startup | 2 hosts stuck on a black screen before the first plugin tick; recovered only by reboot | Not observed | Intermittent; cause unknown |
 | More than two players | — | — | Not supported: the protocol and session model are two-peer |
 
 The most recent full regression, `coop-20261130T183617`, passed all 57
@@ -77,6 +79,11 @@ change the plan.
    *Done when:* `coop` reports a gameplay PASS with the shutdown crash shown
    separately, the scorer has unit tests, and a real gameplay failure still
    fails the run.
+   *Status (2026-12-01):* scorer and tests done, and the `KNOWN` class was
+   observed live. The gameplay PASS is still missing: the first run exposed a
+   host death (fixed with host god mode), the second an unexplained host
+   access violation, and the third a startup hang
+   ([log](REPLICATION-RESEARCH.md#separate-gameplay-and-shutdown-verdicts-host-fault-and-startup-hang-2026-12-01-one-pc-two-games-lan)).
 2. **Two-PC Steam regression of the core loop.** On two PCs with
    [`tools/twopc`](../tools/twopc/README.md): join through the CO-OP menu,
    host-save transfer, avatars, flashlights, time and weather, debug

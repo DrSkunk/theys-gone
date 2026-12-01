@@ -6360,3 +6360,62 @@ separate-PC behavior.
 - **Scope:** this was a paired one-PC LAN run, not a two-PC, Steam-transport
   or three-player test. Archived evidence:
   `~/TheysGone-lab/archive/horde-20261130T182212/`.
+
+## Separate gameplay and shutdown verdicts, host fault and startup hang (2026-12-01, one PC, two games, LAN)
+
+- **Change under test:** the lab scorer now reports a gameplay verdict and a
+  shutdown verdict. A shutdown crash is `KNOWN` only when every OS crash
+  record is SIGSEGV on thread `IPC:CSteamEngin` (the no-ASI baseline
+  signature), the journal has no errors and the Windows exit code is absent
+  or 0. Anything else fails shutdown. The `shutdown` scenario stays strict.
+  The ASI SHA-256 was unchanged:
+  `fb60852845244d51fe9fda90a9fca1dd35d1d6ae9fe2a1a9d795a86a44d40eb3`.
+- **Run 1:** `coop-20261201T105606`, 732 s: 53 PASS, 2 FAIL, 2 SKIP, 2 KNOWN
+  (gameplay FAIL, shutdown KNOWN). Both games' shutdown crashes matched the
+  known signature and were scored separately, as intended. Gameplay failed
+  because the idle host, without god mode, was grabbed by a debug-pack
+  swarmer, the screenshot shows the escape prompt, and it died (HP
+  121.9 → 0). It respawned at its checkpoint, and the 101 m distance check
+  ran during the death. *Fix:* the scenario turns on host god mode before
+  `spawn-pack` and adds a "host survives the enemy pack" check.
+- **Run 2:** `coop-20261201T111300`, 851 s: 40 PASS, 12 FAIL, 4 SKIP, 1 KNOWN
+  (gameplay FAIL, shutdown KNOWN for the guest). Observed:
+  - The host survived the pack (health 121.875).
+  - The 101/400/800 m distance checks passed, and so did the guest's
+    checkpoint reload past the play area.
+  - About a minute later the host's plugin logged
+    `exception 0xc0000005 at DaysGone.exe+0x2b954fe (read 0x1c0)` on
+    thread 516. The process ended without an OS crash record or an exit
+    token, and every later host check failed.
+  - In the 5 s before the fault, the host built 14 human-NPC replicas
+    (`*_mod_head_morph`) streamed from the guest's region 800 m away. Eight
+    of them were partial and were rebuilt about 1–3 s later; the last three
+    were rebuilt 1.2 s before the fault.
+
+  *Derived (static):* the faulting instruction is in a 1,244-instruction
+  engine function that indexes 64-byte matrices by 16-bit bone indices. A
+  read at `0x1c0` is bone 7 of an array whose data pointer is null. That
+  fits a skinning pass that reads an empty bone-transform array, for
+  example a slave part following a master pose that has none. *Unknown:*
+  - which component faulted;
+  - whether the replica rebuild caused it. Seven earlier `coop` host logs
+    built 15–28 such replicas, one with 14 rebuilds, without a fault.
+
+  No code change was made from this single sample.
+- **Run 3:** `coop-20261201T113144`, FAIL: the host never reached gameplay.
+  Its plugin log stopped at 11:32:25, after Steam and UDP startup. That is
+  the same point as `story-20261130T123847`, before the first plugin tick;
+  normal startups log `perf` about 7 s later. The display stayed black. The
+  process kept using CPU (about 70% of one core over 20 s, 11 minutes
+  after launch). Escape changed nothing and the debug control never
+  answered. No process was killed; the game was still running when this
+  entry was written.
+- **Saves:** the guest's own save tree matched its baseline in runs 1 and 2.
+  The base-copy check was SKIP because the host's exit was not verified.
+- **Scope:** paired one-PC LAN only. The scorer behaved as designed on real
+  crash records. Roadmap item 1's PASS criterion is not met yet: no run has
+  completed gameplay since the change.
+- **Archives:** `~/TheysGone-lab/archive/coop-20261201T105606/`,
+  `coop-20261201T111300/` and `coop-20261201T113144/`; retained clones
+  `retained-coop-{host,guest}-20261201T105606/` and
+  `retained-coop-{host,guest}-20261201T111300/`.
