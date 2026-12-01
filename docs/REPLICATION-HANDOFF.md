@@ -2,8 +2,8 @@
 
 The shipped mod uses its own replication; a guest as an Unreal thin client
 is a separate, unsafe experiment in `src/coop/research.cpp`, behind
-`[Research]` options. It is not required for the
-[co-op roadmap](COOP-ROADMAP.md). Complete run details, logs and earlier
+`[Research]` options. Item 3 of the [co-op roadmap](COOP-ROADMAP.md) is a
+bounded spike to decide whether it becomes the long-term architecture. Complete run details, logs and earlier
 investigations are in the [research log](REPLICATION-RESEARCH.md).
 
 ## What the experiments established
@@ -56,6 +56,5 @@ logs outside the repository, and restore and verify hashes after each run.
 
 Start from the run evidence, not old commands or machine state. Isolate one
 failure or subsystem per test, retain matching replication layouts on both
-peers, and validate movement, gameplay and teardown independently. Prioritize
-the production co-op work in the roadmap unless native replication is the
-explicit objective.
+peers, and validate movement, gameplay and teardown independently. Follow the
+roadmap item's question and stop rule rather than open-ended probing.

@@ -46,7 +46,7 @@ shutdown ([run](REPLICATION-RESEARCH.md#supervised-broad-co-op-revalidation-2026
    No reflected per-member position setter was found, the transform
    overrides missed by about 30 m, and POI steering has unrestorable pending
    state. *Reset:* stop rerunning `horde` until a new design exists. Treat
-   crowd members as display replicas the mod owns (see item 3) instead of
+   crowd members as display replicas the mod owns (see item 4) instead of
    steering the guest's native crowd.
 2. **Shutdown crashes fail every run.** Lab games crash during menu quit
    even with the co-op ASI removed, so every scenario now reports FAIL and
@@ -87,7 +87,27 @@ change the plan.
    *Done when:* each step has a PASS/FAIL entry in the research log and the
    transfer logs no send failures. Needs a second PC and a second Steam
    account.
-3. **Show natural enemies and hordes on the guest.**
+3. **Native replication spike (decides the long-term architecture).**
+   Seamless co-op needs one simulated world: the host runs the game and the
+   guest is an Unreal client, so save syncing, story catch-up and enemy
+   stand-ins would no longer be needed. Earlier runs reached guest movement
+   and look, and replicated enemy movement, but crashed on map load (worked
+   around), lost navigation, missed death presentation and crashed the host
+   once ([handoff](REPLICATION-HANDOFF.md)). Hordes are crowd components,
+   not actors, so they need the item 4 stream either way.
+   *Question:* with the guest joined through `SteamNetDriver`, can it walk
+   for 10 minutes beside the host and see the host's enemies move, fight
+   and die, without a crash on either side, in two consecutive one-PC runs?
+   *Start:* `src/coop/research.cpp` behind `[Research]` keys; repeat
+   Run C's matching controller/pawn pair, not Runs A or B.
+   *Stop rule:* each run tests one written hypothesis. If two consecutive
+   runs do not move the question forward, stop, record why in the handoff
+   and keep the current architecture.
+   *Done when:* the question is answered PASS or FAIL in the research log.
+   On PASS, a follow-up plan ports the core loop (joining, avatars,
+   enemies, missions) to native replication and keeps save syncing as a
+   fallback; on FAIL, the handoff records what blocks it.
+4. **Show natural enemies and hordes on the guest.**
    - *Swarms:* confirm natural AI pawns stream with `[Research]
      PawnEnemies=1` near a natural swarm, and that the guest never takes
      damage from an enemy it does not show
@@ -104,26 +124,26 @@ change the plan.
    *Done when:* a one-PC run shows 100+ host horde members on the guest
    within 2 m of their host positions, frame time and bandwidth are
    recorded, guest damage only comes from shown enemies, then one two-PC run.
-4. **Pause both games for tutorial popups.** A popup that pauses one player
+5. **Pause both games for tutorial popups.** A popup that pauses one player
    (such as "Fight or flight") shows on both and play resumes once both
    dismissed it.
    *Start:* the tutorial widget in the reflection dump, `kMenuPause` and
    `UpdateMenuPause` in `coop.cpp`.
    *Done when:* a lab and a two-PC run show both worlds paused until the
    second dismissal, in either order.
-5. **Ride on the native passenger seat.** Seat the guest on a local bike
+6. **Ride on the native passenger seat.** Seat the guest on a local bike
    actor that follows the host's stream, using `TryEnterVehicle` /
    `TryExitVehicle` and the passenger camera; otherwise block attacks,
    holster the weapon, show **Get off** and fix the label size.
    *Start:* passenger code and `ride_prompt.cpp`.
    *Done when:* lab and two-PC runs show native seating, no attack input, a
    visible prompt and an uncropped label.
-6. **Follow the host through the campaign.** Several consecutive host story
+7. **Follow the host through the campaign.** Several consecutive host story
    missions with a connected guest, including deaths, checkpoint reloads
    and one region change (`RNA1`/`LRH1` saves); confirm catch-up after each
    host save.
    *Start:* `story.hpp`, the resync logic in `coop.cpp`, `save_policy.hpp`.
-7. **Mission combat and policy coverage.** Real aimed guest shots and melee
+8. **Mission combat and policy coverage.** Real aimed guest shots and melee
    on mission enemies, ranged enemy attacks on the guest, duplicate damage,
    the `RBC` Lisa seat, stealth with an already-fighting enemy, more
    cutscenes, companions and mission vehicles
@@ -162,5 +182,5 @@ Record results in the research log and remove them here once covered.
 - Scripted lab scenarios with PASS/FAIL/INCOMPLETE scoring, save-hash
   baselines and archived evidence ([lab guide](../tools/lab/README.md)).
 
-The [native replication handoff](REPLICATION-HANDOFF.md) is separate
-research, not a prerequisite for this roadmap.
+The [native replication handoff](REPLICATION-HANDOFF.md) holds the
+research behind item 3.
