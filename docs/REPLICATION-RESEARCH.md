@@ -28,6 +28,7 @@ Sections are not in chronological order. Index by date:
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
 | 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review; Native crowd manager spawn placement; Grounded crowd placement; Title sandbox diagnostics; Title sandbox failure regression; Crowd matrix getter trace; Hot-join adoption failure |
 | 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up; Horde POI actor and shutdown follow-up; Windows exit-code diagnostics and native teardown; Horde revalidation after Windows exit diagnostics; Supervised broad co-op revalidation |
+| 2026-12-01 | Split gameplay/shutdown verdicts; Startup-hang recovery; Broad co-op regression; Targeted human-NPC replica rebuild regression |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -6458,3 +6459,26 @@ separate-PC behavior.
   establishes the tested gameplay paths on one PC.
 - **Scope:** one-PC LAN only; not evidence for two-PC Steam transport, natural
   horde-crowd replication, or more than two players.
+
+### Targeted human-NPC replica rebuild regression (2026-12-01, one PC, two games, LAN)
+
+- **Run:** `replica-rebuild-20261201T130353`, 630 s, **PASS** (gameplay PASS,
+  shutdown KNOWN). The archived run is
+  `~/TheysGone-lab/archive/replica-rebuild-20261201T130353/`.
+- **Reproduction:** after the guest crossed the play-area boundary and
+  checkpoint-reloaded, it returned to the 800 m region. Its ambient spawner
+  requested 14 Marauders and returned true; `crowd-probe` selected all 14.
+  The host logged two partial `m_mod_head_morph`/`f_mod_head_morph` replica
+  builds, then completed both rebuilds. The strict scenario recorded fresh,
+  responsive host snapshots for 20 s after the partial builds. No host
+  gameplay fault was recorded in the run log.
+- **Save safety and shutdown:** the guest's own saves and the isolated base
+  copy matched their baselines. Both menu-quit shutdowns again produced the
+  known SIGSEGV on `IPC:CSteamEngin`; both clones were retained, separately
+  from the gameplay PASS. `labctl preflight` reported IDLE afterward.
+- **Conclusion:** this establishes that the risky rebuild path can be
+  reproduced and survived once; it does not explain or rule out the
+  intermittent host access violation. The fault remains open. Do not repeat
+  this unchanged scenario without a new stress hypothesis or diagnostic.
+- **Scope:** paired one-PC LAN only; not a two-PC, Steam-transport or
+  multi-player result.

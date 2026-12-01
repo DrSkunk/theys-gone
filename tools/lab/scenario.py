@@ -1522,6 +1522,124 @@ def check_distance(lab: Lab, checks: Checks) -> None:
         check_avatars(lab, checks, "after the host's teleport")
 
 
+def partial_human_replica_rebuilds(log: str) -> int:
+    return len(re.findall(
+        r"enemies: replica \d+ [mf]_mod_head_morph with \d+ bones and \d+ parts; "
+        r"rebuilt once the rest has loaded",
+        log,
+    ))
+
+
+def spawn_horde_accepted(log: str, count: int) -> bool:
+    return re.search(rf"research: spawn-horde: requested {count} from .+, returned true\s*$", log, re.MULTILINE) is not None
+
+
+def selected_marauder_count(log: str) -> int:
+    return sum(int(count) for count in re.findall(
+        r"crowd-probe: AI pawn [^:\n]*Marauder[^:\n]*: selected x(\d+)",
+        log,
+    ))
+
+
+def host_survives_replica_rebuilds(lab: Lab, log_offset: int, duration: float = 20) -> dict | None:
+    deadline = time.monotonic() + duration
+    latest = None
+    while True:
+        log = lab.log_text("host")[log_offset:]
+        if "fault:" in log:
+            return None
+        latest = lab.snapshot("host")
+        if latest is None or latest.get("pawn") is not True or latest.get("health", 0) <= 0 or not connected(latest):
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return latest
+        time.sleep(min(2, remaining))
+
+
+def scenario_replica_rebuild(lab: Lab, checks: Checks) -> None:
+    """Recreate the far-region human-NPC replica rebuilds that preceded a host fault."""
+    if not start_host(lab, checks) or not start_guest(lab, checks):
+        return
+    if not check_joined(lab, checks, "host", "guest", "replica rebuild"):
+        return
+
+    debug_started: set[str] = set()
+    try:
+        for who in ("host", "guest"):
+            ok, text = lab.debug(who, "begin")
+            if not checks.check(f"{who} opens a protected debug session", ok, text):
+                return
+            debug_started.add(who)
+            ok, text = lab.debug(who, "god-on")
+            if not checks.check(f"{who} enables god mode for the replica test", ok, text):
+                return
+
+        # Match the co-op run's distant guest region while keeping the host in its original cells.
+        for east in (100, 300, 400):
+            before = peer_meters(lab.snapshot("host") or {})
+            ok, text = walk_east(lab, "guest", east)
+            if not checks.check(f"guest walks {east} m toward the replica test region", ok, text):
+                return
+            moved = lab.wait_for("host", lambda s: s.get("connected") and peer_meters(s) > before + east * 0.8,
+                                 timeout=60, interval=3)
+            checks.check(f"host tracks guest after the {east} m step", moved is not None)
+            if moved is None:
+                return
+
+        ok, text = walk_out(lab, "guest", 1, 0, 800)
+        if not checks.check("guest checkpoint-reloads beyond the play area", not ok and "pawn lost" in text, text):
+            return
+        guest_state = lab.wait_for("guest", lambda s: s.get("pawn") and s.get("health", 0) > 0,
+                                   timeout=120, interval=3)
+        if not checks.check("guest respawns after the checkpoint reload", guest_state is not None):
+            return
+        if peer_meters(guest_state) < 400:
+            ok, text = walk_east(lab, "guest", 800)
+            if not checks.check("guest returns to the far-region test area", ok, text):
+                return
+
+        guest_mark = len(lab.log_text("guest"))
+        host_mark = len(lab.log_text("host"))
+        lab.debug("guest", "spawn-types")
+        ok, text = lab.debug("guest", "spawn-horde", "arcade MarauderPawn 14")
+        if not ok or not spawn_horde_accepted(lab.log_text("guest")[guest_mark:], 14):
+            checks.skip("guest spawns 14 ambient Marauder AI pawns",
+                        lab.log_text("guest")[guest_mark:][-240:] or text)
+            return
+        time.sleep(5)
+        ok, text = lab.debug("guest", "crowd-probe")
+        probe_log = lab.log_text("guest")[guest_mark:]
+        marauders = selected_marauder_count(probe_log)
+        if not checks.check("guest has at least 8 selected Marauder AI pawns", ok and marauders >= 8,
+                            f"{marauders} selected"):
+            return
+
+        rebuilt = lab.wait_for("host", lambda _: partial_human_replica_rebuilds(
+                                   lab.log_text("host")[host_mark:]) > 0,
+                               timeout=60, interval=2)
+        rebuild_count = partial_human_replica_rebuilds(lab.log_text("host")[host_mark:])
+        if rebuilt is None:
+            checks.skip("host rebuilds partial human-NPC replicas",
+                        "the guest spawner did not produce the target m_mod_head_morph/f_mod_head_morph replicas")
+            return
+        checks.check("host rebuilds partial human-NPC replicas", True,
+                     f"{rebuild_count} partial rebuild(s)")
+
+        # The earlier access violation followed the last rebuild by about 1.2 s.
+        stable = host_survives_replica_rebuilds(lab, len(lab.log_text("host")), duration=20)
+        checks.check("host survives 20 s after the partial replica rebuilds", stable is not None,
+                     f"{rebuild_count} rebuild(s), {marauders} selected Marauders; guest spawn output: "
+                     f"{lab.log_text('guest')[guest_mark:][-240:]}")
+    finally:
+        for who in ("guest", "host"):
+            if who not in debug_started:
+                continue
+            lab.debug(who, "god-off")
+            ok, text = lab.debug(who, "end", timeout=40)
+            checks.check(f"{who} debug session ends and saving is restored", ok, text)
+
+
 def check_boundary_reload(lab: Lab, checks: Checks) -> None:
     """The guest leaves the play area; its game reloads the checkpoint while the session carries on."""
     ok, text = walk_out(lab, "guest", 1, 0, 800)
@@ -2370,6 +2488,7 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "midjoin": scenario_midjoin,
     "dropinout": scenario_dropinout,
     "coop": scenario_coop,
+    "replica-rebuild": scenario_replica_rebuild,
     "edges": scenario_edges,
     "edges-late": scenario_edges_late,
     "travel": scenario_travel,

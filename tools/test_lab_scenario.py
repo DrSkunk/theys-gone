@@ -213,6 +213,55 @@ class CrowdTransformTests(unittest.TestCase):
                 self.assertEqual([item.state for item in poi_checks], ["SKIP"])
 
 
+class ReplicaRebuildTests(unittest.TestCase):
+    def test_only_partial_human_npc_replica_rebuilds_match(self):
+        log = "\n".join((
+                "enemies: replica 10 m_mod_head_morph with 484 bones and 1 parts; rebuilt once the rest has loaded",
+                "enemies: replica 9 f_mod_head_morph with 485 bones and 3 parts",
+                "enemies: replica 8 swarmer_horde_c with 136 bones and 0 parts; rebuilt once the rest has loaded",
+                "enemies: replica 11 f_mod_head_morph with 485 bones and 2 parts; rebuilt once the rest has loaded",
+        ))
+        self.assertEqual(scenario.partial_human_replica_rebuilds(log), 2)
+
+    def test_spawn_horde_requires_the_native_return_value_to_be_true(self):
+        prefix = "research: spawn-horde: requested 14 from SpawnType.Marauder, returned "
+        self.assertTrue(scenario.spawn_horde_accepted(prefix + "true", 14))
+        self.assertFalse(scenario.spawn_horde_accepted(prefix + "false", 14))
+        self.assertFalse(scenario.spawn_horde_accepted(prefix + "true", 8))
+
+    def test_marauder_count_uses_only_selected_live_ai(self):
+        log = "\n".join((
+            "crowd-probe: AI pawn MarauderPawn_C: selected x12",
+            "crowd-probe: AI pawn MarauderPawn_C: parked in a pool x8",
+            "crowd-probe: AI pawn SwarmerPawn_C: selected x4",
+        ))
+        self.assertEqual(scenario.selected_marauder_count(log), 12)
+
+    def test_replica_rebuild_scenario_is_available(self):
+        self.assertIn("replica-rebuild", scenario.SCENARIOS)
+
+    def test_host_survival_window_requires_fresh_responsive_snapshots(self):
+        lab = mock.Mock()
+        lab.log_text.return_value = "[12:00:00.000] enemies: replica 1 m_mod_head_morph rebuilt"
+        lab.snapshot.side_effect = [
+            {"pawn": True, "health": 100, "connected": True},
+            {"pawn": True, "health": 100, "connected": True},
+        ]
+        with mock.patch.object(scenario.time, "monotonic", side_effect=[0, 0.5, 1]), \
+                mock.patch.object(scenario.time, "sleep"):
+            self.assertIsNotNone(scenario.host_survives_replica_rebuilds(lab, 0, duration=1))
+        self.assertEqual(lab.snapshot.call_count, 2)
+
+    def test_host_survival_window_fails_on_fault_or_unresponsive_snapshot(self):
+        lab = mock.Mock()
+        lab.snapshot.return_value = {"pawn": True, "health": 100, "connected": True}
+        lab.log_text.return_value = "fault: exception 0xc0000005"
+        self.assertIsNone(scenario.host_survives_replica_rebuilds(lab, 0))
+        lab.log_text.return_value = ""
+        lab.snapshot.return_value = None
+        self.assertIsNone(scenario.host_survives_replica_rebuilds(lab, 0))
+
+
 class SaveTreeTests(unittest.TestCase):
     def test_reports_changed_added_and_removed_files(self):
         before = {"a": "1", "b": "2", "c": "3"}

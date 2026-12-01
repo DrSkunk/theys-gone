@@ -191,6 +191,7 @@ idle. Quit existing games through their menus before stopping their helpers.
 | `save-recovery-autolan` | An automatic LAN guest starts offline, joins a later host save, receives the host's goodbye, and recovers its own story |
 | `dropinout` | Join from the title, leave, own save again, hot rejoin; crash injection is SKIP |
 | `coop` | Flashlights, time, weather, enemies, 100–800 m apart, a guest checkpoint reload, teleports, story |
+| `replica-rebuild` | On a disposable pair, the guest travels to the 800 m region and checkpoint-reloads; then it requests 14 ambient Marauder AI pawns while separated. The test requires at least 8 selected local Marauders, waits for partial human-NPC mesh rebuilds, and checks fresh host snapshots for 20 s. If the target replicas do not appear, it reports SKIP/INCOMPLETE rather than passing |
 | `story` | A guest joins a host further ahead, inside the host's next mission trigger; the host starts that mission |
 | `catchup` | The host completes a job in free roam and the guest reloads onto its new save beside it; the guest waits while the host plays PBC2 into PBC3 |
 | `midjoin` | A guest joins while the host plays PBC2: it gets the host's open-world save, runs no mission copy and stays beside the host into PBC3 |

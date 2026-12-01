@@ -32,7 +32,7 @@ QA levels are defined in [DEVELOPMENT.md](DEVELOPMENT.md#qa-levels-and-evidence)
 | Shared menu pause, weapon wheel | Paired-lab | Partial | Works; tutorial popups pause one player only (**broken**) |
 | Passenger riding | — | Two-PC: works with defects (attack, weapon, prompt, label) | Defective |
 | Game shutdown in the lab | Both games SIGSEGV on menu quit, also without the co-op ASI; now scored `KNOWN`, separately from gameplay | Not observed | Lab environment issue; cause unknown |
-| Host stability with far-region enemy replicas | 1 host access violation in 7 comparable `coop` runs; latest gameplay pass did not recreate human-NPC replica rebuilds | Untested | **Unexplained**; [log](REPLICATION-RESEARCH.md#separate-gameplay-and-shutdown-verdicts-host-fault-and-startup-hang-2026-12-01-one-pc-two-games-lan) |
+| Host stability with far-region enemy replicas | 1 host access violation in 7 comparable `coop` runs; focused test recreated two partial human-NPC rebuilds and survived 20 s once | Untested | **Unexplained**; [broad regression](REPLICATION-RESEARCH.md#separate-gameplay-and-shutdown-verdicts-host-fault-and-startup-hang-2026-12-01-one-pc-two-games-lan), [focused test](REPLICATION-RESEARCH.md#targeted-human-npc-replica-rebuild-regression-2026-12-01-one-pc-two-games-lan) |
 | Lab game startup | 2 hosts stuck on a black screen before the first plugin tick; recovered by reboot or targeted SIGTERM | Not observed | Intermittent; cause unknown |
 | More than two players | — | — | Not supported: the protocol and session model are two-peer |
 
@@ -40,6 +40,10 @@ The latest full one-PC regression, `coop-20261201T115722`, passed all 57
 gameplay checks; the host's known shutdown crash was reported separately and
 the guest shutdown was unverified
 ([run](REPLICATION-RESEARCH.md#separate-gameplay-and-shutdown-verdicts-host-fault-and-startup-hang-2026-12-01-one-pc-two-games-lan)).
+The focused `replica-rebuild-20261201T130353` run then reproduced two partial
+human-NPC rebuilds and passed its 20-second host-survival check once. The
+intermittent access violation remains unexplained; this single pass does not
+close it ([evidence](REPLICATION-RESEARCH.md#targeted-human-npc-replica-rebuild-regression-2026-12-01-one-pc-two-games-lan)).
 
 ## What went in circles, and the reset
 
