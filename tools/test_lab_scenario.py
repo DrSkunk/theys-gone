@@ -213,6 +213,166 @@ class CrowdTransformTests(unittest.TestCase):
                 self.assertEqual([item.state for item in poi_checks], ["SKIP"])
 
 
+class NativeReadinessTests(unittest.TestCase):
+    def test_requires_distinct_initialized_users_not_only_client_startup(self):
+        host = "network: Steam ready as 11111111111111111 on Days Gone using SteamNetworkingMessages"
+        guest = "steam: Steam ready as 22222222222222222 on Days Gone using SteamNetworkingMessages"
+        waiting = "steam: Steam is not initialized (no Steam user)"
+        self.assertTrue(scenario.distinct_steam_users(host, guest)[0])
+        self.assertFalse(scenario.distinct_steam_users(host, waiting)[0])
+        self.assertFalse(scenario.distinct_steam_users(waiting, guest)[0])
+        self.assertFalse(scenario.distinct_steam_users(host, host)[0])
+
+    def test_checks_users_without_starting_native_networking(self):
+        host = "network: Steam ready as 11111111111111111 on Days Gone using SteamNetworkingMessages"
+        ready = "steam: Steam ready as 22222222222222222 on Days Gone using SteamNetworkingMessages"
+        missing = "steam: Steam is not initialized (no Steam user)"
+        for guest, verdict in ((ready, "PASS"), (missing, "INCOMPLETE")):
+            with self.subTest(guest_ready=guest == ready), tempfile.TemporaryDirectory() as temp:
+                lab = mock.Mock(out=Path(temp))
+                lab.sh.return_value = SimpleNamespace(returncode=0, stdout="")
+                lab.debug.return_value = (True, "ok")
+                lab.log_text.side_effect = lambda name: host if name == "host" else guest
+                lab.snapshot.return_value = {
+                    "pawn": True, "guest": False, "connected": False, "black": False, "health": 100,
+                    "save": {"guard": False, "loading": False, "verifying": False},
+                }
+                checks = scenario.Checks()
+                scenario.scenario_native_readiness(lab, checks)
+                self.assertEqual(checks.gameplay_verdict(), verdict)
+                if guest == missing:
+                    self.assertTrue(any(item.state == "SKIP" and "guest has no initialized" in item.detail
+                                        for item in checks.items))
+                commands = [call.args[1] for call in lab.debug.call_args_list]
+                self.assertNotIn("net-listen", commands)
+                self.assertNotIn("net-connect", commands)
+                checked = mock.call.check_saves(checks, "guest", "guest's own saves unchanged during the protected probe")
+                ended = mock.call.debug("guest", "end", timeout=40)
+                self.assertLess(lab.method_calls.index(checked), lab.method_calls.index(ended))
+
+    def test_save_check_error_still_ends_both_debug_sessions(self):
+        lab = mock.Mock()
+        lab.sh.return_value = SimpleNamespace(returncode=0, stdout="")
+        lab.debug.return_value = (True, "ok")
+        lab.log_text.return_value = ""
+        lab.snapshot.return_value = {
+            "pawn": True, "guest": False, "connected": False, "black": False, "health": 100,
+            "save": {"guard": False, "loading": False, "verifying": False},
+        }
+        lab.check_saves.side_effect = OSError("cannot read saves")
+        with self.assertRaisesRegex(OSError, "cannot read saves"):
+            scenario.scenario_native_readiness(lab, scenario.Checks())
+        self.assertIn(mock.call.debug("guest", "end", timeout=40), lab.method_calls)
+        self.assertIn(mock.call.debug("host", "end", timeout=40), lab.method_calls)
+
+    def test_guest_cleanup_error_still_attempts_both_debug_ends(self):
+        lab = mock.Mock()
+        lab.sh.return_value = SimpleNamespace(returncode=0, stdout="")
+
+        def debug(name, command, **_kwargs):
+            if name == "guest" and command == "god-off":
+                raise subprocess.TimeoutExpired(command, 1)
+            return True, "ok"
+
+        lab.debug.side_effect = debug
+        lab.log_text.return_value = ""
+        lab.snapshot.return_value = {
+            "pawn": True, "guest": False, "connected": False, "black": False, "health": 100,
+            "save": {"guard": False, "loading": False, "verifying": False},
+        }
+        with self.assertRaises(subprocess.TimeoutExpired):
+            scenario.scenario_native_readiness(lab, scenario.Checks())
+        self.assertIn(mock.call.debug("guest", "end", timeout=40), lab.method_calls)
+        self.assertIn(mock.call.debug("host", "end", timeout=40), lab.method_calls)
+
+
+class NativeListenerTests(unittest.TestCase):
+    def test_listener_must_be_idle_and_owned_by_the_world(self):
+        world = ("WORLD World /Game/World NetDriver=SteamNetDriver /Engine/SteamNetDriver_0 DemoNetDriver=null "
+                 "NetworkManager=GameNetworkManager /Game/World.Manager")
+        driver = "NETDRIVER SteamNetDriver /Engine/SteamNetDriver_0 ServerConnection=null ClientConnections=0"
+        self.assertTrue(scenario.native_idle_listener(world + "\n" + driver))
+        self.assertFalse(scenario.native_idle_listener(driver))
+        self.assertFalse(scenario.native_idle_listener(world + "\n" + driver.replace("Connections=0", "Connections=1")))
+        self.assertFalse(scenario.native_idle_listener(world.replace("SteamNetDriver_0", "Other") + "\n" + driver))
+        self.assertFalse(scenario.native_idle_listener(world.replace("GameNetworkManager /Game/World.Manager", "null")
+                                                       + "\n" + driver))
+
+    def test_listener_probe_uses_non_dropping_host_settings(self):
+        for result in ("idle", "connected", "replaced", "missing"):
+            with self.subTest(after_hold=result), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                game = root / "game"
+                game.mkdir()
+                probe = (
+                    "WORLD World /Game/World NetDriver=SteamNetDriver /Engine/SteamNetDriver_0 DemoNetDriver=null "
+                    "NetworkManager=GameNetworkManager /Game/World.Manager\n"
+                    "NETDRIVER SteamNetDriver /Engine/SteamNetDriver_0 ServerConnection=null ClientConnections=0\n"
+                )
+                probe_count = 0
+
+                def debug(_name, command, **_kwargs):
+                    nonlocal probe_count
+                    if command == "net-probe":
+                        probe_count += 1
+                        if probe_count == 1 or result != "missing":
+                            contents = probe
+                            if probe_count == 2 and result == "connected":
+                                contents = probe.replace("ClientConnections=0", "ClientConnections=1")
+                            elif probe_count == 2 and result == "replaced":
+                                contents = probe.replace("SteamNetDriver_0", "SteamNetDriver_1")
+                            (game / "TheysGone-net.txt").write_text(contents)
+                    return True, "ok"
+
+                lab = mock.Mock(out=root)
+                lab.win64.return_value = game
+                lab.sh.return_value = SimpleNamespace(returncode=0, stdout="")
+                lab.debug.side_effect = debug
+                lab.log_text.return_value = "network: Steam ready as 11111111111111111 on Days Gone using SteamNetworkingMessages"
+                lab.shot.return_value = True
+                lab.snapshot.return_value = {
+                    "pawn": True, "guest": False, "connected": False, "black": False, "health": 100,
+                    "save": {"guard": False, "loading": False, "verifying": False},
+                }
+                checks = scenario.Checks()
+                with mock.patch.object(scenario.time, "sleep") as sleep:
+                    scenario.scenario_native_listener(lab, checks)
+                sleep.assert_called_once_with(60)
+                self.assertEqual(checks.gameplay_verdict(), "PASS" if result == "idle" else "FAIL")
+                self.assertEqual(probe_count, 2)
+                self.assertTrue((root / "host-native-net.txt").is_file())
+                self.assertEqual((root / "host-native-net-after-hold.txt").is_file(), result != "missing")
+                lab.shot.assert_called_once_with("host", "listener-after-hold")
+                lab.sh.assert_any_call("config", "host", "Research.DropStreamingStatus=0",
+                                       "Research.DropLevelVisibility=0")
+                commands = [call.args[1] for call in lab.debug.call_args_list]
+                self.assertIn("net-listen", commands)
+                self.assertNotIn("net-connect", commands)
+
+    def test_filtered_listener_enables_both_drops(self):
+        lab = mock.Mock()
+        lab.sh.return_value = SimpleNamespace(returncode=0, stdout="")
+        lab.debug.return_value = (True, "ok")
+        lab.log_text.return_value = "steam: Steam is not initialized (no Steam user)"
+        scenario.SCENARIOS["native-listener-drops"](lab, scenario.Checks())
+        lab.sh.assert_any_call("config", "host", "Research.DropStreamingStatus=1",
+                               "Research.DropLevelVisibility=1")
+
+    def test_missing_host_steam_user_skips_listen(self):
+        lab = mock.Mock()
+        lab.sh.return_value = SimpleNamespace(returncode=0, stdout="")
+        lab.debug.return_value = (True, "ok")
+        lab.log_text.return_value = "steam: Steam is not initialized (no Steam user)"
+        checks = scenario.Checks()
+        scenario.scenario_native_listener(lab, checks)
+        self.assertEqual(checks.gameplay_verdict(), "INCOMPLETE")
+        commands = [call.args[1] for call in lab.debug.call_args_list]
+        self.assertNotIn("net-listen", commands)
+        checked = mock.call.check_saves(checks, "host", "host saves unchanged during the protected probe")
+        ended = mock.call.debug("host", "end", timeout=40)
+        self.assertLess(lab.method_calls.index(checked), lab.method_calls.index(ended))
+
+
 class ReplicaRebuildTests(unittest.TestCase):
     def test_only_partial_human_npc_replica_rebuilds_match(self):
         log = "\n".join((
@@ -777,7 +937,7 @@ cmd_enter guest "$ENTER_TIMEOUT"
 
 class LabCleanupTests(unittest.TestCase):
     def run_scenario(self, guest_stopped, guest_verified=None, crashed_instance=None, exit_code=None,
-                     crash_thread="wine64-preload"):
+                     crash_thread="wine64-preload", fault_instance=None, missing_log_instance=None):
         if guest_verified is None:
             guest_verified = guest_stopped
         with tempfile.TemporaryDirectory() as temp:
@@ -794,6 +954,12 @@ class LabCleanupTests(unittest.TestCase):
                 lab.saves("guest").mkdir(parents=True)
                 (lab.saves("guest") / "slot.sav").write_bytes(b"guest")
                 lab.guard_saves("guest")
+                for name in lab.instances:
+                    if name != missing_log_instance:
+                        lab.win64(name).mkdir(parents=True)
+                        text = ("[14:49:40.979] fault: exception 0xc0000005 at DaysGone.exe+0x1d58ec8 (read 0x40)\n"
+                                if name == fault_instance else "")
+                        (lab.win64(name) / "TheysGone.log").write_text(text)
                 checks.check("scenario behavior", True)
 
             def fake_quit(lab, name):
@@ -888,6 +1054,19 @@ class LabCleanupTests(unittest.TestCase):
                 self.assertEqual(states["host clean shutdown"], "KNOWN" if expected == 0 else "FAIL")
                 self.assertEqual(states["host clone destroyed"], "SKIP")
                 self.assertNotIn(("destroy", "host"), calls)
+
+    def test_gameplay_exception_fails_even_without_an_os_crash_record(self):
+        code, result, _, _ = self.run_scenario(True, crashed_instance="host", crash_thread="IPC:CSteamEngin",
+                                               fault_instance="guest")
+        states = {item["name"]: item["state"] for item in result["checks"]}
+        self.assertEqual((code, result["gameplay"], result["shutdown"]), (1, "FAIL", "KNOWN"))
+        self.assertEqual(states["guest recorded no gameplay exception"], "FAIL")
+
+    def test_missing_gameplay_log_cannot_pass(self):
+        code, result, _, _ = self.run_scenario(True, missing_log_instance="guest")
+        states = {item["name"]: item["state"] for item in result["checks"]}
+        self.assertEqual((code, result["gameplay"]), (2, "INCOMPLETE"))
+        self.assertEqual(states["guest gameplay exception log readable"], "SKIP")
 
     def test_nonzero_supervised_exit_fails_and_retains_clones(self):
         code, result, _, calls = self.run_scenario(True, exit_code=1)

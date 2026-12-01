@@ -800,6 +800,170 @@ def scenario_pair(lab: Lab, checks: Checks) -> None:
         check_joined(lab, checks, "host", "guest", "join")
 
 
+def steam_identity(log: str) -> str | None:
+    identities = re.findall(r"(?:network|steam): Steam ready as (\d{17}) on Days Gone using ", log)
+    return identities[-1] if identities else None
+
+
+def distinct_steam_users(host_log: str, guest_log: str) -> tuple[bool, str]:
+    host, guest = steam_identity(host_log), steam_identity(guest_log)
+    if not host:
+        return False, "host has no initialized Steam user"
+    if not guest:
+        return False, "guest has no initialized Steam user"
+    if host == guest:
+        return False, "both games have the same Steam user"
+    return True, "both games have distinct initialized Steam users"
+
+
+def native_idle_listener(probe: str) -> str | None:
+    for driver in re.findall(
+        r"^NETDRIVER (SteamNetDriver \S+) ServerConnection=null ClientConnections=0$", probe, re.MULTILINE
+    ):
+        if re.search(rf"^WORLD .* NetDriver={re.escape(driver)} .* NetworkManager=(?!null\b|<stale>|\?)\S+ \S+",
+                     probe, re.MULTILINE):
+            return driver
+    return None
+
+
+NATIVE_HOST_CONFIG = {
+    "Transport": "menu", "PeerHost": "", "Discovery": "0", "PlayerName": "Host",
+    "Research.SpectatorJoin": "1", "Research.GuestPawnClass": "BendDefaultPlayerPawn_C",
+    "Research.PawnReplication": "1", "Research.BendHealthReplication": "1",
+    "Research.ClientAuthoritativePosition": "1",
+}
+
+
+def check_native_idle_listener(lab: Lab, checks: Checks, label: str, archive_name: str) -> str | None:
+    probe_path = lab.win64("host") / "TheysGone-net.txt"
+    probe_path.unlink(missing_ok=True)
+    ok, text = lab.debug("host", "net-probe", timeout=120)
+    if not checks.check(f"{label}: native network probe completes", ok, text):
+        return None
+    if not checks.check(f"{label}: native network probe exists", probe_path.is_file()):
+        return None
+    probe = probe_path.read_text(encoding="utf-8", errors="replace")
+    shutil.copy2(probe_path, lab.out / archive_name)
+    driver = native_idle_listener(probe)
+    checks.check(f"{label}: host world owns an idle SteamNetDriver", driver is not None, driver or "")
+    return driver
+
+
+def end_native_debug(lab: Lab, checks: Checks, name: str) -> None:
+    try:
+        lab.debug(name, "god-off")
+    finally:
+        ok, text = lab.debug(name, "end", timeout=40)
+        checks.check(f"{name} debug session ends and saving is restored", ok, text)
+
+
+def scenario_native_listener(lab: Lab, checks: Checks, *, drop_streaming: bool = False) -> None:
+    """Test a host-only listener and menu teardown with the chosen streaming-RPC drops."""
+    lab.create("host", **NATIVE_HOST_CONFIG)
+    drops = "1" if drop_streaming else "0"
+    lab.sh("config", "host", f"Research.DropStreamingStatus={drops}", f"Research.DropLevelVisibility={drops}")
+    lab.sh("start", "host")
+    entered = lab.sh("enter", "host", "600", check=False)
+    if not checks.check("host starts its own gameplay", entered.returncode == 0, entered.stdout.strip()[-200:]):
+        return
+    lab.settle_saves("host")
+    ok, text = lab.debug("host", "begin")
+    if not checks.check("host opens a protected debug session", ok, text):
+        return
+    guarded = False
+    try:
+        lab.guard_saves("host")
+        guarded = True
+        ok, text = lab.debug("host", "god-on")
+        if not checks.check("host enables damage protection", ok, text):
+            return
+        if not steam_identity(lab.log_text("host")):
+            checks.skip("host has an initialized Steam user", "host Steam user is unavailable")
+            return
+        checks.check("host has an initialized Steam user", True)
+        ok, text = lab.debug("host", "net-listen", timeout=40)
+        if not checks.check("host requests a native Steam listener", ok, text):
+            return
+        before = check_native_idle_listener(lab, checks, "before the hold", "host-native-net.txt")
+        if not before:
+            return
+        time.sleep(60)
+        state = lab.snapshot("host") or {}
+        checks.check("host remains in solo gameplay 60 seconds after listening",
+                     solo_gameplay(state) and state.get("health", 0) > 0)
+        checks.check("host gameplay screenshot captured after the hold", lab.shot("host", "listener-after-hold"))
+        after = check_native_idle_listener(lab, checks, "after the hold", "host-native-net-after-hold.txt")
+        if after:
+            checks.check("same named idle listener is present after 60 seconds", after == before, after)
+    finally:
+        try:
+            if guarded:
+                lab.check_saves(checks, "host", "host saves unchanged during the protected probe")
+        finally:
+            end_native_debug(lab, checks, "host")
+
+
+def scenario_native_listener_drops(lab: Lab, checks: Checks) -> None:
+    scenario_native_listener(lab, checks, drop_streaming=True)
+
+
+def scenario_native_readiness(lab: Lab, checks: Checks) -> None:
+    """Two solo games with native research settings have distinct initialized Steam users."""
+    guest_config = {
+        "Transport": "menu", "PeerHost": "", "Discovery": "0", "PlayerName": "Guest",
+        "Research.PawnReplication": "1", "Research.BendHealthReplication": "1",
+        "Research.ClientNavigation": "1", "Research.ClientPossess": "1",
+    }
+    for name, config in (("host", NATIVE_HOST_CONFIG), ("guest", guest_config)):
+        lab.create(name, **config)
+        if name == "guest":
+            lab.sh("start", name, "--steam-home", str(SECOND_STEAM))
+        else:
+            lab.sh("start", name)
+        entered = lab.sh("enter", name, "600", check=False)
+        if not checks.check(f"{name} starts its own gameplay", entered.returncode == 0,
+                            entered.stdout.strip()[-200:]):
+            return
+    lab.settle_saves("guest")
+
+    debug_started: set[str] = set()
+    guest_guarded = False
+    try:
+        for name in ("host", "guest"):
+            ok, text = lab.debug(name, "begin")
+            if not checks.check(f"{name} opens a protected debug session", ok, text):
+                return
+            debug_started.add(name)
+            if name == "guest":
+                lab.guard_saves(name)
+                guest_guarded = True
+            ok, text = lab.debug(name, "god-on")
+            if not checks.check(f"{name} enables damage protection", ok, text):
+                return
+
+        host_log, guest_log = lab.log_text("host"), lab.log_text("guest")
+        ready, detail = distinct_steam_users(host_log, guest_log)
+        if ready:
+            checks.check("both games have distinct initialized Steam users", True, detail)
+        else:
+            checks.skip("both games have distinct initialized Steam users", detail)
+        for name in ("host", "guest"):
+            state = lab.snapshot(name) or {}
+            checks.check(f"{name} remains in solo gameplay with the research settings",
+                         solo_gameplay(state) and state.get("health", 0) > 0)
+    finally:
+        try:
+            if guest_guarded:
+                lab.check_saves(checks, "guest", "guest's own saves unchanged during the protected probe")
+        finally:
+            try:
+                if "guest" in debug_started:
+                    end_native_debug(lab, checks, "guest")
+            finally:
+                if "host" in debug_started:
+                    end_native_debug(lab, checks, "host")
+
+
 def check_warning_screenshot(lab: Lab, checks: Checks, label: str, description: str,
                              reason: str = "SANDBOX FAILED", headline: str = "JOIN BLOCKED", *,
                              name: str = "guest") -> bool:
@@ -2473,6 +2637,9 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "horde": scenario_horde,
     "standin": scenario_standin,
     "pair": scenario_pair,
+    "native-readiness": scenario_native_readiness,
+    "native-listener": scenario_native_listener,
+    "native-listener-drops": scenario_native_listener_drops,
     "saveguard": scenario_saveguard,
     "guard-burst": scenario_guard_burst,
     "guard-filesystem": scenario_guard_filesystem,
@@ -2520,6 +2687,15 @@ def run(name: str, asi: Path, archive: Path) -> int:
     except Exception as error:  # a crashed scenario must still archive and clean up
         checks.check("scenario completes without errors", False, repr(error))
     finally:
+        for instance in lab.instances:
+            try:
+                log = (lab.win64(instance) / "TheysGone.log").read_text(encoding="utf-8", errors="replace")
+            except OSError as error:
+                checks.skip(f"{instance} gameplay exception log readable", str(error))
+                continue
+            fault = next((line for line in log.splitlines() if "fault: exception " in line), "")
+            if fault:
+                checks.check(f"{instance} recorded no gameplay exception", False, fault)
         stopped = lab.stop_all(checks)
         crashed = set()
         if lab.instances:

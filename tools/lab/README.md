@@ -116,10 +116,11 @@ the affected clone is retained for inspection. A quit check's PASS establishes
 that Return was sent at the visible quit confirmation, the processes stopped
 and the plugin logged process detach; it does not rule out a crash during
 shutdown. The runner also queries `journalctl` for this run's game coredumps
-in each lab service. A reported crash fails the run and retains the clone.
+in each lab service. An unexpected crash fails the run; the known lab shutdown
+crash is scored separately. Either retains the clone.
 Missing or inaccessible records do not prove a clean exit. The clean shutdown
-check remains SKIP without independent native-exit proof, and the run cannot
-PASS. The runner retains those clones rather than destroying
+check remains SKIP without independent native-exit proof, even if gameplay
+passes. The runner retains those clones rather than destroying
 them; after verifying the processes have stopped, move them intact into the
 lab archive before a new scenario reuses their names. The journal check is
 best-effort: a report can be delayed or unavailable, and a crash need not
@@ -171,6 +172,11 @@ nonzero Windows exit code, which also happens without the co-op ASI) or
 or unverified clones are always retained. Only the `shutdown` scenario fails
 on a `KNOWN` crash.
 
+An ASI `fault: exception` line recorded before cleanup fails gameplay even if
+the OS has no crash record. The handler sees first-chance exceptions, so the
+line alone does not establish whether the game recovered or terminated. A
+missing or unreadable gameplay log makes the run INCOMPLETE instead.
+
 `run` checks again before launching its service. A directly invoked
 `scenario.py run` records INCOMPLETE without starting a clone if the lab is not
 idle. Quit existing games through their menus before stopping their helpers.
@@ -179,6 +185,9 @@ idle. Quit existing games through their menus before stopping their helpers.
 |---|---|
 | `shutdown` | One isolated game reaches the native title and quits through its menu; no gameplay or co-op is exercised |
 | `pair` | The title CO-OP menu and normal status are visible, both games reach gameplay, and the guest joins the host's save |
+| `native-readiness` | Two solo games use the native-replication research settings and check for distinct initialized Steam users. Does **not** start a listener, join the guest, or test replication; missing initialization reports SKIP/INCOMPLETE. Joined-session teardown remains unverified |
+| `native-listener` | Host only: probes an idle `SteamNetDriver`, waits 60 seconds and probes again, then tests return to the title with `DropStreamingStatus=0` and `DropLevelVisibility=0`. No guest joins; this is a teardown diagnostic, not a viable guest configuration. A failed return retains the running clone |
+| `native-listener-drops` | The same host-only diagnostic with both streaming-RPC drops enabled. An earlier two-game run with these drops failed to return the host to the title; a failed return retains the running clone |
 | `saveguard` | A forced sandbox failure blocks the join, shows a persistent title warning and leaves the guest's own saves unchanged |
 | `guard-burst` | A loopback fake host queues a first state and enemy strike together; a separate-save control proves the strike works, then a forced sandbox failure must block it |
 | `guard-filesystem` | A read-only sandbox directory must cause a real cleanup failure and block the shared-save join |
@@ -210,7 +219,7 @@ default `tools/saves/deck-missionstart-823.sav`, not committed). On the
 base save the prologue's play area ends about 1100 m east of the start;
 walking past it reloads the checkpoint.
 
-Each run's archive holds both games' `TheysGone.log`, snapshots, screenshots
+Each run's archive holds the participating games' `TheysGone.log`, snapshots, screenshots
 and `results.json`, plus `<name>-wine.log` (Wine output) and any UE logs or
 crash folders. The shipping game writes no crash report of its own; the ASI
 logs faults as `fault: exception ... at <module>+<offset>` (see
@@ -218,8 +227,9 @@ logs faults as `fault: exception ... at <module>+<offset>` (see
 
 ## Limitations
 
-- The lab tests LAN UDP only. It cannot cover Steam transport work (lobbies,
-  invites, Steam networking); use two PCs for that, with
+- Paired lab scenarios currently use LAN UDP. The host-only native listener
+  does not test Steam joins, lobbies, invites or networking between players;
+  use two PCs for that, with
   [`tools/twopc/`](../twopc/README.md).
 - Lab runs are one-PC paired tests, not two-PC tests. Record each run in the
   [research log](../../docs/REPLICATION-RESEARCH.md) and status changes in

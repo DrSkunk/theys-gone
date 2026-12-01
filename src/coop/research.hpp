@@ -64,8 +64,8 @@ bool AcceptAnyP2PSession();
 // True once net-listen or net-connect ran: the engine's Steam net driver reads P2P channel 0 itself, so the
 // mod's Steam transport must not drain it.
 bool EngineOwnsP2P();
-// Called first in the ProcessEvent hook on the game thread. True drops the call: while the engine net driver
-// runs, the level-streaming status RPCs are not sent in either direction (each PC runs its own world).
+// Called first in the ProcessEvent hook on the game thread. Enabled drops are global, including on the local
+// controller; their safety during a joined session or return to the title is not established.
 bool DropProcessEvent(ue::UObject* obj, ue::UObject* fn);
 // Which level-streaming RPCs DropProcessEvent drops: the host's per-level status burst
 // (ClientUpdateLevelStreamingStatus, ClientFlushLevelStreaming) and the guest's ServerUpdateLevelVisibility.

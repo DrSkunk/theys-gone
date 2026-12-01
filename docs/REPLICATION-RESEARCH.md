@@ -28,7 +28,7 @@ Sections are not in chronological order. Index by date:
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
 | 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review; Native crowd manager spawn placement; Grounded crowd placement; Title sandbox diagnostics; Title sandbox failure regression; Crowd matrix getter trace; Hot-join adoption failure |
 | 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up; Horde POI actor and shutdown follow-up; Windows exit-code diagnostics and native teardown; Horde revalidation after Windows exit diagnostics; Supervised broad co-op revalidation |
-| 2026-12-01 | Split gameplay/shutdown verdicts; Startup-hang recovery; Broad co-op regression; Targeted human-NPC replica rebuild regression |
+| 2026-12-01 | Split gameplay/shutdown verdicts; Startup-hang recovery; Broad co-op regression; Targeted human-NPC replica rebuild regression; Native listener readiness and teardown; Native host listener without streaming-RPC drops; Mid-mission LAN join regression; Guest fault after story catch-up; Companion-suppression control |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -335,7 +335,10 @@ BendFreakerPawn > BendAIPawn > BendPawn > Character`. Every pawn is a
    logging is compiled out (only the fatal-error logger remains), so the trace
    was the only way to see it. Dropping both RPCs and
    `ClientFlushLevelStreaming` in the ProcessEvent hook keeps the connection
-   open. Each PC streams its own world, so nothing is lost.
+   open in that experiment. This did not establish that global suppression
+   is harmless: a later host-only run also dropped streaming calls on its
+   local controller during a failed return to the title
+   ([evidence](#native-listener-readiness-and-teardown-2026-12-01-one-pc-two-games)).
 10. **The client destroyed its own controller.**
     `UNetConnection::HandleClientPlayer` (RVA `0x29b1f40`, SteamNetConnection
     vtable slot 80) destroys the local `BendDefaultPlayerController_C` and
@@ -6482,3 +6485,211 @@ separate-PC behavior.
   this unchanged scenario without a new stress hypothesis or diagnostic.
 - **Scope:** paired one-PC LAN only; not a two-PC, Steam-transport or
   multi-player result.
+
+### Native listener readiness and teardown (2026-12-01, one PC, two games)
+
+- **Hypothesis:** both isolated games can initialize distinct Steam users,
+  and the host can attach an idle native Steam listener before a guest join.
+  The run used game build 19221447 and ASI SHA-256
+  `fb60852845244d51fe9fda90a9fca1dd35d1d6ae9fe2a1a9d795a86a44d40eb3`.
+  Both games started solo with the matching native replication research
+  settings; no guest join was attempted.
+- **Run:** `native-readiness-20261201T135337`, **FAIL** (478 s). Both games
+  reached gameplay, but the guest logged `Steam is not initialized (no
+  Steam user)`, so distinct-user readiness was SKIP. The host logged
+  `UWorld::Listen returned true`; its network probe showed the world owned
+  the same `SteamNetDriver` with `ServerConnection=null` and
+  `ClientConnections=0`. The initial scorer incorrectly failed that
+  listener check because it did not parse Unreal's class-and-path format.
+  This is evidence of a host listener, not a connected client.
+- **Teardown:** both games remained responsive after the probe and ended
+  their protected debug sessions. The guest reached the title and quit via
+  its menu. The host's return-to-title request instead briefly removed its
+  pawn, then loaded a pawn into a black screen; the title was not reached
+  and the runner retained the live clone. During that return, the experimental
+  hook logged dropped `ServerUpdateLevelVisibility` and
+  `ClientUpdateLevelStreamingStatus` calls on the local host controller.
+  Escape did not reveal a menu.
+  A normal Alt+F4 close request stopped the isolated host; the OS recorded
+  the known `IPC:CSteamEngin` SIGSEGV on both game exits. This host return
+  failure is distinct from that known shutdown crash.
+- **Save evidence:** after the guest's debug session restored saving and it
+  returned to the title, its isolated `SaveGames/profile.sav` changed; all
+  other guarded files matched. Its modification time was during that
+  transition, consistent with the normal title profile write. The run did
+  not transfer a host save. The old scenario incorrectly required a solo
+  profile to stay unchanged after saving was restored; the revised check
+  verifies the guest saves while the protected debug session is active.
+  The isolated base save tree matched its baseline after both games stopped.
+- **Derived:** a second initialized Steam user and safe native-listener
+  teardown are prerequisites for the native join spike. The readiness
+  scenario no longer starts a listener; it checks only isolated solo
+  startup and Steam identities.
+- **Unknown:** whether the listener caused the return-to-title failure,
+  whether the guest can connect, and whether native movement, combat and
+  enemy presentation work for the required duration. One-PC startup and an
+  idle listener do not establish Steam co-op or two-PC behavior.
+- **Cleanup:** preflight reported IDLE. Both stopped clones were moved
+  intact to `~/TheysGone-lab/archive/retained-native-readiness-{host,guest}-20261201T135337/`;
+  the run and host recovery log are in
+  `~/TheysGone-lab/archive/native-readiness-20261201T135337/`.
+
+### Native settings without a listener (2026-12-01, one PC, two games)
+
+- **Hypothesis:** with the same native research settings but no
+  `net-listen`, both solo games return to the title, and the guest's saves
+  remain unchanged while its protected debug session is active.
+- **Run:** `native-readiness-20261201T141017`, **INCOMPLETE** because the
+  guest again had no initialized Steam user. Both games reached and remained
+  in solo gameplay. The guest's guarded saves matched during the debug
+  session, both debug sessions restored their settings, and both games
+  returned to the title and quit through their native menus. The isolated
+  base save tree matched its baseline.
+- **Shutdown:** the host had the known `IPC:CSteamEngin` SIGSEGV; the
+  guest's clean shutdown was unverified, with no OS crash record. Both
+  clones were retained. Preflight reported IDLE, and the stopped clones
+  were moved intact to
+  `~/TheysGone-lab/archive/retained-native-readiness-{host,guest}-20261201T141017/`.
+- **Derived:** the settings alone did not reproduce the preceding host
+  return failure in this control. Listener activation and its associated
+  hooks remain possible causes, not a proven diagnosis. No native join,
+  replication or two-PC behavior was tested.
+- **Archive:** `~/TheysGone-lab/archive/native-readiness-20261201T141017/`.
+
+### Native host listener without streaming-RPC drops (2026-12-01, one PC, one game)
+
+- **Hypothesis:** an idle native listener can return the host to the title
+  when the experimental streaming-RPC drops are disabled.
+- **Run:** `native-listener-20261201T142052`, **PASS** (221 s), with
+  `DropStreamingStatus=0` and `DropLevelVisibility=0`. The Steam user
+  initialized, `UWorld::Listen` returned true, and the world-owned
+  `SteamNetDriver` had no server or client connection. The host responded
+  in solo gameplay 60 seconds after the listener started, its saves
+  matched during the protected debug session, and the debug session restored
+  its settings. The listener was not re-probed after the wait, so its
+  continued presence is unverified. The host returned to the title and quit
+  via its native menu; the isolated base save tree matched its baseline. The
+  ASI SHA-256 was
+  `fb60852845244d51fe9fda90a9fca1dd35d1d6ae9fe2a1a9d795a86a44d40eb3`.
+- **Shutdown and cleanup:** the host had the known `IPC:CSteamEngin`
+  SIGSEGV on exit. Preflight reported IDLE, and the stopped clone was moved
+  intact to
+  `~/TheysGone-lab/archive/retained-native-listener-host-20261201T142052/`.
+- **Derived:** disabling the filters is consistent with the earlier failed
+  host return being related to streaming-RPC suppression, but this was a
+  host-only run rather than the earlier two-game setup, so it does not
+  prove the cause. Previous guest connections disconnected amid streaming
+  RPCs when these filters were absent; this result does not make that a
+  viable joined configuration.
+- **Unknown:** joined-guest teardown, a safe way to filter only guest
+  streaming RPCs, and native movement, combat and enemy replication remain
+  untested by this run.
+- **Archive:** `~/TheysGone-lab/archive/native-listener-20261201T142052/`.
+
+### Mid-mission LAN join regression (2026-12-01, one PC, two games)
+
+- **Hypothesis:** a guest joining during the host's PBC2 mission loads the
+  host's open-world snapshot, stays beside the host through the scripted
+  PBC2-to-PBC3 transition, and retains its own saves.
+- **Run:** `midjoin-20261201T142758`, **PASS** (636 s; gameplay PASS,
+  shutdown KNOWN). The guest joined from its title screen, verified the
+  host's offered open-world save and displayed the host's mission without
+  starting its own copy. Both avatars were present, the guest's screen was
+  not black, and it was 1.7 m from the host. After the debug command ended
+  PBC2 and PBC3 started, the session and both avatars remained present;
+  the guest still waited in open-world progress.
+- **Save and shutdown evidence:** the guest's isolated title startup changed
+  its checkpoint and profile before the join baseline was taken. Its own
+  saves then matched that baseline after exit, and the isolated base save
+  tree matched. Both games quit through their native menus; both had the
+  known `IPC:CSteamEngin` SIGSEGV on exit. Preflight reported IDLE, and both
+  stopped clones were retained intact in
+  `~/TheysGone-lab/archive/retained-midjoin-{host,guest}-20261201T142758/`.
+- **Scope:** one-PC custom LAN, with a debug-driven mission transition. This
+  does not show guest participation in mission objectives, native
+  replication, Steam transport, two-PC play, or more than two players.
+  The ASI SHA-256 was
+  `fb60852845244d51fe9fda90a9fca1dd35d1d6ae9fe2a1a9d795a86a44d40eb3`.
+- **Archive:** `~/TheysGone-lab/archive/midjoin-20261201T142758/`.
+
+### Guest fault after story catch-up (2026-12-01, one PC, two games)
+
+- **Hypothesis:** after a host completes an open-world job, the guest catches
+  up to the new host save and remains connected through a scripted
+  PBC2-to-PBC3 transition.
+- **Run:** `catchup-20261201T143959`, **FAIL** (742 s). The host's completed
+  count rose from 70 to 71; the guest loaded and verified the host's new
+  save, matched its story signature and regrouped 0.9 m away. It remained
+  connected at the start of PBC2. After the host entered PBC3, the guest
+  stopped answering snapshots and both avatars disappeared.
+- **Fault evidence:** just before the guest stopped logging, a partially
+  loaded `skizzo_head_skizzo` companion replica was created with 486 bones
+  and no additional parts. Four milliseconds later the ASI logged
+  `0xc0000005` at `DaysGone.exe+0x1d58ec8`, reading `0x40`; no plugin
+  detach followed. The handler records first-chance exceptions, so the line
+  alone is not proof of an unhandled fault. The guest did not answer later
+  snapshot requests, `lab.sh stop` found it no longer running, and no OS
+  coredump or supervised exit code was available.
+- **Static follow-up:** the isolated executable's SHA-256 matched build
+  19221447. `tools/re/dis.py` places the fault at `mov rcx,[r8+0x40]`
+  inside a function referencing `D3D11UAV.cpp` and
+  `Direct3DDevice->CreateShaderResourceView`. This is consistent with a
+  null D3D11 resource pointer, but does not identify why it was null or
+  prove that the replica caused it. The earlier mid-join run survived a
+  similar partial Skizzo replica.
+- **Possible call chain:** two values in the handler's scanned stack were
+  `DaysGone.exe+0x1e0070b` and `+0x28d65c5`. The first follows a virtual
+  call whose wrapper moves `r9` into `r8`; the second follows a virtual call
+  that loads `r9` from `[rax+0x30]`. The binary has a table containing the
+  wrapper and faulting function at offsets matching those virtual slots.
+  This suggests an earlier null resource may have been forwarded, but the
+  handler scans stack words rather than unwinding frames, and the active
+  virtual table was not captured. The chain is a hypothesis, not proof.
+- **Save and cleanup evidence:** the runner marked guest and base save
+  checks SKIP because it could not verify a normal guest quit. After
+  preflight reported IDLE, an independent comparison against the archived
+  baselines found zero changes in all 48 guarded guest files and 26 isolated
+  base files. The host quit through its native menu with the known
+  `IPC:CSteamEngin` SIGSEGV. Both stopped clones were retained intact in
+  `~/TheysGone-lab/archive/retained-catchup-{host,guest}-20261201T143959/`.
+- **Derived and unknown:** job catch-up worked in this run, but the complete
+  mission-chain regression did not. The D3D11 failure, any connection to
+  replica loading, and two-PC behavior remain unverified. A recorded
+  gameplay exception now fails the scenario even without an OS crash record;
+  that classification does not assert the exception was unhandled.
+- **Archive:** `~/TheysGone-lab/archive/catchup-20261201T143959/`. The ASI
+  SHA-256 was
+  `fb60852845244d51fe9fda90a9fca1dd35d1d6ae9fe2a1a9d795a86a44d40eb3`.
+
+### Companion-suppression control (2026-12-01, one PC, two games)
+
+- **Hypothesis:** if the previous fault requires creating a companion
+  replica, suppressing friendly replicas throughout the same catch-up and
+  PBC2-to-PBC3 transition should avoid that particular fault. A failure at
+  the same site despite suppression would argue against that requirement;
+  one passing run cannot establish causation for an intermittent fault.
+- **Control:** a session-only ASI skipped friendly replicas before mesh
+  creation; it was not a production fix. Both games used that ASI
+  (SHA-256
+  `e3d0fe0c93ea03aeb202dfc0e6831edc3d4cb9aaf1a0b07e07e6472282b27751`)
+  and the optional Windows exit supervisor, unlike the unsupervised failing
+  run. The guest log recorded three suppressed Skizzo replicas and no
+  Skizzo replica creation or gameplay exception.
+- **Run:** `catchup-20261201T150906`, **PASS** (714 s; gameplay PASS,
+  shutdown KNOWN). The guest caught up from 70 to 71 completed jobs and was
+  0.9 m from the host. It remained connected in free roam with both player
+  avatars present through the debug-driven PBC2-to-PBC3 transition.
+  Guest and isolated-base saves matched their guarded baselines. Both games
+  quit through their native menus; both had the known `IPC:CSteamEngin`
+  SIGSEGV despite Windows exit code 0. Preflight reported IDLE, and the
+  stopped clones were retained intact in
+  `~/TheysGone-lab/archive/retained-catchup-{host,guest}-20261201T150906/`.
+- **Derived and unknown:** the control is consistent with, but does not
+  prove, a relationship to companion rendering; the preceding failure was
+  intermittent and the launch supervision also differed. Disabling the
+  companion is not acceptable co-op behavior and was not committed.
+  A further diagnostic can request all advertised companion mesh objects
+  before creating a replica, then require evidence that a complete Skizzo
+  replica actually appeared. A loaded UObject does not prove its GPU
+  resource is ready. Any passing result remains one-PC evidence only.
+- **Archive:** `~/TheysGone-lab/archive/catchup-20261201T150906/`.
