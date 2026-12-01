@@ -32,13 +32,14 @@ QA levels are defined in [DEVELOPMENT.md](DEVELOPMENT.md#qa-levels-and-evidence)
 | Shared menu pause, weapon wheel | Paired-lab | Partial | Works; tutorial popups pause one player only (**broken**) |
 | Passenger riding | — | Two-PC: works with defects (attack, weapon, prompt, label) | Defective |
 | Game shutdown in the lab | Both games SIGSEGV on menu quit, also without the co-op ASI; now scored `KNOWN`, separately from gameplay | Not observed | Lab environment issue; cause unknown |
-| Host stability with far-region enemy replicas | 1 host access violation in 7 comparable `coop` runs, shortly after replica rebuilds | Untested | **Unexplained**; [log](REPLICATION-RESEARCH.md#separate-gameplay-and-shutdown-verdicts-host-fault-and-startup-hang-2026-12-01-one-pc-two-games-lan) |
-| Lab game startup | 2 hosts stuck on a black screen before the first plugin tick; recovered only by reboot | Not observed | Intermittent; cause unknown |
+| Host stability with far-region enemy replicas | 1 host access violation in 7 comparable `coop` runs; latest gameplay pass did not recreate human-NPC replica rebuilds | Untested | **Unexplained**; [log](REPLICATION-RESEARCH.md#separate-gameplay-and-shutdown-verdicts-host-fault-and-startup-hang-2026-12-01-one-pc-two-games-lan) |
+| Lab game startup | 2 hosts stuck on a black screen before the first plugin tick; recovered by reboot or targeted SIGTERM | Not observed | Intermittent; cause unknown |
 | More than two players | — | — | Not supported: the protocol and session model are two-peer |
 
-The most recent full regression, `coop-20261130T183617`, passed all 57
-gameplay checks and was scored FAIL only because both games crashed during
-shutdown ([run](REPLICATION-RESEARCH.md#supervised-broad-co-op-revalidation-2026-11-30-one-pc-two-games-lan)).
+The latest full one-PC regression, `coop-20261201T115722`, passed all 57
+gameplay checks; the host's known shutdown crash was reported separately and
+the guest shutdown was unverified
+([run](REPLICATION-RESEARCH.md#separate-gameplay-and-shutdown-verdicts-host-fault-and-startup-hang-2026-12-01-one-pc-two-games-lan)).
 
 ## What went in circles, and the reset
 
@@ -79,10 +80,13 @@ change the plan.
    *Done when:* `coop` reports a gameplay PASS with the shutdown crash shown
    separately, the scorer has unit tests, and a real gameplay failure still
    fails the run.
-   *Status (2026-12-01):* scorer and tests done, and the `KNOWN` class was
-   observed live. The gameplay PASS is still missing: the first run exposed a
-   host death (fixed with host god mode), the second an unexplained host
-   access violation, and the third a startup hang
+   *Status (2026-12-01): DONE.* The scorer and tests are in place, the
+   `KNOWN` shutdown class was observed live, and `coop-20261201T115722`
+   passed all 57 gameplay checks while reporting shutdown separately. Earlier
+   runs proved host death and access-violation failures still fail gameplay.
+   The separate host access violation during far-region human-NPC replica
+   rebuilds remains unexplained; the passing run did not recreate those
+   rebuilds
    ([log](REPLICATION-RESEARCH.md#separate-gameplay-and-shutdown-verdicts-host-fault-and-startup-hang-2026-12-01-one-pc-two-games-lan)).
 2. **Two-PC Steam regression of the core loop.** On two PCs with
    [`tools/twopc`](../tools/twopc/README.md): join through the CO-OP menu,

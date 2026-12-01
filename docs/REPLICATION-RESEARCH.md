@@ -6426,3 +6426,35 @@ separate-PC behavior.
   `coop-20261201T111300/` and `coop-20261201T113144/`; retained clones
   `retained-coop-{host,guest}-20261201T105606/` and
   `retained-coop-{host,guest}-20261201T111300/`.
+
+### Gameplay pass after recovering the startup hang (2026-12-01, one PC, two games, LAN)
+
+- **Recovery:** after authorization, sent SIGTERM to only the stuck isolated
+  host clone (PID 53425). It exited within one second. `labctl preflight`
+  then reported IDLE. No guest clone existed for the failed startup run; the
+  host clone was retained at
+  `~/TheysGone-lab/archive/retained-coop-host-20261201T113144/`.
+- **Run:** `coop-20261201T115722`, 684 s, **PASS** (gameplay PASS, shutdown
+  KNOWN): 57 PASS, 3 SKIP, 1 KNOWN. This is the first gameplay PASS with the
+  new split verdict. The known host shutdown SIGSEGV on `IPC:CSteamEngin`
+  was classified separately; the guest had no crash record but its clean
+  exit could not be verified, so shutdown remained unverified for the guest.
+- **Gameplay observed:** host and guest joined and rendered each other's
+  avatars; both flashlight directions and off transitions passed; time and
+  weather synchronized; the guest saw all 8 host enemy replicas and combat
+  hit the stand-in; the host survived the enemy pack. Story signature
+  `0cb9fb73/0` matched at join, after checkpoint reload and at the end.
+  Separation at 101, 400 and 800 m, guest checkpoint reload/respawn, both
+  teleport directions, continued connection and avatar recovery all passed.
+- **Save safety:** guest saves and isolated base-copy saves matched their
+  baselines after exit. The two game clones were retained intact at
+  `~/TheysGone-lab/archive/retained-coop-host-20261201T115722/` and
+  `retained-coop-guest-20261201T115722/`. A final `labctl preflight`
+  reported IDLE.
+- **Crash follow-up:** neither log contains a fault. However, neither host
+  nor guest logged a `*_mod_head_morph` human-NPC replica in this run, so
+  this does not retest the replica rebuild sequence that preceded the
+  earlier host access violation. That failure remains open; this pass only
+  establishes the tested gameplay paths on one PC.
+- **Scope:** one-PC LAN only; not evidence for two-PC Steam transport, natural
+  horde-crowd replication, or more than two players.
