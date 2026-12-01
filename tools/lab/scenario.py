@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Scripted co-op scenarios for the one-PC lab, scored PASS / FAIL / INCOMPLETE.
 
+The verdict covers gameplay and save safety. Game shutdown is reported separately as CLEAN, KNOWN
+(the SIGSEGV on Steam's IPC thread that also happens without the co-op ASI), UNVERIFIED or FAIL; any
+other crash or a nonzero exit fails the run, and only the `shutdown` scenario fails on a KNOWN crash.
+
 Runs on the lab PC next to lab.sh. Each scenario creates disposable instances, drives them through debug
 commands (DebugTools=1) and reads each game's `snapshot` JSON, then archives logs, snapshots, screenshots
 and a results.json under the archive directory. The base copy's saves are hashed before and after; any
@@ -48,34 +52,60 @@ LATE_SAVE_MISSION = 56
 EXTRA_CONFIG = os.environ.get("THEYS_GONE_LAB_CONFIG", "").split()
 
 
+# Lab shutdown crash that reproduces without the co-op ASI (research log, 2026-11-30).
+KNOWN_SHUTDOWN_CRASH = (11, "IPC:CSteamEngin")
+
+
 @dataclass
 class Check:
     name: str
-    state: str  # PASS, FAIL or SKIP
+    state: str  # PASS, FAIL, SKIP or KNOWN (a shutdown crash matching the known baseline)
     detail: str = ""
+    kind: str = "gameplay"  # or "shutdown": process exit and clone retention only
 
 
 @dataclass
 class Checks:
     items: list[Check] = field(default_factory=list)
+    strict_shutdown: bool = False
 
-    def check(self, name: str, ok: bool, detail: str = "") -> bool:
-        self.items.append(Check(name, "PASS" if ok else "FAIL", detail))
+    def check(self, name: str, ok: bool, detail: str = "", *, kind: str = "gameplay") -> bool:
+        self.items.append(Check(name, "PASS" if ok else "FAIL", detail, kind))
         print(f"{'PASS' if ok else 'FAIL'} {name}{': ' + detail if detail else ''}", flush=True)
         return ok
 
-    def skip(self, name: str, reason: str) -> None:
-        self.items.append(Check(name, "SKIP", reason))
+    def skip(self, name: str, reason: str, *, kind: str = "gameplay") -> None:
+        self.items.append(Check(name, "SKIP", reason, kind))
         print(f"SKIP {name}: {reason}", flush=True)
 
-    def verdict(self) -> str:
-        """PASS only when every check ran and passed; a skipped check is not a pass."""
-        states = {item.state for item in self.items}
+    def known(self, name: str, detail: str) -> None:
+        self.items.append(Check(name, "KNOWN", detail, "shutdown"))
+        print(f"KNOWN {name}: {detail}", flush=True)
+
+    def gameplay_verdict(self) -> str:
+        """PASS only when every gameplay check ran and passed; a skipped check is not a pass."""
+        states = {item.state for item in self.items if item.kind == "gameplay"}
         if "FAIL" in states:
             return "FAIL"
-        if not self.items or "SKIP" in states:
+        if not states or "SKIP" in states:
             return "INCOMPLETE"
         return "PASS"
+
+    def shutdown_verdict(self) -> str:
+        states = {item.state for item in self.items if item.kind == "shutdown"}
+        for state, result in (("FAIL", "FAIL"), ("KNOWN", "KNOWN"), ("SKIP", "UNVERIFIED")):
+            if state in states:
+                return result
+        return "CLEAN" if states else "NONE"
+
+    def verdict(self) -> str:
+        """The gameplay verdict, failed by any unexpected shutdown result."""
+        gameplay, shutdown = self.gameplay_verdict(), self.shutdown_verdict()
+        if gameplay == "FAIL" or shutdown == "FAIL" or (self.strict_shutdown and shutdown == "KNOWN"):
+            return "FAIL"
+        if self.strict_shutdown and shutdown in ("UNVERIFIED", "NONE"):
+            return "INCOMPLETE"
+        return gameplay
 
 
 def hash_tree(root: Path) -> dict[str, str]:
@@ -112,10 +142,12 @@ def lab_idle() -> tuple[bool, str]:
     return True, "no visible Days Gone process or active lab service"
 
 
-def game_coredumps(name: str, started: float) -> tuple[list[tuple[int, int]] | None, str]:
+def game_coredumps(name: str, started: float) -> tuple[list[tuple[int, int, str]] | None, str]:
+    """OS crash records for an instance's game since `started` as (PID, signal, crashing thread name)."""
     args = [
         "journalctl", "--boot", "--no-pager", "--output=json",
-        "--output-fields=COREDUMP_PID,COREDUMP_SIGNAL,COREDUMP_TIMESTAMP", f"--since=@{int(started)}",
+        "--output-fields=COREDUMP_PID,COREDUMP_SIGNAL,COREDUMP_TIMESTAMP,COREDUMP_THREAD_NAME",
+        f"--since=@{int(started)}",
         "COREDUMP_COMM=DaysGone.exe", f"COREDUMP_USER_UNIT=theys-gone-lab-{name}.service",
     ]
     try:
@@ -136,7 +168,8 @@ def game_coredumps(name: str, started: float) -> tuple[list[tuple[int, int]] | N
                 raise ValueError("invalid PID, signal or timestamp")
             if timestamp < int(started) * 1_000_000:
                 continue
-            crashes.append((pid, signal))
+            thread = record.get("COREDUMP_THREAD_NAME") or ""
+            crashes.append((pid, signal, thread if isinstance(thread, str) else ""))
         except (ValueError, KeyError, TypeError) as error:
             errors.append(str(error))
     if result.stderr.strip():
@@ -593,7 +626,7 @@ class Lab:
                 reason = "abnormal exit or OS crash recorded"
             else:
                 reason = "clean process exit not verified"
-            checks.skip(f"{name} clone destroyed", f"{reason}; clone retained")
+            checks.skip(f"{name} clone destroyed", f"{reason}; clone retained", kind="shutdown")
 
 
 def connected(state: dict) -> bool:
@@ -1368,6 +1401,9 @@ def check_world_and_enemies(lab: Lab, checks: Checks) -> None:
         guest = lab.wait_for("guest", lambda s: s.get("world", {}).get("weather") == weather, timeout=60, interval=5)
         checks.check("guest follows the host's weather", guest is not None, f"host weather {weather}")
         lab.shot("guest", "world")
+        # The idle host has no input to escape a swarmer grab, which kills it (coop-20261201T105606).
+        ok, text = lab.debug("host", "god-on")
+        checks.check("host turns on god mode", ok, text)
         host_mark, guest_mark = len(lab.log_text("host")), len(lab.log_text("guest"))
         ok, text = lab.debug("host", "spawn-pack")
         checks.check("host spawns an enemy pack", ok, text)
@@ -1393,6 +1429,10 @@ def check_world_and_enemies(lab: Lab, checks: Checks) -> None:
     finally:
         ok, text = lab.debug("host", "end", timeout=40)
         checks.check("host debug session ends and saving is restored", ok, text)
+    time.sleep(5)
+    host = lab.snapshot("host") or {}
+    checks.check("host survives the enemy pack", host.get("pawn") is True and host.get("health", 0) > 0,
+                 f"pawn {host.get('pawn')}, health {host.get('health')}")
 
 
 def peer_meters(state: dict) -> float:
@@ -2339,7 +2379,7 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
 
 def run(name: str, asi: Path, archive: Path) -> int:
     out = archive / f"{name}-{time.strftime('%Y%m%dT%H%M%S')}"
-    lab, checks = Lab(out, asi), Checks()
+    lab, checks = Lab(out, asi), Checks(strict_shutdown=name == "shutdown")
     (archive / "latest").write_text(str(out) + "\n", encoding="utf-8")
     base_saves = BASE / SAVED
     before = hash_tree(base_saves)
@@ -2368,17 +2408,23 @@ def run(name: str, asi: Path, archive: Path) -> int:
         for instance in lab.instances:
             records, detail = game_coredumps(instance, started)
             code, evidence = game_exit_report(instance, started)
+            check_name = f"{instance} clean shutdown"
             if records:
                 crashed.add(instance)
-                reason = "; ".join(f"OS recorded PID {pid}, signal {sig}" for pid, sig in records)
+                reason = "; ".join(f"OS recorded PID {pid}, signal {sig} on thread {thread or '?'}"
+                                   for pid, sig, thread in records)
                 if detail:
                     reason += f"; additional journal errors: {detail}"
                 if code is not None:
                     reason += f"; {evidence}"
-                checks.check(f"{instance} clean shutdown", False, reason)
+                if (not detail and code in (None, 0)
+                        and all((sig, thread) == KNOWN_SHUTDOWN_CRASH for _, sig, thread in records)):
+                    checks.known(check_name, f"{reason}; matches the known lab shutdown crash, clone retained")
+                else:
+                    checks.check(check_name, False, reason, kind="shutdown")
             elif code is not None and code != 0:
                 crashed.add(instance)
-                checks.check(f"{instance} clean shutdown", False, evidence)
+                checks.check(check_name, False, evidence, kind="shutdown")
             else:
                 reason = "clean process exit is not verified"
                 reason += f"; {evidence}"
@@ -2388,7 +2434,7 @@ def run(name: str, asi: Path, archive: Path) -> int:
                     reason += f"; {detail}"
                 else:
                     reason += "; no OS crash record found"
-                checks.skip(f"{instance} clean shutdown", reason)
+                checks.skip(check_name, reason, kind="shutdown")
         for instance, hashes in lab.guarded.items():
             label = f"{instance}'s own saves unchanged after exit"
             changes = lab.observe_saves(instance, label, hashes)
@@ -2408,11 +2454,13 @@ def run(name: str, asi: Path, archive: Path) -> int:
             checks.skip(base_check, "at least one game exit or lab cleanup was not verified")
         lab.commands.close()
     verdict = checks.verdict()
+    gameplay, shutdown = checks.gameplay_verdict(), checks.shutdown_verdict()
     (out / "results.json").write_text(json.dumps({
-        "scenario": name, "verdict": verdict, "asi_sha256": hashlib.sha256(asi.read_bytes()).hexdigest(),
+        "scenario": name, "verdict": verdict, "gameplay": gameplay, "shutdown": shutdown,
+        "asi_sha256": hashlib.sha256(asi.read_bytes()).hexdigest(),
         "started": started, "seconds": round(time.time() - started),
         "checks": [vars(item) for item in checks.items]}, indent=2) + "\n", encoding="utf-8")
-    print(f"{verdict}: {name} ({out})", flush=True)
+    print(f"{verdict}: {name} (gameplay {gameplay}, shutdown {shutdown}) ({out})", flush=True)
     return {"PASS": 0, "FAIL": 1}.get(verdict, 2)
 
 

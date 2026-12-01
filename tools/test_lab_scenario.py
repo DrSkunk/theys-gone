@@ -32,16 +32,41 @@ class VerdictTests(unittest.TestCase):
         checks.check("broke", False)
         self.assertEqual(checks.verdict(), "FAIL")
 
+    def test_shutdown_is_scored_separately_from_gameplay(self):
+        checks = scenario.Checks()
+        checks.check("gameplay", True)
+        checks.known("host clean shutdown", "SIGSEGV on IPC:CSteamEngin")
+        checks.skip("host clone destroyed", "retained", kind="shutdown")
+        self.assertEqual((checks.verdict(), checks.gameplay_verdict(), checks.shutdown_verdict()),
+                         ("PASS", "PASS", "KNOWN"))
+        checks.check("guest clean shutdown", False, "signal 6", kind="shutdown")
+        self.assertEqual((checks.verdict(), checks.shutdown_verdict()), ("FAIL", "FAIL"))
+
+    def test_real_gameplay_failure_still_fails_beside_a_known_crash(self):
+        checks = scenario.Checks()
+        checks.check("guest sees host", False)
+        checks.known("host clean shutdown", "SIGSEGV on IPC:CSteamEngin")
+        self.assertEqual(checks.verdict(), "FAIL")
+
+    def test_shutdown_scenario_fails_on_a_known_crash(self):
+        checks = scenario.Checks(strict_shutdown=True)
+        checks.check("game reaches its native title", True)
+        checks.skip("shutdown clean shutdown", "unverified", kind="shutdown")
+        self.assertEqual(checks.verdict(), "INCOMPLETE")
+        checks.known("shutdown clean shutdown", "SIGSEGV on IPC:CSteamEngin")
+        self.assertEqual(checks.verdict(), "FAIL")
+
 
 class CrashRecordTests(unittest.TestCase):
     def test_reads_matching_crash_records_without_claiming_clean_exit(self):
         response = subprocess.CompletedProcess(
-            [], 0, stdout='{"COREDUMP_PID":"6532","COREDUMP_SIGNAL":"11","COREDUMP_TIMESTAMP":"1235000000"}\n',
+            [], 0, stdout='{"COREDUMP_PID":"6532","COREDUMP_SIGNAL":"11","COREDUMP_TIMESTAMP":"1235000000",'
+                   '"COREDUMP_THREAD_NAME":"IPC:CSteamEngin"}\n',
             stderr=""
         )
         with mock.patch.object(scenario.subprocess, "run", return_value=response) as run:
             records, detail = scenario.game_coredumps("host", 1234.5)
-        self.assertEqual(records, [(6532, 11)])
+        self.assertEqual(records, [(6532, 11, "IPC:CSteamEngin")])
         self.assertEqual(detail, "")
         args = run.call_args.args[0]
         self.assertIn("--boot", args)
@@ -78,7 +103,7 @@ class CrashRecordTests(unittest.TestCase):
         )
         with mock.patch.object(scenario.subprocess, "run", return_value=response):
             records, detail = scenario.game_coredumps("host", 1)
-        self.assertEqual(records, [(6532, 11)])
+        self.assertEqual(records, [(6532, 11, "")])
         self.assertTrue(detail)
 
 
@@ -702,7 +727,8 @@ cmd_enter guest "$ENTER_TIMEOUT"
 
 
 class LabCleanupTests(unittest.TestCase):
-    def run_scenario(self, guest_stopped, guest_verified=None, crashed_instance=None, exit_code=None):
+    def run_scenario(self, guest_stopped, guest_verified=None, crashed_instance=None, exit_code=None,
+                     crash_thread="wine64-preload"):
         if guest_verified is None:
             guest_verified = guest_stopped
         with tempfile.TemporaryDirectory() as temp:
@@ -738,7 +764,7 @@ class LabCleanupTests(unittest.TestCase):
                   mock.patch.object(scenario, "game_exit_report", return_value=(exit_code, "supervisor evidence")),
                   mock.patch.object(scenario, "game_coredumps",
                                     side_effect=lambda name, started: (
-                                        ([(6532, 11)], "") if name == crashed_instance else ([], "")
+                                        ([(6532, 11, crash_thread)], "") if name == crashed_instance else ([], "")
                                     ))):
                 code = scenario.run("cleanup-test", asi, archive)
             out = next(archive.glob("cleanup-test-*"))
@@ -770,7 +796,8 @@ class LabCleanupTests(unittest.TestCase):
     def test_stopped_games_have_final_hashes_checked_but_unverified_clones_are_retained(self):
         code, result, baselines, calls = self.run_scenario(True)
         states = {item["name"]: item["state"] for item in result["checks"]}
-        self.assertEqual(code, 2)
+        self.assertEqual(code, 0)
+        self.assertEqual((result["gameplay"], result["shutdown"]), ("PASS", "UNVERIFIED"))
         self.assertEqual(states["guest clean shutdown"], "SKIP")
         self.assertEqual(states["host clean shutdown"], "SKIP")
         self.assertEqual(states["guest's own saves unchanged after exit"], "PASS")
@@ -796,9 +823,21 @@ class LabCleanupTests(unittest.TestCase):
             with self.subTest(crashed=crashed):
                 code, result, _, calls = self.run_scenario(True, crashed_instance=crashed, exit_code=0)
                 states = {item["name"]: item["state"] for item in result["checks"]}
-                self.assertEqual(code, 1 if crashed else 2)
+                self.assertEqual(code, 1 if crashed else 0)
                 self.assertEqual(states["host clean shutdown"], "FAIL" if crashed else "SKIP")
                 self.assertEqual(states["guest clean shutdown"], "SKIP")
+                self.assertNotIn(("destroy", "host"), calls)
+
+    def test_known_shutdown_crash_is_reported_but_does_not_fail_gameplay(self):
+        for exit_code, expected in ((None, 0), (0, 0), (1, 1)):
+            with self.subTest(exit_code=exit_code):
+                code, result, _, calls = self.run_scenario(True, crashed_instance="host", exit_code=exit_code,
+                                                           crash_thread="IPC:CSteamEngin")
+                states = {item["name"]: item["state"] for item in result["checks"]}
+                self.assertEqual(code, expected)
+                self.assertEqual(result["gameplay"], "PASS")
+                self.assertEqual(states["host clean shutdown"], "KNOWN" if expected == 0 else "FAIL")
+                self.assertEqual(states["host clone destroyed"], "SKIP")
                 self.assertNotIn(("destroy", "host"), calls)
 
     def test_nonzero_supervised_exit_fails_and_retains_clones(self):

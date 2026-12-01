@@ -163,6 +163,14 @@ tools/lab/labctl.py wait                # exits nonzero for FAIL or INCOMPLETE
 tools/lab/labctl.py fetch               # retrieve the archive even after a failure
 ```
 
+The verdict scores gameplay and save safety. `results.json` and the final
+line also report `shutdown` separately: `CLEAN`, `UNVERIFIED` (no proof of a
+clean native exit), `KNOWN` (SIGSEGV on the `IPC:CSteamEngin` thread with no
+nonzero Windows exit code, which also happens without the co-op ASI) or
+`FAIL` (any other crash or a nonzero exit, which also fails the run). Crashed
+or unverified clones are always retained. Only the `shutdown` scenario fails
+on a `KNOWN` crash.
+
 `run` checks again before launching its service. A directly invoked
 `scenario.py run` records INCOMPLETE without starting a clone if the lab is not
 idle. Quit existing games through their menus before stopping their helpers.
