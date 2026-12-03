@@ -46,6 +46,10 @@ public:
     bool TakeHostEnded() { return std::exchange(hostEnded_, false); }
 
     bool Available() const { return ready_; }
+    uint64_t Lobby() const { return lobby_; }
+    uint64_t Self() const { return self_; }
+    uint64_t Partner() const { return partner_; }
+    size_t MemberCount() const { return members_.size(); }
     bool InLobby() const { return lobby_ != 0; }
     bool Joining() const { return pending_ == Pending::Join; }
     std::string PersonaName() const;

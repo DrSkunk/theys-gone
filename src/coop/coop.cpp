@@ -2466,6 +2466,8 @@ bool g_rideTest = false;
 bool WriteSnapshot();
 void HostLanSession();
 void JoinLanSession(const session::LanHost& host);
+void HostSteamSession();
+void JoinSteamSession(uint64_t lobby);
 void RunMenuCommand(const ui::Command& command);
 bool PartnerConnected(double now);
 bool DebugFastTravel(const std::string& arg);
@@ -2687,6 +2689,24 @@ void UpdateDebugTools(double now) {
             JoinLanSession(host);
             if (g_kind != session::Kind::LanJoin) success = DebugError("Could not join; UDP is unavailable");
         }
+    }
+    else if (command == DebugCommand::hostSteam || command == DebugCommand::joinSteam) {
+        wchar_t arg[64]{};
+        GetPrivateProfileStringW(L"Debug", L"Arg", L"", arg, 64, path.c_str());
+        std::string text = Narrow(std::wstring(arg));
+        session::Visibility visibility = g_steam.Visibility();
+        uint64_t lobby = 0;
+        if (!g_steam.Available()) success = DebugError("Steam is unavailable");
+        else if (g_steam.Busy()) success = DebugError("Steam is busy; retry");
+        else if (command == DebugCommand::hostSteam) {
+            if (!text.empty() && !session::ParseVisibility(text, visibility))
+                success = DebugError("host-steam takes private, friends or public");
+            else {
+                g_steam.SetVisibility(visibility);
+                HostSteamSession();
+            }
+        } else if (!ParseSteamLobbyId(text, lobby)) success = DebugError("join-steam needs a Steam lobby ID");
+        else JoinSteamSession(lobby);
     }
     else if (command == DebugCommand::snapshot) {
         if (!WriteSnapshot()) success = DebugError("Could not write TheysGone-snapshot.json");
@@ -7238,7 +7258,9 @@ bool WriteSnapshot() {
         "\"titleMenu\":%s,\"titleWarningActive\":%s,\"titleWarningWidget\":%s,"
         "\"flashlight\":{\"on\":%d,\"object\":%s},\"yaw\":{\"actor\":%.1f,\"mesh\":%.1f},"
         "\"regroup\":{\"pending\":%s,\"travelling\":%s,\"follows\":%d,\"bike\":%.1f},"
-        "\"world\":{\"valid\":%s,\"time\":%.3f,\"weather\":%u}}\n",
+        "\"world\":{\"valid\":%s,\"time\":%.3f,\"weather\":%u},"
+        "\"steam\":{\"available\":%s,\"self\":\"%llu\",\"lobby\":\"%llu\",\"partner\":\"%llu\",\"members\":%zu,"
+        "\"owner\":%s,\"joining\":%s,\"busy\":%s,\"visibility\":\"%s\"}}\n",
         now, kind, IsHost() ? "true" : "false", IsGuest() ? "true" : "false", connected ? "true" : "false",
         JsonText(connected ? g_remoteName : std::string()).c_str(), IsLive(g_pawn) ? "true" : "false", health,
         local.x, local.y, local.z, g_peer.pos[0], g_peer.pos[1], g_peer.pos[2], g_peer.health, g_peer.flags,
@@ -7257,7 +7279,10 @@ bool WriteSnapshot() {
         flashlight,
         JsonText(flashlightObject).c_str(), actorYaw, meshYaw, g_regroup.Pending() ? "true" : "false",
         g_regroupState.travelling ? "true" : "false", g_regroupState.follows, bikeDistance, worldValid ? "true" : "false", world.timeOfDay,
-        static_cast<unsigned>(world.weather));
+        static_cast<unsigned>(world.weather), g_steam.Available() ? "true" : "false",
+        static_cast<unsigned long long>(g_steam.Self()), static_cast<unsigned long long>(g_steam.Lobby()),
+        static_cast<unsigned long long>(g_steam.Partner()), g_steam.MemberCount(), g_steam.IsOwner() ? "true" : "false",
+        g_steam.Joining() ? "true" : "false", g_steam.Busy() ? "true" : "false", session::VisibilityKey(g_steam.Visibility()));
     if (n <= 0 || n >= static_cast<int>(sizeof buffer)) return false;
     auto path = g_basePath + L"-snapshot.json", temporary = path + L".tmp";
     FILE* file = _wfopen(temporary.c_str(), L"wb");

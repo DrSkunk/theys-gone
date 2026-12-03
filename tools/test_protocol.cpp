@@ -1774,6 +1774,14 @@ int main() {
                          "1.2.3.4:5:6", "1.2.3.4.5:6", "a.b.c.d:1", "1..3.4:5", "0001.2.3.4:5"})
             assert(!coop::ParseLanAddress(bad, address, port));
     }
+    assert(coop::ParseDebugCommand("host-steam") == DebugCommand::hostSteam);
+    assert(coop::ParseDebugCommand("join-steam") == DebugCommand::joinSteam);
+    {
+        uint64_t lobby = 0;
+        assert(coop::ParseSteamLobbyId("109775241058543776", lobby) && lobby == 109775241058543776ull);
+        for (auto bad : {"", "76561197999558802", "abc", "109775241058543776x", "-1", "184467440737095516160"})
+            assert(!coop::ParseSteamLobbyId(bad, lobby));
+    }
     assert(coop::ParseDebugCommand("mission-act") == DebugCommand::missionAct);
     assert(coop::ParseDebugCommand("mission-act x") == DebugCommand::unknown);
     coop::DebugRequestGate gate;

@@ -12,8 +12,23 @@ enum class DebugCommand {
     netDiag, netAuto, netNudge, netInput, netWalk, missionWatchOn, missionWatchOff, missionState, missionAct,
     streamFocus, streamProbe, moveBy, minimapProbe, lookCompanion, levelProbe, materialProbe, vehicleProbe, spawnActor, timeProbe,
     animMirrorOn, animMirrorBare, animMirrorNodes, animMirrorPawn, animMirrorOff, assetRefs, crowdProbe, spawnTypes, spawnHorde, wakeHorde, closeTutorial, snapshot,
-    leaveSession, hostLan, joinLan, teleport, mainMenu, saveProbe, fastTravel, interact
+    leaveSession, hostLan, joinLan, hostSteam, joinSteam, teleport, mainMenu, saveProbe, fastTravel, interact
 };
+
+// A Steam lobby ID: a decimal SteamID64 in the lobby (chat) account type, universe public.
+inline bool ParseSteamLobbyId(std::string_view text, uint64_t& lobby) {
+    if (text.empty() || text.size() > 20) return false;
+    uint64_t value = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+        uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (value > (UINT64_MAX - digit) / 10) return false;
+        value = value * 10 + digit;
+    }
+    if ((value >> 56) != 1 || ((value >> 52) & 0xF) != 8) return false;
+    lobby = value;
+    return true;
+}
 
 // "a.b.c.d:port" -> IPv4 in network byte order and a host-order port.
 inline bool ParseLanAddress(std::string_view text, uint32_t& address, uint16_t& port) {
@@ -113,6 +128,8 @@ inline DebugCommand ParseDebugCommand(std::string_view text) {
     if (text == "leave-session") return DebugCommand::leaveSession;
     if (text == "host-lan") return DebugCommand::hostLan;
     if (text == "join-lan") return DebugCommand::joinLan;
+    if (text == "host-steam") return DebugCommand::hostSteam;
+    if (text == "join-steam") return DebugCommand::joinSteam;
     if (text == "teleport") return DebugCommand::teleport;
     if (text == "main-menu") return DebugCommand::mainMenu;
     if (text == "save-probe") return DebugCommand::saveProbe;
