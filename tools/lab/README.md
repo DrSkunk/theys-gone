@@ -187,7 +187,7 @@ idle. Quit existing games through their menus before stopping their helpers.
 | `pair` | The title CO-OP menu and normal status are visible, both games reach gameplay, and the guest joins the host's save |
 | `native-readiness` | Two solo games use the native-replication research settings and check for distinct initialized Steam users. Does **not** start a listener, join the guest, or test replication; missing initialization reports SKIP/INCOMPLETE. Joined-session teardown remains unverified |
 | `native-listener` | Host only: probes an idle `SteamNetDriver`, waits 60 seconds and probes again, then tests return to the title with `DropStreamingStatus=0` and `DropLevelVisibility=0`. No guest joins; this is a teardown diagnostic, not a viable guest configuration. A failed return retains the running clone |
-| `native-listener-drops` | The same host-only diagnostic with both streaming-RPC drops enabled. An earlier two-game run with these drops failed to return the host to the title; a failed return retains the running clone |
+| `native-listener-drops` | The same host-only diagnostic with both streaming-RPC drops enabled. Drops now require a live controller `NetConnection`; local host streaming must remain intact. Earlier global drops left the host black on return to the title; a failed return retains the running clone |
 | `saveguard` | A forced sandbox failure blocks the join, shows a persistent title warning and leaves the guest's own saves unchanged |
 | `guard-burst` | A loopback fake host queues a first state and enemy strike together; a separate-save control proves the strike works, then a forced sandbox failure must block it |
 | `guard-filesystem` | A read-only sandbox directory must cause a real cleanup failure and block the shared-save join |

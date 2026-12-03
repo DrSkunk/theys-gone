@@ -28,7 +28,7 @@ Sections are not in chronological order. Index by date:
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
 | 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review; Native crowd manager spawn placement; Grounded crowd placement; Title sandbox diagnostics; Title sandbox failure regression; Crowd matrix getter trace; Hot-join adoption failure |
 | 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up; Horde POI actor and shutdown follow-up; Windows exit-code diagnostics and native teardown; Horde revalidation after Windows exit diagnostics; Supervised broad co-op revalidation |
-| 2026-12-01 | Split gameplay/shutdown verdicts; Startup-hang recovery; Broad co-op regression; Targeted human-NPC replica rebuild regression; Native listener readiness and teardown; Native host listener without streaming-RPC drops; Mid-mission LAN join regression; Guest fault after story catch-up; Companion-suppression control |
+| 2026-12-01 | Split gameplay/shutdown verdicts; Startup-hang recovery; Broad co-op regression; Targeted human-NPC replica rebuild regression; Native listener readiness and teardown; Native host listener without streaming-RPC drops; Mid-mission LAN join regression; Guest fault after story catch-up; Companion-suppression control; Complete companion mesh control; Matched native-listener filter controls |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -6693,3 +6693,98 @@ separate-PC behavior.
   replica actually appeared. A loaded UObject does not prove its GPU
   resource is ready. Any passing result remains one-PC evidence only.
 - **Archive:** `~/TheysGone-lab/archive/catchup-20261201T150906/`.
+
+### Complete companion mesh control (2026-12-01, one PC, two games)
+
+- **Hypothesis:** requesting every advertised companion mesh and deferring
+  creation until all four mesh UObjects are present can exercise the same
+  catch-up/PBC3 path without a partial Skizzo replica. This tests a narrower
+  asset-loading hypothesis than suppressing companions altogether.
+- **Control:** a session-only ASI added that guard before replica creation;
+  both games used SHA-256
+  `dc991922485c555ddabdbb1795e24b0b77a16a3cffbe23bba4d72544079e9c07`
+  with the Windows exit supervisor. No normal gameplay code was changed.
+- **Run:** `catchup-20261201T153602`, **PASS** (684 s; gameplay PASS,
+  shutdown KNOWN). The guest caught up from 70 to 71 completed jobs and was
+  0.9 m from the host. Both player avatars remained present through the
+  debug-driven PBC2-to-PBC3 transition, while the guest waited in free roam.
+  At 15:45:15.116 the guest logged `waiting for companion 5 (4 meshes)`;
+  at 15:45:16.143 it built Skizzo with 486 bones and 3 parts. Earlier
+  Skizzo replicas 3 and 4 also had all 3 parts. There was no partial Skizzo
+  build or gameplay exception in the guest log. These are construction
+  logs, not visual proof of the companion's final rendering.
+- **Save and shutdown evidence:** guest and isolated-base hashes matched.
+  Both games quit through their native menus; both had the known
+  `IPC:CSteamEngin` SIGSEGV despite Windows exit code 0. Preflight reported
+  IDLE. Both stopped clones were retained intact in
+  `~/TheysGone-lab/archive/retained-catchup-{host,guest}-20261201T153602/`.
+- **Derived and next diagnostic:** the intended complete-mesh control was
+  exercised and survived once, but UObject presence does not establish GPU
+  resource readiness. Neither this nor the suppression control proves the
+  intermittent fault's cause. Do not ship either diagnostic as a fix.
+  Before another story run, arrange a targeted capture of the failing
+  resource's owner and readiness/lifetime, so a recurrence can distinguish
+  incomplete render data from a released resource or an unrelated renderer
+  path. No new engine offsets are justified by these controls.
+- **Archive:** `~/TheysGone-lab/archive/catchup-20261201T153602/`.
+
+### Matched native-listener filter controls (2026-12-01, one PC, one game)
+
+- **Hypothesis:** the global streaming-RPC drops interfere with the listen
+  host's own return-to-title streaming. Compare host-only listeners with
+  both filters disabled and enabled, using the same ASI and Windows exit
+  supervisor. No guest joins either run.
+- **Unfiltered:** `native-listener-20261201T154834`, **PASS** (242 s;
+  gameplay PASS, shutdown KNOWN). Fresh probes before and after the
+  60-second hold showed the same named world-owned idle `SteamNetDriver`,
+  with no server/client connection. A captured gameplay image showed
+  normal daylight rendering, not a black screen. Protected host saves and
+  isolated-base hashes matched. The host returned to the native title and
+  quit through its menu; it had the known `IPC:CSteamEngin` SIGSEGV despite
+  Windows exit code 0.
+- **Global filters enabled:** `native-listener-drops-20261201T155323`,
+  **FAIL** (194 s; gameplay FAIL, shutdown UNVERIFIED). The same
+  before/after listener checks, gameplay capture, protected host-save
+  check and debug-session restoration passed. The host then failed its
+  title-return check and remained running. Its log recorded dropped
+  `ServerUpdateLevelVisibility` and `ClientUpdateLevelStreamingStatus`
+  on `BendDefaultPlayerController_C_0` during the return. The probe showed
+  that local controller had `NetConnection=null` and `Player=LocalPlayer`.
+  A subsequent screenshot was entirely black.
+- **Recovery and save evidence:** a normal Alt+F4 window-close request
+  stopped the filtered host; its Windows supervisor reported exit code 0,
+  which does not establish clean native teardown. Preflight reported IDLE.
+  An independent post-IDLE check found zero changes in all 26 isolated-base
+  files. Keep the runner's historical base-check SKIP and shutdown
+  UNVERIFIED verdict; these later observations do not rewrite them.
+  Both control clones were retained intact under
+  `~/TheysGone-lab/archive/retained-native-listener-host-20261201T154834/`
+  and `retained-native-listener-drops-host-20261201T155323/`.
+- **Derived:** the matched controls implicate global suppression of local
+  host streaming calls, rather than listener creation alone. The narrow
+  correction requires a live reflected controller `NetConnection` before
+  dropping a matching RPC. A null, stale or unreadable connection preserves
+  the engine call; an unreadable property is logged. No offsets are added.
+  This still does not establish safe filtering for a joined guest.
+- **Correction regression:** `native-listener-drops-20261201T160018`,
+  **PASS** (222 s; gameplay PASS, shutdown UNVERIFIED), using the
+  connection-gated ASI SHA-256
+  `e3938dcc45ea4f380974c995c1d0fad86023a30b1f92e02dd72c352d95dd79b3`.
+  The same named idle listener was present before and after the 60-second
+  hold. During return, the log explicitly preserved both local
+  `ServerUpdateLevelVisibility` and `ClientUpdateLevelStreamingStatus`
+  calls because there was no live `NetConnection`. The host reached its
+  title menu, quit at the native confirmation and logged process detach.
+  Protected host saves and isolated-base hashes matched. Windows reported
+  exit code 0 with no OS crash record, which is not clean native-shutdown
+  proof. Preflight reported IDLE; the stopped clone was retained intact in
+  `~/TheysGone-lab/archive/retained-native-listener-drops-host-20261201T160018/`.
+  This reproduces and fixes the observed host-only return failure, not
+  joined-guest replication or teardown. `make test build` passed the C++
+  tests and all 187 Python tests; the requested Snyk scanner was unavailable.
+- **Build and archives:** both controls used ASI SHA-256
+  `fb60852845244d51fe9fda90a9fca1dd35d1d6ae9fe2a1a9d795a86a44d40eb3`.
+  Run archives use their scenario/run names under
+  `~/TheysGone-lab/archive/`; the failed run also retains
+  `host-after-window-close.log`, its supervisor report and
+  `post-idle-base-check.txt`.

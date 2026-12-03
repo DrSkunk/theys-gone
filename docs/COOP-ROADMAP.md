@@ -32,7 +32,7 @@ QA levels are defined in [DEVELOPMENT.md](DEVELOPMENT.md#qa-levels-and-evidence)
 | Shared menu pause, weapon wheel | Paired-lab | Partial | Works; tutorial popups pause one player only (**broken**) |
 | Passenger riding | — | Two-PC: works with defects (attack, weapon, prompt, label) | Defective |
 | Game shutdown in the lab | Both games SIGSEGV on menu quit, also without the co-op ASI; now scored `KNOWN`, separately from gameplay | Not observed | Lab environment issue; cause unknown |
-| Native engine replication | Host returned to title after starting an idle listener with streaming-RPC drops disabled; guest had no initialized Steam user | Historical movement and enemy replication experiments were partial | **Blocked**: joined-session teardown and a second Steam user are needed |
+| Native engine replication | Idle listener persisted for 60 s; local streaming-call fix restored host title return with filters enabled; guest had no initialized Steam user | Historical movement and enemy replication experiments were partial | **Blocked**: joined-session teardown and a second Steam user are needed |
 | Host stability with far-region enemy replicas | 1 host access violation in 7 comparable `coop` runs; focused test recreated two partial human-NPC rebuilds and survived 20 s once | Untested | **Unexplained**; [broad regression](REPLICATION-RESEARCH.md#separate-gameplay-and-shutdown-verdicts-host-fault-and-startup-hang-2026-12-01-one-pc-two-games-lan), [focused test](REPLICATION-RESEARCH.md#targeted-human-npc-replica-rebuild-regression-2026-12-01-one-pc-two-games-lan) |
 | Lab game startup | 2 hosts stuck on a black screen before the first plugin tick; recovered by reboot or targeted SIGTERM | Not observed | Intermittent; cause unknown |
 | More than two players | — | — | Not supported: the protocol and session model are two-peer |
@@ -76,13 +76,15 @@ Each item names where to start and what proves it done. Do not rerun a live
 scenario without a code change or a written hypothesis that a result could
 change the plan.
 
-**Immediate blocker:** the latest LAN `catchup` run recorded a guest access
+**Immediate blocker:** a LAN `catchup` run recorded a guest access
 violation just after a partial companion replica appeared, then the guest
 stopped responding. The preceding `midjoin` survived a similar partial
-replica, so the cause is not established. Investigate the D3D11 resource
-path and reproduce with a targeted diagnostic before changing production
-replica behavior
-([evidence](REPLICATION-RESEARCH.md#guest-fault-after-story-catch-up-2026-12-01-one-pc-two-games)).
+replica. Session-only controls suppressing companions and waiting for all
+advertised meshes each passed once, but do not establish the cause or a
+production fix. Capture the failing resource's ownership/readiness before
+changing normal replica behavior
+([fault](REPLICATION-RESEARCH.md#guest-fault-after-story-catch-up-2026-12-01-one-pc-two-games),
+[complete-mesh control](REPLICATION-RESEARCH.md#complete-companion-mesh-control-2026-12-01-one-pc-two-games)).
 
 1. **Make lab verdicts meaningful again.** Report the gameplay verdict
    separately from a shutdown result, and mark a shutdown crash that matches
@@ -124,11 +126,12 @@ replica behavior
    and die, without a crash on either side, in two consecutive one-PC runs?
    *Start:* `src/coop/research.cpp` behind `[Research]` keys; repeat
    Run C's matching controller/pawn pair, not Runs A or B.
-   *Current blockers:* the lab guest has no initialized Steam user. The host
-   returned to the title after starting an idle listener with the streaming-RPC
-   drops disabled
-   ([evidence](REPLICATION-RESEARCH.md#native-host-listener-without-streaming-rpc-drops-2026-12-01-one-pc-one-game));
-   joined-session teardown and the safety of those drops remain unknown.
+   *Current blockers:* the lab guest has no initialized Steam user. Matched
+   host-only controls reproduced a black title return with global streaming-RPC
+   drops; requiring a live controller `NetConnection` preserved local calls
+   and restored the return in the regression
+   ([evidence](REPLICATION-RESEARCH.md#matched-native-listener-filter-controls-2026-12-01-one-pc-one-game)).
+   Joined-session teardown and filtering remain unverified.
    Establish a separate authenticated account before attempting a native
    join. The `native-readiness` scenario checks startup and identities without
    starting a listener.

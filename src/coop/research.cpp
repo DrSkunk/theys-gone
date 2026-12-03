@@ -855,9 +855,28 @@ bool DropProcessEvent(UObject* obj, UObject* fn) {
     static int names[3] = {FindNameIndex("ClientUpdateLevelStreamingStatus"), FindNameIndex("ServerUpdateLevelVisibility"),
                            FindNameIndex("ClientFlushLevelStreaming")};
     static uint64_t dropped[3] = {};
+    static bool keptLocal[3] = {}, unreadable[3] = {};
     for (int i = 0; i < 3; ++i) {
         if (names[i] <= 0 || fn->name.index != names[i]) continue;
         if (i == 1 ? !g_dropGuestVisibility : !g_dropHostStatus) return false;
+        UObject* connection = nullptr;
+        if (!ue::GetProp(obj, "NetConnection", connection)) {
+            if (!unreadable[i]) {
+                unreadable[i] = true;
+                Log("research: cannot read NetConnection for %s on %s; preserving the streaming call",
+                    NameString(names[i]).c_str(), IsLive(obj) ? Name(obj).c_str() : "?");
+            }
+            return false;
+        }
+        // The listen host also calls these locally during travel; dropping them strands its title load.
+        if (!IsLive(connection)) {
+            if (!keptLocal[i]) {
+                keptLocal[i] = true;
+                Log("research: kept %s on %s (no live NetConnection)", NameString(names[i]).c_str(),
+                    Name(obj).c_str());
+            }
+            return false;
+        }
         if (dropped[i]++ % 500 == 0)
             Log("research: dropped %s on %s (%llu so far)", NameString(names[i]).c_str(),
                 IsLive(obj) ? Name(obj).c_str() : "?", static_cast<unsigned long long>(dropped[i]));
