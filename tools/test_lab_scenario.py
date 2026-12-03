@@ -256,10 +256,13 @@ class SteamPairTests(unittest.TestCase):
         self.assertEqual(lab.debug.call_count, 1)
 
     def test_joins_follow_the_lab_transport(self):
-        lab = mock.Mock(transport="lan", lobby=0)
+        lab = mock.Mock(transport="lan", lobby=0, sandboxed=set())
         lab.debug.return_value = (True, "ok")
         scenario.join_host(lab, "guest")
         lab.debug.assert_called_with("guest", "join-lan", f"127.0.0.1:{scenario.HOST_PORT}")
+        lab.sandboxed.add("guest")
+        scenario.join_host(lab, "guest")
+        lab.debug.assert_called_with("guest", "join-lan", f"{scenario.SANDBOX_GATEWAY}:{scenario.HOST_PORT}")
         lab.transport, lab.lobby = "steam", 109775241058543776
         scenario.join_host(lab, "guest")
         lab.debug.assert_called_with("guest", "join-steam", "109775241058543776")
@@ -1588,7 +1591,7 @@ class GuestStateTests(unittest.TestCase):
             save = root / "account" / "SaveGames"
             save.mkdir(parents=True)
             (save / "profile.sav").write_bytes(b"fixture")
-            lab = mock.Mock()
+            lab = mock.Mock(sandboxed={"guest"})
             lab.out = root
             lab.saves.return_value = root
             lab.sh.return_value = SimpleNamespace(returncode=0, stdout="")
@@ -1710,7 +1713,7 @@ class GuestStateTests(unittest.TestCase):
             late.write_bytes(b"later")
             win64 = root / "win64"
             win64.mkdir()
-            lab = mock.Mock()
+            lab = mock.Mock(sandboxed={"guest"})
             lab.out = root
             lab.saves.return_value = root / "saves"
             lab.win64.return_value = win64
@@ -1757,7 +1760,7 @@ class GuestStateTests(unittest.TestCase):
         peer.sendto.assert_not_called()
 
     def test_title_join_guards_saves_before_the_join_and_rejects_non_solo_state(self):
-        lab = mock.Mock()
+        lab = mock.Mock(sandboxed={"guest"})
         lab.guarded = {}
         events = []
 
@@ -1889,7 +1892,7 @@ class GuestStateTests(unittest.TestCase):
         self.assertEqual(checks.verdict(), "FAIL")
 
     def test_recovery_compares_progress_after_the_guest_save_settles(self):
-        lab = mock.Mock()
+        lab = mock.Mock(sandboxed={"guest"})
         lab.sh.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
         settled = False
 
@@ -1915,7 +1918,7 @@ class GuestStateTests(unittest.TestCase):
         lab.guard_saves.assert_called_once_with("guest")
 
     def test_recovery_requires_original_story_in_unguarded_solo_gameplay(self):
-        lab = mock.Mock()
+        lab = mock.Mock(sandboxed={"guest"})
         lab.sh.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
         lab.debug.return_value = (True, "joined")
         story = {"valid": True, "hash": 2, "completed": 0, "unlocked": 3, "episode": 2}
@@ -1998,7 +2001,7 @@ class GuestStateTests(unittest.TestCase):
                       mock.patch.object(scenario, "wait_log", return_value=None if outcome == "no goodbye" else "seen")):
                     scenario.scenario_save_recovery_autolan(lab, checks)
                 self.assertEqual(checks.verdict(), "PASS" if outcome == "pass" else "FAIL")
-                lab.create.assert_called_once_with(guest, Transport="udp", PeerHost="127.0.0.1",
+                lab.create.assert_called_once_with(guest, Transport="udp", PeerHost=scenario.SANDBOX_GATEWAY,
                                                    Port=str(scenario.HOST_PORT + 1), PeerPort=str(scenario.HOST_PORT),
                                                    PlayerName="Guest")
                 lab.debug.assert_called_once_with(host, "leave-session")

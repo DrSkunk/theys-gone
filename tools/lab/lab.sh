@@ -294,8 +294,13 @@ cmd_start() {
         mkdir -p "$dir/tmp/.X11-unix"
         chmod 1777 "$dir/tmp" "$dir/tmp/.X11-unix"
         printf 'nameserver 10.89.0.1\n' >"$dir/resolv.conf"
+        # The game's own UDP port is forwarded in from the host's loopback; the sandbox reaches the host's
+        # loopback (other lab games and test peers) through the gateway address.
+        local udp=none port
+        port="$(sed -n 's/^Port=\([0-9]\{1,5\}\)\r\?$/\1/p' "$(win64 "$name")/TheysGone.ini" 2>/dev/null | head -n1)"
+        [ -n "$port" ] && udp="127.0.0.1/$port"
         local sandbox=("$PASTA" --foreground --quiet --config-net --address 10.89.0.2 --netmask 24
-                       --gateway 10.89.0.1 --dns-forward 10.89.0.1 -t none -u none -T none -U none --
+                       --gateway 10.89.0.1 --dns-forward 10.89.0.1 -t none -u "$udp" -T none -U none --
                        bwrap --unshare-user --uid "$(id -u)" --gid "$(id -g)"
                        --dev-bind / / --ro-bind "$dir/resolv.conf" /etc/resolv.conf
                        --bind "$dir/tmp" /tmp --tmpfs /dev/shm

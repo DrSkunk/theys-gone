@@ -44,6 +44,7 @@ SECOND_STEAM = Path(os.environ.get("THEYS_GONE_LAB_SECOND_STEAM", LAB / "steam-s
 SAVED = Path("prefix/pfx/drive_c/users/steamuser/AppData/Local/BendGame/Saved")
 WIN64 = Path("game/BendGame/Binaries/Win64")
 HOST_PORT = 27777
+SANDBOX_GATEWAY = "10.89.0.1"  # lab.sh's pasta gateway; maps to the host's loopback
 # A later-game save (day 823, 50 missions complete, outside a mission); kept outside the repository.
 LATE_SAVE = Path(os.environ.get("THEYS_GONE_LAB_LATE_SAVE", HERE.parent / "saves" / "deck-missionstart-823.sav"))
 # The story mission whose start trigger the later save stands in (PBC2).
@@ -322,10 +323,13 @@ class Lab:
         self.guarded: dict[str, dict[str, str]] = {}  # instance -> hashes of saves it must never write
         self.save_history: list[dict] = []
         self.base_hashes: dict[str, str] = {}
+        self.sandboxed: set[str] = set()  # started with their own Steam user, in a pasta network namespace
         self.transport = "lan"  # "steam" runs the session through the host's public Steam lobby
         self.lobby = 0
 
     def sh(self, *args: str, timeout: float = 1200, check: bool = True) -> subprocess.CompletedProcess:
+        if args[:1] == ("start",) and "--steam-home" in args:
+            self.sandboxed.add(args[1])
         started = time.monotonic()
         result = subprocess.run([str(LAB_SH), *args], capture_output=True, text=True, timeout=timeout)
         self.commands.write(f"$ lab.sh {' '.join(args)}  [{result.returncode}, {time.monotonic() - started:.0f}s]\n"
@@ -726,7 +730,12 @@ def start_guest_from_title(lab: Lab, checks: Checks, name: str = "guest", port: 
 def join_host(lab: Lab, name: str) -> tuple[bool, str]:
     if lab.transport == "steam":
         return retry_debug(lab, name, "join-steam", str(lab.lobby))
-    return lab.debug(name, "join-lan", f"127.0.0.1:{HOST_PORT}")
+    return lab.debug(name, "join-lan", lan_host(lab, name))
+
+
+def lan_host(lab: Lab, name: str, port: int = HOST_PORT) -> str:
+    """The LAN address of a game on the lab's loopback, as seen from the named game."""
+    return f"{SANDBOX_GATEWAY if name in lab.sandboxed else '127.0.0.1'}:{port}"
 
 
 FAULT_LINE = re.compile(r"fault: exception [^\n]*")
@@ -1237,7 +1246,7 @@ def scenario_guard_burst(lab: Lab, checks: Checks) -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
         peer.bind(("127.0.0.1", HOST_PORT))
         mark = len(lab.log_text("guest"))
-        ok, detail = lab.debug("guest", "join-lan", f"127.0.0.1:{HOST_PORT}")
+        ok, detail = lab.debug("guest", "join-lan", lan_host(lab, "guest"))
         if not checks.check("guest joins the separate-save control", ok, detail):
             return
         if not checks.check("control sends a state and strike together",
@@ -1263,7 +1272,7 @@ def scenario_guard_burst(lab: Lab, checks: Checks) -> None:
         lab.settle_saves("guest")
         lab.guard_saves("guest")
         mark = len(lab.log_text("guest"))
-        ok, detail = lab.debug("guest", "join-lan", f"127.0.0.1:{HOST_PORT}")
+        ok, detail = lab.debug("guest", "join-lan", lan_host(lab, "guest"))
         if not checks.check("guest attempts to join the shared-save host", ok, detail):
             return
         if not checks.check("shared-save host sends a state and strike together",
@@ -1325,7 +1334,7 @@ def scenario_guard_filesystem(lab: Lab, checks: Checks) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
             peer.bind(("127.0.0.1", HOST_PORT))
             mark = len(lab.log_text("guest"))
-            ok, detail = lab.debug("guest", "join-lan", f"127.0.0.1:{HOST_PORT}")
+            ok, detail = lab.debug("guest", "join-lan", lan_host(lab, "guest"))
             if not checks.check("guest attempts to join the shared-save host", ok, detail):
                 return
             if not checks.check("shared-save host sends its state", queue_host_state(peer, 61003, True)):
@@ -1464,7 +1473,7 @@ def scenario_guard_adopt_hotjoin(lab: Lab, checks: Checks) -> None:
     if not checks.check("guest's original solo story is readable", original is not None):
         return
     lab.guard_saves("guest")
-    ok, detail = lab.debug("guest", "join-lan", f"127.0.0.1:{HOST_PORT}")
+    ok, detail = lab.debug("guest", "join-lan", lan_host(lab, "guest"))
     if checks.check("guest attempts to hot-join the shared-save host", ok, detail):
         check_failed_adoption(lab, checks, hotjoin=True, original=original)
 
@@ -1552,7 +1561,7 @@ def run_guard_solo(lab: Lab, checks: Checks, *, fail_adoption: bool, later_story
             ready = peer.poll() is None and "byte save bundle" in peer_log.read_text(encoding="utf-8", errors="replace")
             if not checks.check("fake host is running and serving the disposable save", ready):
                 return
-            ok, detail = lab.debug(guest, "join-lan", f"127.0.0.1:{host_port}")
+            ok, detail = lab.debug(guest, "join-lan", lan_host(lab, guest, host_port))
             if checks.check("guest attempts to hot-join the fake host", ok, detail):
                 if fail_adoption:
                     check_failed_adoption(lab, checks, hotjoin=True, guest=guest, host=None, original=original)
@@ -1753,7 +1762,7 @@ def scenario_save_recovery(lab: Lab, checks: Checks) -> None:
                         f"host {host_story.get('hash', 0):08x}/{host_story.get('completed')}"):
         return
     lab.guard_saves("guest")
-    ok, detail = lab.debug("guest", "join-lan", f"127.0.0.1:{HOST_PORT}")
+    ok, detail = lab.debug("guest", "join-lan", lan_host(lab, "guest"))
     if not checks.check("guest joins the host from its own game", ok, detail):
         return
     if not check_joined(lab, checks, "host", "guest", "recovery join"):
@@ -2098,7 +2107,7 @@ def scenario_save_recovery_autolan(lab: Lab, checks: Checks) -> None:
         return
     suffix = uuid4().hex[:12]
     host, guest = f"auto-host-{suffix}", f"auto-guest-{suffix}"
-    lab.create(guest, Transport="udp", PeerHost="127.0.0.1", Port=str(HOST_PORT + 1),
+    lab.create(guest, Transport="udp", PeerHost=SANDBOX_GATEWAY, Port=str(HOST_PORT + 1),
                PeerPort=str(HOST_PORT), PlayerName="Guest")
     lab.sh("start", guest, "--steam-home", str(SECOND_STEAM))
     entered = lab.sh("enter", guest, "600", check=False)
