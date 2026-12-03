@@ -7066,3 +7066,65 @@ separate-PC behavior.
   fix); whether Steam send failures during save transfer still occur (not
   scored); invites and friends-only lobbies. Both clients share one PC and
   one public IP, so this is not two-PC or real-network evidence.
+
+### Steam drop-in/out, crash recovery and save transfer pacing (2026-12-03, one PC, two games, Steam and LAN)
+
+- **Change:** the lab's transport is a run setting. `steam-dropinout`,
+  `steam-catchup`, `steam-midjoin` and `steam-coop` run the LAN scenarios
+  through the host's public Steam lobby. `lab.sh crash <name>` SIGKILLs one
+  clone's own game. `dropinout` now crashes the guest, then the host, and
+  checks that each side recovers.
+- **Steam variants:** `steam-dropinout-20261203T204848` (83 checks),
+  `steam-coop-20261203T210829` (67), `steam-catchup-20261203T211856` and
+  `steam-midjoin-20261203T212943`: all **PASS** (gameplay PASS, shutdown
+  KNOWN, the `IPC:CSteamEngin` SIGSEGV at quit). Guest saves and the base
+  copy were unchanged in every run.
+- **Guest crash:** the host noticed within the 5 s peer timeout, kept
+  playing, removed the avatar, and its lobby dropped to one member. The guest
+  restarted, its own save's Continue row was intact, and it rejoined with
+  matching story.
+- **Host crash:** the guest's host-loss timer returned it to the title and
+  then to its own save. The restarted host's story hash matched the
+  pre-crash value. It opened a new lobby and the guest hot-joined it.
+- **LAN regression:** `dropinout-20261203T214013`, **FAIL** (guest never
+  reached gameplay: "Couldn't reach the host"). Since the sandboxed second
+  Steam account (`3a91a42`), sandboxed guests live in a pasta network
+  namespace, where `127.0.0.1` is their own loopback. `lab.sh` now forwards
+  the clone's own UDP port. Sandboxed guests join, and auto-LAN guests peer,
+  through the pasta gateway `10.89.0.1`; pasta keeps the source port. Rerun
+  `dropinout-20261203T220645`: **PASS** (gameplay PASS, shutdown KNOWN),
+  including both crash recoveries.
+- **Steam send failures:** host logs held 1.5k–8k `steam: send failed
+  (result 25)` lines per run. Result 25 is `k_EResultLimitExceeded`:
+  SteamNetworkingMessages rejected unreliable messages because its send
+  queue was full, which also drops gameplay packets. The cause was the
+  guest's save pulls: 24 × 1 KB chunks per tick, re-requested every 0.5 s,
+  with no limit on outstanding requests.
+  - A fixed 96-chunk window still failed 1755 sends in
+    `steam-dropinout-20261203T222324`. They all came in the hot-join after
+    the host crash, where the guest pulled the save from gameplay while the
+    host streamed about 90 kB/s of pose to it.
+  - The window is now adaptive: it starts at 32 chunks, halves (to at least
+    8) when pulls go unanswered, and grows by one chunk per window of
+    arrivals (at most 128). Steam send failures are logged once per streak.
+  - `steam-dropinout-20261203T231416`: **PASS** (gameplay PASS, shutdown
+    KNOWN; 79 of 83 checks PASS, the rest shutdown SKIP/KNOWN). No failed
+    sends in either game's four sessions. All four 7.7 MB transfers took
+    51–53 s, about the same as before; the window settled at 63–67 chunks.
+- **Lab logs:** the plugin truncates `TheysGone.log` at startup, so
+  crash-and-recover runs had kept only each game's last session. The lab
+  now copies a game's earlier log to `<name>-run<N>.log` before restarting
+  it.
+- **Steam lobby loss:** `steam-dropinout-20261203T225129`, **FAIL**. The
+  host's desktop Steam client left its public lobby about 48 s after
+  creating it ("no longer in lobby"), then refused or failed every new
+  `CreateLobby` (`io failure` 234 and 1). Its connection log shows no
+  disconnect. The guest joined the stale lobby ID, which still listed the
+  host, and correctly gave up after 20 s with "Couldn't reach the host". The
+  next run passed with no change. Recorded as a Steam-side transient. The
+  host keeps retrying lobby creation every 30 s, but the session was lost.
+- **Observed:** drop-in/out, guest and host crash recovery, catch-up and
+  mid-join over Steam between two accounts, and save transfer without send
+  queue overflow. **Derived:** the 145 kB/s transfer rate is bounded by the
+  pull rate and round trip, not by Steam failures. **Unknown:** behavior on
+  a real network or two PCs, and the cause of the Steam lobby loss.

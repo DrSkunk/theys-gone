@@ -26,7 +26,10 @@ touching the desktop or a real install, so paired co-op tests can be scripted.
   the host's stub resolver (`127.0.0.53`) is unreachable from the namespace,
   so pasta forwards DNS to `10.89.0.1` and the sandbox sees a `resolv.conf`
   naming it. Without that the client stays logged off while games still
-  report its cached user. `lab.sh` uses `pasta` from `PATH`, else
+  report its cached user. In the namespace `127.0.0.1` is the sandbox's own
+  loopback: pasta forwards the clone's own UDP `Port` from the host, and
+  sandboxed LAN guests reach a host on the lab's loopback through the gateway
+  `10.89.0.1` (pasta keeps the source port). `lab.sh` uses `pasta` from `PATH`, else
   `$THEYS_GONE_LAB/bin/pasta` (override with `THEYS_GONE_LAB_PASTA`). The
   `passt` package can be unpacked there without root. Its display is reached
   through the X socket file in the sandbox's `/tmp`. Sign the client in once
@@ -104,7 +107,11 @@ with `debug guest ui-probe` before confirming it.
 stop leftover gamescope or sandbox helpers; `destroy` also refuses a running
 or uncheckable instance. Service names are shared across lab roots, so `stop`
 also refuses a service belonging to a different clone. A pre-existing clone
-is never removed automatically by a new scenario.
+is never removed automatically by a new scenario. `crash <name>` is the
+deliberate exception for crash tests: it SIGKILLs that clone's own
+`DaysGone.exe` and nothing else. The plugin truncates its log at startup,
+so before a scenario restarts a game it archives the earlier log as
+`<name>-run<N>.log`.
 If the native quit flow and a normal window-close request do not exit the
 game, retain the clone and do not kill the process. A closed display window
 does not prove the game exited; verify process exit and idle preflight before
@@ -214,7 +221,8 @@ idle. Quit existing games through their menus before stopping their helpers.
 | `guard-join-divergent` | A disposable game joins a fake host serving a profile and later save without a main-menu save, checks for later story progress, then leaves and recovers its own story |
 | `save-recovery` | A guest with different story progress hot-joins, leaves, and reloads its exact prior story progress |
 | `save-recovery-autolan` | An automatic LAN guest starts offline, joins a later host save, receives the host's goodbye, and recovers its own story |
-| `dropinout` | Join from the title, leave, own save again, hot rejoin; crash injection is SKIP |
+| `dropinout` | Join from the title, leave, own save again, hot rejoin. Then `lab.sh crash` kills the guest: the host must notice, keep playing and drop the avatar, and the restarted guest rejoins. Then it kills the host: the guest returns to its own save, the restarted host keeps its story and the guest rejoins |
+| `steam-dropinout`, `steam-coop`, `steam-catchup`, `steam-midjoin` | The same scenarios with the sandboxed guest joining the host's public Steam lobby instead of LAN; a restarted host opens a new lobby |
 | `coop` | Flashlights, time, weather, enemies, 100–800 m apart, a guest checkpoint reload, teleports, story |
 | `replica-rebuild` | On a disposable pair, the guest travels to the 800 m region and checkpoint-reloads; then it requests 14 ambient Marauder AI pawns while separated. The test requires at least 8 selected local Marauders, waits for partial human-NPC mesh rebuilds, and checks fresh host snapshots for 20 s. If the target replicas do not appear, it reports SKIP/INCOMPLETE rather than passing |
 | `story` | A guest joins a host further ahead, inside the host's next mission trigger; the host starts that mission |
