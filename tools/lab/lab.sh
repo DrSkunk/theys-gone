@@ -31,25 +31,32 @@ win64() { echo "$(dir_of "$1")/game/BendGame/Binaries/Win64"; }
 unit_of() { echo "theys-gone-lab-$1"; }
 running() { systemctl --user is-active --quiet "$(unit_of "$1")"; }
 
-require_game_exited() {
+# game_pids <name>: process IDs of this instance's own DaysGone.exe; never another copy's.
+game_pids() {
     local name="$1" status pids pid args expected wine_path
     expected="$(win64 "$name")/DaysGone.exe"
     wine_path="Z:${expected//\//\\}"
     if pids="$(pgrep -x DaysGone.exe)"; then
-        [ -n "$pids" ] || die "cannot check whether $name has exited (no process IDs)"
+        [ -n "$pids" ] || die "cannot check whether $name is running (no process IDs)"
         for pid in $pids; do
-            [[ "$pid" =~ ^[0-9]+$ ]] || die "cannot check whether $name has exited (invalid process ID)"
+            [[ "$pid" =~ ^[0-9]+$ ]] || die "cannot check whether $name is running (invalid process ID)"
             args="$(ps -ww -p "$pid" -o args=)" || die "cannot inspect game process $pid"
             [ -n "$args" ] || die "cannot inspect game process $pid"
             if [[ "$args" == "$expected" || "$args" == "$expected "* ||
                   "$args" == "$wine_path" || "$args" == "$wine_path "* ]]; then
-                die "$name is still running; quit the game through its menu first"
+                echo "$pid"
             fi
         done
     else
         status=$?
-        [ "$status" -eq 1 ] || die "cannot check whether $name has exited (pgrep status $status)"
+        [ "$status" -eq 1 ] || die "cannot check whether $name is running (pgrep status $status)"
     fi
+}
+
+require_game_exited() {
+    local name="$1" pids
+    pids="$(game_pids "$name")" || exit 1
+    [ -z "$pids" ] || die "$name is still running; quit the game through its menu first"
 }
 
 service_state() {
@@ -332,6 +339,21 @@ cmd_stop() {
     echo "$name is not running"
 }
 
+# crash <name>: SIGKILL the instance's own game to test an abrupt drop-out; its lab service stays up.
+cmd_crash() {
+    local name="${1:?instance name}" pids
+    pids="$(game_pids "$name")" || exit 1
+    [ -n "$pids" ] || die "$name is not running"
+    # shellcheck disable=SC2086
+    kill -KILL $pids || die "cannot kill $name's game"
+    for _ in $(seq 1 30); do
+        pids="$(game_pids "$name")" || exit 1
+        [ -z "$pids" ] && { echo "killed $name's game"; return; }
+        sleep 1
+    done
+    die "$name's game did not exit after SIGKILL"
+}
+
 # key <name> <xdotool key names...>, sent to the instance's own X display only.
 cmd_key() {
     local name="${1:?instance name}" display
@@ -467,6 +489,7 @@ lab.sh - headless Days Gone instances (lab: $LAB, base: $BASE)
   debug <name> <command> [...]   tools/debug_control.py against the instance
   log <name> [tail args]         show TheysGone.log
   stop <name>                    stop lab helpers only after the game has exited; never kills the game
+  crash <name>                   SIGKILL the instance's own game to simulate a crash
   destroy <name> | list
   steam-login <dir>              one-time: sign a sandboxed Steam client in to another account
 EOF
@@ -475,7 +498,7 @@ EOF
 command="${1:-help}"
 shift || true
 case "$command" in
-    create|destroy|config|deploy|start|stop|key|hold|shot|debug|log|enter|list|help) "cmd_$command" "$@" ;;
+    create|destroy|config|deploy|start|stop|crash|key|hold|shot|debug|log|enter|list|help) "cmd_$command" "$@" ;;
     steam-login) cmd_steam_login "$@" ;;
     *) die "unknown command $command (lab.sh help)" ;;
 esac

@@ -322,6 +322,8 @@ class Lab:
         self.guarded: dict[str, dict[str, str]] = {}  # instance -> hashes of saves it must never write
         self.save_history: list[dict] = []
         self.base_hashes: dict[str, str] = {}
+        self.transport = "lan"  # "steam" runs the session through the host's public Steam lobby
+        self.lobby = 0
 
     def sh(self, *args: str, timeout: float = 1200, check: bool = True) -> subprocess.CompletedProcess:
         started = time.monotonic()
@@ -686,6 +688,9 @@ def check_recovered_story(lab: Lab, checks: Checks, guest: str, original: tuple[
 
 
 def start_host(lab: Lab, checks: Checks, name: str = "host", save: Path | None = None) -> bool:
+    if lab.transport == "steam":
+        lab.lobby = start_steam_host(lab, checks, name, save)
+        return lab.lobby != 0
     lab.create(name, Transport="udp", PeerHost="", Port=str(HOST_PORT), PeerPort=str(HOST_PORT), PlayerName="Host")
     if save:
         lab.use_save(name, save)
@@ -714,8 +719,14 @@ def start_guest_from_title(lab: Lab, checks: Checks, name: str = "guest", port: 
         print(f"INFO could not archive {name}'s title before joining", flush=True)
     if inspect_coop_menu and not inspect_normal_coop_menu(lab, checks, name):
         return False
-    ok, detail = join() if join else lab.debug(name, "join-lan", f"127.0.0.1:{HOST_PORT}")
+    ok, detail = join() if join else join_host(lab, name)
     return checks.check(f"{name} starts a join from the title", ok, detail)
+
+
+def join_host(lab: Lab, name: str) -> tuple[bool, str]:
+    if lab.transport == "steam":
+        return retry_debug(lab, name, "join-steam", str(lab.lobby))
+    return lab.debug(name, "join-lan", f"127.0.0.1:{HOST_PORT}")
 
 
 FAULT_LINE = re.compile(r"fault: exception [^\n]*")
@@ -826,6 +837,8 @@ def check_joined(lab: Lab, checks: Checks, host: str, guest: str, label: str, st
                      story_host["valid"] and story_guest["valid"] and story_host["hash"] == story_guest["hash"],
                      f"host {story_host['hash']:08x}/{story_host['completed']} guest "
                      f"{story_guest['hash']:08x}/{story_guest['completed']}")
+    if lab.transport == "steam":
+        check_steam_link(lab, checks, lab.lobby, label, host, guest)
     lab.shot(host, label)
     lab.shot(guest, label)
     return True
@@ -984,27 +997,30 @@ def retry_debug(lab: Lab, name: str, command: str, arg: str = "", attempts: int 
     return ok, text
 
 
-def start_steam_host(lab: Lab, checks: Checks) -> int:
+def start_steam_host(lab: Lab, checks: Checks, name: str = "host", save: Path | None = None) -> int:
     """The host plays under the desktop Steam account and opens a public lobby; returns its ID or 0."""
-    lab.create("host", Transport="menu", PeerHost="", Discovery="0", Port=str(HOST_PORT), PlayerName="Host")
-    lab.sh("start", "host")
-    entered = lab.sh("enter", "host", "600", check=False)
-    if not checks.check("host reaches gameplay", entered.returncode == 0, entered.stdout.strip()[-200:]):
+    lab.create(name, Transport="menu", PeerHost="", Discovery="0", Port=str(HOST_PORT), PlayerName="Host")
+    if save:
+        lab.use_save(name, save)
+    lab.sh("start", name)
+    entered = lab.sh("enter", name, "600", check=False)
+    if not checks.check(f"{name} reaches gameplay", entered.returncode == 0, entered.stdout.strip()[-200:]):
         return 0
-    ready = lab.wait_for("host", lambda s: steam_state(s).get("available") is True, timeout=60, interval=3)
-    if not checks.check("host has Steam", ready is not None, str(steam_state(ready or lab.snapshot("host") or {}))):
+    ready = lab.wait_for(name, lambda s: steam_state(s).get("available") is True, timeout=60, interval=3)
+    if not checks.check(f"{name} has Steam", ready is not None, str(steam_state(ready or lab.snapshot(name) or {}))):
         return 0
-    ok, text = retry_debug(lab, "host", "host-steam", "public")
-    if not checks.check("host opens a public Steam lobby", ok, text):
+    ok, text = retry_debug(lab, name, "host-steam", "public")
+    if not checks.check(f"{name} opens a public Steam lobby", ok, text):
         return 0
-    hosted = lab.wait_for("host", hosts_public_lobby, timeout=60, interval=3)
-    checks.check("host owns the public lobby", hosted is not None,
-                 str(steam_state(hosted or lab.snapshot("host") or {})))
+    hosted = lab.wait_for(name, hosts_public_lobby, timeout=60, interval=3)
+    checks.check(f"{name} owns the public lobby", hosted is not None,
+                 str(steam_state(hosted or lab.snapshot(name) or {})))
     return steam_lobby(hosted) if hosted else 0
 
 
-def check_steam_link(lab: Lab, checks: Checks, lobby: int, label: str) -> None:
-    host, guest = lab.snapshot("host") or {}, lab.snapshot("guest") or {}
+def check_steam_link(lab: Lab, checks: Checks, lobby: int, label: str,
+                     host_name: str = "host", guest_name: str = "guest") -> None:
+    host, guest = lab.snapshot(host_name) or {}, lab.snapshot(guest_name) or {}
     hs, gs = steam_state(host), steam_state(guest)
     checks.check(f"{label}: both games use the Steam session", host.get("kind") == "steam" and
                  guest.get("kind") == "steam", f"host {host.get('kind')}, guest {guest.get('kind')}")
@@ -1018,14 +1034,12 @@ def check_steam_link(lab: Lab, checks: Checks, lobby: int, label: str) -> None:
 
 def scenario_steam_pair(lab: Lab, checks: Checks) -> None:
     """Two Steam accounts: the guest joins the host's public lobby by ID, plays, leaves and rejoins over Steam."""
-    lobby = start_steam_host(lab, checks)
-    if not lobby:
+    lab.transport = "steam"
+    if not start_host(lab, checks) or not start_guest(lab, checks):
         return
-    if not start_guest(lab, checks, join=lambda: retry_debug(lab, "guest", "join-steam", str(lobby))):
-        return
+    lobby = lab.lobby
     if not check_joined(lab, checks, "host", "guest", "steam join"):
         return
-    check_steam_link(lab, checks, lobby, "steam join")
     check_flashlight(lab, checks, "host", "guest")
     check_flashlight(lab, checks, "guest", "host")
     check_world_and_enemies(lab, checks)
@@ -1036,10 +1050,9 @@ def scenario_steam_pair(lab: Lab, checks: Checks) -> None:
                  steam_lobby(host) == lobby, str(steam_state(host)))
     lab.settle_saves("guest")
     lab.guard_saves("guest")
-    ok, text = retry_debug(lab, "guest", "join-steam", str(lobby))
+    ok, text = join_host(lab, "guest")
     checks.check("guest hot-joins the Steam lobby again from its own world", ok, text)
     if check_joined(lab, checks, "host", "guest", "steam rejoin"):
-        check_steam_link(lab, checks, lobby, "steam rejoin")
         check_story_matches(lab, checks, "after the Steam rejoin")
 
 
@@ -1600,8 +1613,59 @@ def leave_to_own_save(lab: Lab, checks: Checks, guest: str = "guest") -> dict:
     return own
 
 
+def wait_exit_report(name: str, timeout: float = 60) -> tuple[int | None, str]:
+    deadline = time.monotonic() + timeout
+    while True:
+        code, evidence = game_exit_report(name, 0)
+        if code is not None or time.monotonic() >= deadline:
+            return code, evidence
+        time.sleep(2)
+
+
+def crash_and_recover(lab: Lab, checks: Checks, guest: str = "guest") -> None:
+    """Kills the joined guest's game outright, then restarts it to its own save and rejoins."""
+    killed = lab.sh("crash", guest, check=False)
+    if not checks.check("the lab kills the joined guest's game", killed.returncode == 0,
+                        (killed.stdout + killed.stderr).strip()[-200:]):
+        return
+    gone = lab.wait_for("host", lambda s: s.get("connected") is False, timeout=15, interval=1)
+    checks.check("host notices a crashed guest within 15 s", gone is not None)
+    checks.check("host keeps playing after the guest crashes",
+                 bool(gone and gone.get("pawn") is True and gone.get("health", 0) > 0))
+    time.sleep(3)
+    host = lab.snapshot("host") or {}
+    checks.check("host removes the crashed guest's avatar", host.get("avatar", {}).get("live") is False)
+    if lab.transport == "steam":
+        alone = lab.wait_for("host", lambda s: steam_state(s).get("members") == 1 and hosts_public_lobby(s),
+                             timeout=120, interval=5)
+        checks.check("host's public lobby drops the crashed guest", alone is not None,
+                     str(steam_state(alone or lab.snapshot("host") or {})))
+    code, evidence = wait_exit_report(guest)
+    print(f"INFO crashed {guest}: {evidence}", flush=True)
+    stopped = lab.sh("stop", guest, check=False)
+    if not checks.check("crashed guest's lab service stops", stopped.returncode == 0,
+                        (stopped.stdout + stopped.stderr).strip()[-200:]):
+        return
+    if not lab.check_saves(checks, guest, "guest's own saves untouched by the crash"):
+        return
+    lab.sh("start", guest, "--steam-home", str(SECOND_STEAM))
+    title, detail = lab.reveal_title(guest, timeout=300)
+    if not checks.check("crashed guest restarts to its own title", bool(
+            title and without_partner(title) and title.get("guest") is not True), detail):
+        return
+    row = lab.title_row_position(guest, "CONTINUE")
+    checks.check("crashed guest's own save has a verified Continue row", row is not None and row[1] == 0)
+    lab.settle_saves(guest)
+    lab.guard_saves(guest)
+    ok, text = join_host(lab, guest)
+    checks.check("crashed guest joins again from the title", ok, text)
+    entered, failure = wait_for_join(lab, guest, timeout=900)
+    if checks.check("crashed guest reaches gameplay again", entered is not None, failure):
+        check_joined(lab, checks, "host", guest, "after crash")
+
+
 def scenario_dropinout(lab: Lab, checks: Checks) -> None:
-    """Join, leave cleanly, rejoin from the guest's own world, then drop out abruptly."""
+    """Join, leave cleanly, rejoin from the guest's own world, then crash the guest, restart it and rejoin."""
     if not start_host(lab, checks) or not start_guest(lab, checks):
         return
     if not check_joined(lab, checks, "host", "guest", "join"):
@@ -1610,12 +1674,11 @@ def scenario_dropinout(lab: Lab, checks: Checks) -> None:
         return
     lab.settle_saves("guest")  # its own play autosaves just after loading
     lab.guard_saves("guest")  # its own play above wrote them; the second session must not
-    ok, text = lab.debug("guest", "join-lan", f"127.0.0.1:{HOST_PORT}")
+    ok, text = join_host(lab, "guest")
     checks.check("guest hot-joins again from its own world", ok, text)
     if not check_joined(lab, checks, "host", "guest", "rejoin"):
         return
-    checks.skip("host notices a crashed guest", "the lab cannot safely inject a game crash")
-    checks.skip("host keeps playing after the guest crashes", "the lab cannot safely inject a game crash")
+    crash_and_recover(lab, checks)
 
 
 def scenario_save_recovery(lab: Lab, checks: Checks) -> None:
@@ -2799,6 +2862,17 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "travel": scenario_travel,
     "sleep": scenario_sleep,
 }
+
+
+def over_steam(scenario: Callable[[Lab, Checks], None]) -> Callable[[Lab, Checks], None]:
+    def run_over_steam(lab: Lab, checks: Checks) -> None:
+        lab.transport = "steam"
+        scenario(lab, checks)
+    run_over_steam.__doc__ = f"Over Steam between two accounts: {(scenario.__doc__ or '').strip()}"
+    return run_over_steam
+
+
+SCENARIOS.update({f"steam-{key}": over_steam(SCENARIOS[key]) for key in ("dropinout", "catchup", "midjoin", "coop")})
 
 
 def run(name: str, asi: Path, archive: Path) -> int:

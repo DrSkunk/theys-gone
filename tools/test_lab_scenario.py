@@ -255,6 +255,22 @@ class SteamPairTests(unittest.TestCase):
         self.assertFalse(scenario.retry_debug(lab, "guest", "join-steam", "x")[0])
         self.assertEqual(lab.debug.call_count, 1)
 
+    def test_joins_follow_the_lab_transport(self):
+        lab = mock.Mock(transport="lan", lobby=0)
+        lab.debug.return_value = (True, "ok")
+        scenario.join_host(lab, "guest")
+        lab.debug.assert_called_with("guest", "join-lan", f"127.0.0.1:{scenario.HOST_PORT}")
+        lab.transport, lab.lobby = "steam", 109775241058543776
+        scenario.join_host(lab, "guest")
+        lab.debug.assert_called_with("guest", "join-steam", "109775241058543776")
+
+    def test_steam_variants_switch_the_transport_before_running(self):
+        seen = []
+        variant = scenario.over_steam(lambda lab, checks: seen.append(lab.transport))
+        variant(mock.Mock(transport="lan"), None)
+        self.assertEqual(seen, ["steam"])
+        self.assertIn("steam-coop", scenario.SCENARIOS)
+
 
 class NativeReadinessTests(unittest.TestCase):
     def test_requires_distinct_initialized_users_not_only_client_startup(self):
