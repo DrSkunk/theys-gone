@@ -85,6 +85,7 @@ private:
     std::deque<std::vector<char>> inbox_;
     uint16_t lastForeignVersion_ = 0;
     uint32_t lastSendResult_ = 1;
+    uint32_t failedSends_ = 0;
     uint64_t lastRejected_ = 0;
 
     bool Resolve(std::string& diag);

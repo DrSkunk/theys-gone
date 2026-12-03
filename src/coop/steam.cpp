@@ -705,7 +705,12 @@ void SteamPeer::SendRaw(const void* data, int size) {
         result = VCall<bool>(api.networking, slot::kSendP2PPacket, partner_, data, static_cast<uint32_t>(size),
                              kP2PSendUnreliable, 0) ? kResultOK : 2;
     }
-    if (result != kResultOK && result != lastSendResult_) Log("steam: send failed (result %u)", result);
+    if (result != kResultOK) {
+        if (!failedSends_++ || result != lastSendResult_) Log("steam: send failed (result %u)", result);
+    } else if (failedSends_) {
+        Log("steam: sending again after %u failed sends", failedSends_);
+        failedSends_ = 0;
+    }
     lastSendResult_ = result;
 }
 

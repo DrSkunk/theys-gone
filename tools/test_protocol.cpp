@@ -1100,6 +1100,20 @@ void TestSaveSync() {
     assert(receiver.Complete() && receiver.Verified() && receiver.Bundle() == bundle);
     assert(receiver.NextPull(now, 4).empty());
     assert(receiver.Offer(9, static_cast<uint32_t>(bundle.size()), digest.data()) && receiver.Complete());
+    {
+        std::vector<uint8_t> large(kChunkBytes * (kPullWindow + 50), 7);
+        auto sha = coop::Sha256::Of(large.data(), large.size());
+        Receiver windowed;
+        assert(windowed.Offer(4, static_cast<uint32_t>(large.size()), sha.data()));
+        size_t requested = 0;
+        for (int tick = 0; tick < 10; ++tick) requested += windowed.NextPull(0, 24).size();
+        assert(requested == kPullWindow); // nothing arrives: the window stays full until the retry window passes
+        auto more = windowed.NextPull(0, 24);
+        assert(more.empty());
+        assert(windowed.Chunk(4, 0, large.data(), kChunkBytes));
+        assert(windowed.NextPull(0, 24).size() == 1); // each arrival frees one slot
+        assert(windowed.NextPull(kPullRetrySeconds, 200).size() == kPullWindow); // unanswered pulls are retried
+    }
     Receiver wrong;
     assert(wrong.Offer(3, static_cast<uint32_t>(bundle.size()), digest.data()));
     assert(!wrong.Chunk(4, 0, bundle.data(), kChunkBytes));

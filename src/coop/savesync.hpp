@@ -21,6 +21,9 @@ constexpr size_t kNameBytes = 32;
 constexpr uint32_t kMaxBundleBytes = 64u << 20;
 constexpr size_t kMaxPull = 128;
 constexpr double kPullRetrySeconds = 0.5;
+// Chunks requested and not yet received or retried. Steam queues a fast sender's messages and then rejects
+// them (LimitExceeded); 96 KB drains well inside the retry window at Steam's default 256 KB/s send rate.
+constexpr size_t kPullWindow = 96;
 
 enum Type : uint8_t { kRequest = 1, kOffer = 2, kPull = 3, kChunk = 4 };
 
@@ -222,7 +225,10 @@ public:
     // Missing chunks that were not requested within the retry window, in order, starting at a rolling cursor.
     std::vector<uint32_t> NextPull(double now, size_t max) {
         std::vector<uint32_t> out;
-        size_t chunks = have_.size();
+        size_t chunks = have_.size(), pending = 0;
+        for (size_t index = 0; index < chunks; ++index)
+            if (!have_[index] && now - requested_[index] < kPullRetrySeconds) ++pending;
+        max = std::min(max, pending < kPullWindow ? kPullWindow - pending : 0);
         for (size_t step = 0; step < chunks && out.size() < max; ++step) {
             size_t index = (cursor_ + step) % chunks;
             if (have_[index] || now - requested_[index] < kPullRetrySeconds) continue;
