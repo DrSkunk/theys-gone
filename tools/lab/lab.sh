@@ -19,6 +19,7 @@ APP_ID=1259420
 WIDTH="${THEYS_GONE_LAB_WIDTH:-1280}"
 HEIGHT="${THEYS_GONE_LAB_HEIGHT:-720}"
 STEAM_WAIT="${THEYS_GONE_LAB_STEAM_WAIT:-60}"
+PASTA="${THEYS_GONE_LAB_PASTA:-$(command -v pasta || echo "$LAB/bin/pasta")}"
 here="$(cd "$(dirname "$0")" && pwd)"
 
 die() { echo "lab: $*" >&2; exit 1; }
@@ -65,8 +66,18 @@ service_state() {
 gamescope_socket() {
     sed -n "s/.*Running compositor on wayland display '\([^']*\)'.*/\1/p" "$(dir_of "$1")/gamescope.log" | tail -1
 }
+# A sandboxed instance has its own network namespace, which hides Xwayland's abstract socket, so its
+# display is reached through the socket file in the sandbox's /tmp.
 x_display() {
-    sed -n 's/.*Starting Xwayland on \(:[0-9]*\).*/\1/p' "$(dir_of "$1")/gamescope.log" | tail -1
+    local dir number
+    dir="$(dir_of "$1")"
+    number="$(sed -n 's/.*Starting Xwayland on :\([0-9]*\).*/\1/p' "$dir/gamescope.log" | tail -1)"
+    [ -n "$number" ] || return 0
+    if [ -S "$dir/tmp/.X11-unix/X$number" ]; then
+        echo "unix:$dir/tmp/.X11-unix/X$number"
+    else
+        echo ":$number"
+    fi
 }
 
 # SteamID64 of the account a Steam client signs in with next: MostRecent, else AutoLogin, else the newest
@@ -110,6 +121,32 @@ seed_saves() {
         cp -a --reflink=auto "$source/SaveGames" "$saved/SaveGames"
         echo "copied saves from $(basename "$source") for a game without a Steam user"
     fi
+}
+
+# SteamStub stops the game with "Application load error 6:0000065432" unless the Steam client that
+# launches it lists the game as installed, so a sandboxed client gets its own reflink copy of the base
+# game, the desktop's app manifest and a library entry. Nothing is written to the desktop's library.
+register_game() {
+    local steam="$1/.local/share/Steam" manifest="$STEAM_ROOT/steamapps/appmanifest_$APP_ID.acf" installdir
+    [ -f "$steam/steamapps/appmanifest_$APP_ID.acf" ] && return 0
+    [ -f "$manifest" ] || die "no Days Gone app manifest at $manifest"
+    [ -f "$steam/steamapps/libraryfolders.vdf" ] || die "$1's Steam client has no library yet (run lab.sh steam-login $1)"
+    installdir="$(sed -n 's/^[[:space:]]*"installdir"[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest")"
+    [ -n "$installdir" ] || die "no installdir in $manifest"
+    mkdir -p "$steam/steamapps/common"
+    [ -e "$steam/steamapps/common/$installdir" ] || cp -a --reflink=always "$BASE/game" "$steam/steamapps/common/$installdir"
+    grep -v '"LastOwner"' "$manifest" > "$steam/steamapps/appmanifest_$APP_ID.acf"
+    python3 - "$steam/steamapps/libraryfolders.vdf" "$APP_ID" <<'EOF'
+import re, sys
+path, app = sys.argv[1], sys.argv[2]
+text = open(path, encoding="utf-8").read()
+if f'"{app}"' not in text:
+    text, count = re.subn(r'("apps"\s*\{)', rf'\1\n\t\t\t"{app}"\t\t"0"', text, count=1)
+    if not count:
+        sys.exit(f"no apps block in {path}")
+    open(path, "w", encoding="utf-8").write(text)
+EOF
+    echo "registered Days Gone with the Steam client in $1"
 }
 
 cmd_create() {
@@ -205,6 +242,7 @@ cmd_start() {
     [[ "$state" == inactive || "$state" == failed ]] || die "$name's lab service is already running"
     [ -z "$supervisor" ] || [ -f "$supervisor" ] || die "no exit supervisor at $supervisor"
     if [ -n "$steam_home" ]; then
+        register_game "$steam_home"
         seed_saves "$dir" "$(steam_account "$steam_home/.local/share/Steam")"
     else
         seed_saves "$dir" "$(steam_account "$STEAM_ROOT")"
@@ -227,6 +265,7 @@ cmd_start() {
     local scope=(gamescope --backend headless -w "$WIDTH" -h "$HEIGHT" -W "$WIDTH" -H "$HEIGHT" --)
     if [ -z "$steam_home" ]; then
         # Uses the desktop's own Steam client and account.
+        rm -rf "$dir/tmp"
         inner=("${launch[@]}" STEAM_COMPAT_CLIENT_INSTALL_PATH="$STEAM_ROOT" "${game[@]}")
         systemd-run --user --unit="$(unit_of "$name")" --collect --working-directory="$(win64 "$name")" \
             -p StandardOutput="truncate:$dir/gamescope.log" -p StandardError="append:$dir/gamescope.log" \
@@ -234,14 +273,21 @@ cmd_start() {
     else
         need bwrap
         [ -x "$steam_home/.local/share/Steam/steam.sh" ] || die "no Steam client in $steam_home (run lab.sh steam-login $steam_home)"
+        [ -x "$PASTA" ] || die "pasta (from passt) is required for --steam-home; install passt or put pasta in $LAB/bin"
         # One sandbox holds this instance's Steam client and game: a private /tmp, /dev/shm and SysV IPC
-        # keep Steam's single-instance and client IPC apart from the desktop's. bwrap's user namespace
-        # shows the host's root-owned /tmp/.X11-unix as foreign, which gamescope rejects, so the sandbox
-        # gets its own; Xwayland's abstract socket keeps the display reachable from outside.
+        # keep Steam's single-instance lock apart from the desktop's. Games reach their Steam client over
+        # TCP 127.0.0.1:57343, which only the first client to start can bind, so pasta gives the sandbox
+        # its own network namespace with internet access and no port mirroring to the host. pasta runs
+        # it as root in a user namespace, which Steam refuses, so bwrap maps the real user back. bwrap's
+        # user namespace shows the host's root-owned /tmp/.X11-unix as foreign, which gamescope
+        # rejects, so the sandbox gets its own; x_display reaches it through the socket file.
         rm -rf "$dir/tmp"
         mkdir -p "$dir/tmp/.X11-unix"
         chmod 1777 "$dir/tmp" "$dir/tmp/.X11-unix"
-        local sandbox=(bwrap --dev-bind / / --bind "$dir/tmp" /tmp --tmpfs /dev/shm
+        local sandbox=("$PASTA" --foreground --quiet --config-net --address 10.89.0.2 --netmask 24
+                       --gateway 10.89.0.1 -t none -u none -T none -U none --
+                       bwrap --unshare-user --uid "$(id -u)" --gid "$(id -g)"
+                       --dev-bind / / --bind "$dir/tmp" /tmp --tmpfs /dev/shm
                        --unshare-ipc --die-with-parent --setenv HOME "$steam_home")
         local script
         script="$(printf '%q ' "$steam_home/.local/share/Steam/steam.sh" -silent -nofriendsui -no-browser) >\"\$LAB_DIR/steam.log\" 2>&1 & sleep $STEAM_WAIT; exec $(printf '%q ' "${launch[@]}" STEAM_COMPAT_CLIENT_INSTALL_PATH="$steam_home/.local/share/Steam" "${game[@]}")"

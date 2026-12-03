@@ -16,14 +16,21 @@ touching the desktop or a real install, so paired co-op tests can be scripted.
   `xdotool` keys to it only) and gamescope socket (`shot` takes a screenshot
   with `gamescopectl`).
 - **Second Steam client.** With `--steam-home DIR`, the instance and a
-  second Steam client run together in a bubblewrap sandbox with a private
-  `/tmp`, `/dev/shm` and IPC namespace, so that client and the desktop's run
-  side by side. Sign that client in once with `steam-login DIR`; the window
-  opens on the desktop. Without `--steam-home` an instance uses the desktop's
-  Steam client. A second game can hang before Steam registers it. The existing
-  LAN lab has used the same account in both clients: the guest reached gameplay
-  but reported no Steam user. Testing a Steam guest requires a separate
-  authenticated account.
+  second Steam client run together in a sandbox, so that client and the
+  desktop's run side by side on different accounts. bubblewrap gives it a
+  private `/tmp`, `/dev/shm` and IPC namespace. `pasta` (from `passt`) gives
+  it its own network namespace with internet access. Games find their Steam
+  client on TCP `127.0.0.1:57343`, which only the first client to start can
+  bind. In a shared network namespace a sandboxed game therefore signs in as
+  the desktop's account. `lab.sh` uses `pasta` from `PATH`, else
+  `$THEYS_GONE_LAB/bin/pasta` (override with `THEYS_GONE_LAB_PASTA`). The
+  `passt` package can be unpacked there without root. Its display is reached
+  through the X socket file in the sandbox's `/tmp`. Sign the client in once
+  with `steam-login DIR`; the window opens on the desktop. The first sandboxed
+  `start` gives that client a reflink copy of the base game, the desktop's
+  app manifest and a library entry. Without them SteamStub stops the game
+  with "Application load error 6:0000065432". Without `--steam-home` an
+  instance uses the desktop's Steam client.
 
 ## Creating the base copy
 
@@ -101,6 +108,10 @@ starting another scenario.
 If cleanup sees the native `LOAD FAILED` dialog, it sends no confirmation
 and retains the running clone. The game can stack repeated failure dialogs, so
 inspect the clone before starting another test.
+At the title, cleanup advances the `FIGHT OR FLIGHT` Continue prompt only
+after OCR identifies that exact prompt and the snapshot confirms loading and
+the black-screen state have ended; it sends the key once before rechecking the
+title splash.
 
 ## Scenarios
 
@@ -234,9 +245,10 @@ logs faults as `fault: exception ... at <module>+<offset>` (see
 - Lab runs are one-PC paired tests, not two-PC tests. Record each run in the
   [research log](../../docs/REPLICATION-RESEARCH.md) and status changes in
   the [co-op roadmap](../../docs/COOP-ROADMAP.md).
-- In the same-account LAN lab the sandboxed guest reported no Steam user.
-  Steam transport through a separately authenticated sandboxed client remains
-  unverified; paired lab sessions use `Transport=udp`.
+- The desktop and sandboxed clients must be signed in to different accounts.
+  `native-readiness-20261203T185816` verified distinct initialized Steam
+  users on one PC. Steam transport between the two sandboxed accounts is not
+  yet tested; paired lab sessions use `Transport=udp`.
 - The splash needs a key press per instance; `enter` uses Down rather than
   confirming a menu row, and stops if Continue or a fresh gameplay status
   cannot be verified.
@@ -251,5 +263,5 @@ logs faults as `fault: exception ... at <module>+<offset>` (see
   for the account that will run the instance, read from that client's
   `loginusers.vdf`.
 - An authenticated Steam guest needs a different account in the sandboxed
-  client; check after a reboot, since the desktop client may auto-login to
-  the other one.
+  client than in the desktop client; check after a reboot, since the desktop
+  client may auto-login to the other one.

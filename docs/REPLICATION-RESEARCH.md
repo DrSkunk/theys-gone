@@ -28,7 +28,8 @@ Sections are not in chronological order. Index by date:
 | 2026-11-06 | Join block, no-INI v12 join and native PLAYER SETTINGS; Title-menu settings, F9 boarding and the leave notice; Two-PC Steam session without an INI |
 | 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review; Native crowd manager spawn placement; Grounded crowd placement; Title sandbox diagnostics; Title sandbox failure regression; Crowd matrix getter trace; Hot-join adoption failure |
 | 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up; Horde POI actor and shutdown follow-up; Windows exit-code diagnostics and native teardown; Horde revalidation after Windows exit diagnostics; Supervised broad co-op revalidation |
-| 2026-12-01 | Split gameplay/shutdown verdicts; Startup-hang recovery; Broad co-op regression; Targeted human-NPC replica rebuild regression; Native listener readiness and teardown; Native host listener without streaming-RPC drops; Mid-mission LAN join regression; Guest fault after story catch-up; Companion-suppression control; Complete companion mesh control; Matched native-listener filter controls |
+| 2026-12-01 | Split gameplay/shutdown verdicts; Startup-hang recovery; Broad co-op regression; Targeted human-NPC replica rebuild regression; Native listener readiness and teardown; Native host listener without streaming-RPC drops; Mid-mission LAN join regression; Guest fault after story catch-up; Companion-suppression control; Complete companion mesh control; Matched native-listener filter controls; Complete companion mesh catch-up rerun; Broad co-op feature check and cleanup timeout; Drop-in/out and own-save rejoin; Story save ownership and mission isolation; Joining during PBC2 |
+| 2026-12-03 | Distinct Steam users in the one-PC lab |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -6788,3 +6789,230 @@ separate-PC behavior.
   `~/TheysGone-lab/archive/`; the failed run also retains
   `host-after-window-close.log`, its supervisor report and
   `post-idle-base-check.txt`.
+
+### Complete companion mesh catch-up rerun (2026-12-01, one PC, two games)
+
+- **Run:** `catchup-20261201T173759`, **PASS** (675 s; gameplay PASS,
+  shutdown KNOWN), using the session-only complete-mesh diagnostic ASI
+  SHA-256
+  `dc991922485c555ddabdbb1795e24b0b77a16a3cffbe23bba4d72544079e9c07`.
+  The guest joined the host's save, matched story progress at 70 completed
+  jobs, caught up to 71 after the host's job, and was 0.9 m from the host.
+  Both avatars remained visible through the PBC2-to-PBC3 transition.
+- **Diagnostic evidence:** guest log recorded
+  `diagnostic: waiting for companion 6 (4 meshes)` at 17:46:10.544 and
+  built replica 6 with 486 bones and 3 parts at 17:46:13.742. This wait
+  and build occurred as PBC2 was starting, before the guest observed PBC3
+  at 17:46:51.111. During PBC3, replica 8 was also logged with 486 bones
+  and 3 parts. No partial Skizzo build or gameplay exception appeared in
+  the guest log. These logs establish UObject-level construction only,
+  not GPU resource readiness or final rendering.
+- **Control verdict:** the main catch-up scenario passed, but
+  `score-complete-companion.py` returns **INCOMPLETE** because its specific
+  requirement is a deferred build after the guest observes PBC3; this run's
+  only deferred build preceded that marker. Do not count this as another
+  completed PBC3 control or as evidence that the intermittent fault is
+  fixed.
+- **Save and shutdown evidence:** guest-owned saves and the isolated base
+  copy were unchanged. Both games quit through their native menus; both
+  recorded the known `IPC:CSteamEngin` SIGSEGV despite Windows exit code 0,
+  so both clones were retained. Lab status was inactive after the run.
+- **Archive:** `~/TheysGone-lab/archive/catchup-20261201T173759/`.
+
+### Broad co-op feature check and cleanup timeout (2026-12-01, one PC, two games)
+
+- **Run:** `coop-20261201T175419`, **FAIL** (gameplay FAIL, shutdown
+  KNOWN), using the normal packaged ASI SHA-256
+  `e3938dcc45ea4f380974c995c1d0fad86023a30b1f92e02dd72c352d95dd79b3`.
+  The run recorded 55 PASS checks before cleanup. Both players' flashlight
+  on/off states, host time (18.80) and weather (1) reached the partner.
+  Eight host enemy sources produced eight guest replicas; five targeted the
+  guest's stand-in, but no enemy hit was recorded. Both stayed connected at
+  101, 400 and 800 m. The guest's checkpoint reload, regroup at 2 m and
+  final story-signature match also passed.
+- **Failure and manual recovery:** the host returned to a `FIGHT OR FLIGHT`
+  loading tip during the scripted return-to-title step. The runner timed out
+  before the host reached the title and recorded two cleanup FAILs; this is
+  the run's gameplay FAIL, not a failed co-op feature check. After the run,
+  pressing the displayed Continue key advanced through the title splash; the
+  host then quit through the native menu. Its log recorded `process: exiting`
+  and the supervisor later reported Windows exit code 0. Keep the original
+  runner verdict unchanged; this post-run recovery is not a clean-shutdown
+  reclassification. The guest had the known `IPC:CSteamEngin` SIGSEGV.
+- **Save and clone evidence:** the runner passed the guest-owned-save check
+  but skipped its base-copy check because host cleanup was unverified.
+  Independently comparing the 26 base-copy files against the run baseline
+  found zero changes. Both clones were retained; after manual quit, preflight
+  was IDLE. The title-loading prompt needs explicit cleanup handling before
+  this scenario can be relied on for an unattended final verdict.
+- **Archive:** `~/TheysGone-lab/archive/coop-20261201T175419/`;
+  retained clones:
+  `~/TheysGone-lab/archive/retained-coop-{host,guest}-20261201T175419/`.
+
+### Drop-in/out and own-save rejoin (2026-12-01, one PC, two games)
+
+- **Run:** `dropinout-20261201T181550`, **INCOMPLETE** (gameplay
+  INCOMPLETE, shutdown KNOWN), using the normal packaged ASI above. The
+  guest joined from its title, left while the host kept playing, and the
+  host removed its avatar. The guest returned to its own save, then
+  hot-joined again from gameplay; the host and guest saw each other and
+  story progress matched after rejoin. All 29 executed checks passed.
+- **Limit and safety:** the two deliberate guest-crash checks were SKIP
+  because the lab does not safely inject a game crash; they are not passes.
+  The guest's own saves and isolated base copy were unchanged. Both games
+  recorded the known `IPC:CSteamEngin` SIGSEGV and both clones were retained.
+  Preflight was IDLE afterward.
+- **Archive:** `~/TheysGone-lab/archive/dropinout-20261201T181550/`;
+  retained clones:
+  `~/TheysGone-lab/archive/retained-dropinout-{host,guest}-20261201T181550/`.
+
+### Story save ownership and mission isolation (2026-12-01, one PC, two games)
+
+- **Run:** `story-20261201T182922`, **PASS** (gameplay PASS, shutdown
+  KNOWN), using the normal packaged ASI. The guest joined the host's later
+  save at 70 completed jobs from its earlier story, started within 1.8 m,
+  and did not start a copy of the host's PBC2 mission. The guest saw the
+  host's mission, left, and returned to its own earlier story progress.
+- **Save and shutdown evidence:** guest-owned saves and the isolated base
+  copy were unchanged. Both games quit through their native menus; both
+  recorded the known `IPC:CSteamEngin` SIGSEGV despite Windows exit code 0.
+  Both clones were retained and preflight was IDLE.
+- **Archive:** `~/TheysGone-lab/archive/story-20261201T182922/`;
+  retained clones:
+  `~/TheysGone-lab/archive/retained-story-{host,guest}-20261201T182922/`.
+
+### Joining during PBC2 (2026-12-01, one PC, two games)
+
+- **Run:** `midjoin-20261201T184153`, **PASS** (gameplay PASS,
+  shutdown KNOWN), using the normal packaged ASI. The guest joined after
+  the host had started PBC2. The host offered its pre-mission open-world
+  snapshot; the guest loaded that progress, stayed out of PBC2 locally,
+  saw the host's mission from 1.7 m away, and remained connected through
+  the PBC2-to-PBC3 transition with both avatars visible.
+- **Save and shutdown evidence:** guest-owned saves and the isolated base
+  copy were unchanged. Both games recorded the known `IPC:CSteamEngin`
+  SIGSEGV despite Windows exit code 0. Both clones were retained and
+  preflight was IDLE.
+- **Archive:** `~/TheysGone-lab/archive/midjoin-20261201T184153/`;
+  retained clones:
+  `~/TheysGone-lab/archive/retained-midjoin-{host,guest}-20261201T184153/`.
+
+### Standard co-op regression after guest checkpoint reload (2026-12-01, one PC, two games, LAN)
+
+- **Run:** `coop-20261201T185857`, **FAIL** (gameplay FAIL, shutdown
+  KNOWN), using the normal packaged ASI SHA-256
+  `e3938dcc45ea4f380974c995c1d0fad86023a30b1f92e02dd72c352d95dd79b3`.
+  Results recorded 40 PASS, 13 FAIL, 4 SKIP and one KNOWN check. Initial
+  join, avatars, story signature, both flashlight directions and off states,
+  time, weather, eight enemy replicas, enemy targeting and two recorded
+  12-point hits all passed. Both games stayed connected and alive at 101,
+  400 and 800 m; the guest also reloaded its checkpoint and respawned.
+- **Session loss and host fault:** after that respawn, the host snapshot had
+  no connection state and the guest reported disconnected; neither side had
+  a live partner avatar, and teleport failed because there was no partner.
+  The host then had no pawn and logged an access violation at
+  `DaysGone.exe+0x2b954fe` (read `0x1c0`) at 19:08:36.586. In the preceding
+  four seconds, the host log showed 14 enemy replicas (IDs 5-18) requesting
+  unloaded meshes and rebuilding from two to three parts; the last rebuild
+  was logged about 1.1 seconds before the exception. This is temporal
+  association only, not proof that mesh rebuilding caused the fault.
+- **Cleanup and save evidence:** the host stopped answering snapshots after
+  the fault, so its menu quit and the base-copy save check were unverified.
+  The guest quit through its native menu and its own saves were unchanged.
+  Both clones were retained; after the run the lab preflight was IDLE. The
+  run did not reach the title cleanup path and does not test the new
+  Continue-tip handler.
+- **Archive:** `~/TheysGone-lab/archive/coop-20261201T185857/`;
+  retained clones:
+  `~/TheysGone-lab/archive/retained-coop-{host,guest}-20261201T185857/`.
+
+### Paired join and title cleanup regression (2026-12-01, one PC, two games, LAN)
+
+- **Attempt and run:** `pair-20261201T191610` started no games because the
+  retained clones from the previous run occupied the lab's fixed `host` and
+  `guest` names. After verifying the lab was idle, those clones were moved
+  intact into the archive and the runner was retried as
+  `pair-20261201T191738`, **FAIL** (gameplay FAIL, shutdown KNOWN), with the
+  same packaged ASI. The retry recorded 17 PASS, one FAIL, two KNOWN and two
+  SKIP checks.
+- **Join and menu evidence:** host and guest reached gameplay, joined,
+  rendered each other's avatars and matched story signatures. The menu
+  screenshot visibly showed the CO-OP page, `JOIN GAME`, `HOST LAN GAME`,
+  `PLAYER SETTINGS`, `BACK`, and `Steam unavailable - LAN only`. The
+  automated OCR check failed to recognize the full rows and status, so the
+  scenario remains FAIL; visual inspection is not a scripted PASS.
+- **Cleanup and saves:** both games returned to the title, displayed the
+  native quit confirmation and stopped; those cleanup checks passed. Both
+  then recorded the known `IPC:CSteamEngin` SIGSEGV. The guest's own saves
+  and isolated base-copy saves were unchanged. Both clones were retained,
+  moved intact to unique archive names, and the lab preflight was IDLE.
+  This run did not show the `FIGHT OR FLIGHT` Continue prompt, so it
+  exercises the normal title cleanup path but not the prompt-specific key
+  handling.
+- **Archive:** `~/TheysGone-lab/archive/pair-20261201T191738/`;
+  retained clones:
+  `~/TheysGone-lab/archive/retained-pair-{host,guest}-20261201T191738/`.
+
+### Standard co-op rerun after intermittent host fault (2026-12-01, one PC, two games, LAN)
+
+- **Run:** `coop-20261201T193031`, **PASS** (gameplay PASS, shutdown
+  KNOWN), using the normal packaged ASI SHA-256
+  `e3938dcc45ea4f380974c995c1d0fad86023a30b1f92e02dd72c352d95dd79b3`.
+  All 57 gameplay checks passed. Both flashlight directions and off states,
+  time and weather sync, eight enemy replicas and one actual 12-point enemy
+  hit passed. Both stayed connected and alive at 101, 400 and 800 m.
+- **Checkpoint, reconnect and story:** the guest reloaded its checkpoint and
+  respawned; unlike `coop-20261201T185857`, this run kept the session and both
+  avatars, matched story signatures, and completed guest-to-host and
+  host-to-guest teleports. The host's separate access violation is therefore
+  intermittent in this paired setup; this pass does not establish its cause
+  or a fix.
+- **Cleanup and saves:** both native title-menu quit checks passed. The
+  guest's own saves and isolated base-copy saves were unchanged. Both games
+  recorded the known `IPC:CSteamEngin` SIGSEGV, and both clones were
+  retained; preflight was IDLE afterward. The command log contains no `E`
+  input, so this run exercised normal menu cleanup, not the
+  `FIGHT OR FLIGHT` Continue-tip branch.
+- **Archive:** `~/TheysGone-lab/archive/coop-20261201T193031/`;
+  retained clones:
+  `~/TheysGone-lab/archive/retained-coop-{host,guest}-20261201T193031/`.
+
+### Distinct Steam users in the one-PC lab (2026-12-03, one PC, two games)
+
+- **Setup:** the desktop Steam client was switched to the PC's second
+  account; the sandboxed client (`--steam-home`) stayed on the first. The
+  previous desktop `registry.vdf` and `loginusers.vdf` are backed up on the
+  lab PC under `~/TheysGone-lab/steam-account-backup-20261203T181642/`.
+- **First run:** `native-readiness-20261203T181920`, **FAIL**. The host
+  reported the desktop account; the guest reported no Steam user. Host quit
+  failed with "session did not end" because drop-in hosting reopens an
+  empty INVITE ONLY lobby right after `leave-session`. The runner now treats
+  an empty Steam host lobby with no partner as solo play; a unit test covers
+  both that case and a session with a partner.
+- **Observed cause:** a sandboxed probe game, with the desktop client
+  running, reported the desktop account. `ss` showed the game connected to
+  `127.0.0.1:57343`, which the desktop client was listening on. The sandbox
+  shared the host network namespace, so the sandboxed client could not bind
+  that port. Private `/dev/shm`, IPC and `/tmp` did not separate the clients.
+- **Second blocker:** with the desktop client stopped, the sandboxed client
+  registered the game but SteamStub showed "Application load error
+  6:0000065432". That client had no app manifest or library entry for Days
+  Gone. Adding a reflink copy of the game, the manifest and a library entry
+  fixed it; the probe then reported the sandboxed account.
+- **Fix:** `lab.sh start --steam-home` now runs the sandbox under `pasta`
+  in its own network namespace (address 10.89.0.2/24, no port forwarding in
+  either direction), maps the real user back with `bwrap --unshare-user`,
+  and reaches the sandboxed display through its X socket file. The first
+  sandboxed start registers the game with that client. With the desktop
+  client running, a probe then reported the sandboxed account and accepted
+  input through the new display path.
+- **Rerun:** `native-readiness-20261203T185816`, **PASS** (gameplay PASS,
+  shutdown UNVERIFIED: no exit supervisor). Both games reached gameplay,
+  opened and closed protected debug sessions and reported distinct
+  initialized Steam users. The guest's own saves and the base copy were
+  unchanged, and both games quit through their native menus. Clones were
+  retained and archived as
+  `~/TheysGone-lab/archive/retained-native-readiness-{host,guest}-20261203T185816/`.
+- **Not established:** Steam transport, lobbies, invites or native
+  replication between the two accounts. This is still one PC, not two-PC
+  evidence.

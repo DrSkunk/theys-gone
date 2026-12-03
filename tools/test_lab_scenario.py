@@ -563,6 +563,9 @@ class TitleSafetyTests(unittest.TestCase):
         self.assertFalse(scenario.has_title_splash("THEYS GONE"))
         self.assertFalse(scenario.has_title_splash("PRESS ANY KEY"))
         self.assertFalse(scenario.has_title_splash("CONTINUE\nQUIT TO DESKTOP"))
+        self.assertTrue(scenario.has_title_continue_prompt("FIGHT OR FLIGHT\nE CONTINUE"))
+        self.assertFalse(scenario.has_title_continue_prompt("THEYS GONE\nPRESS ANY KEY TO CONTINUE"))
+        self.assertFalse(scenario.has_title_continue_prompt("FIGHT OR FLIGHT"))
         self.assertTrue(scenario.has_title_menu("CONTINUE\nQUIT TO DESKTOP"))
         self.assertFalse(scenario.has_title_menu("QUIT TO DESKTOP\nunsaved progress"))
         self.assertFalse(scenario.has_title_menu("THEYS GONE\nPRESS ANY KEY TO CONTINUE"))
@@ -618,6 +621,36 @@ class TitleSafetyTests(unittest.TestCase):
         self.assertEqual(actual, state)
         self.assertEqual(detail, "")
         lab.sh.assert_called_once_with("hold", "guest", "Down", "0.6")
+
+    def test_title_cleanup_advances_a_safe_continue_tip_once_before_the_splash(self):
+        lab = scenario.Lab.__new__(scenario.Lab)
+        lab.out = Path("/unused")
+        unsafe = {"pawn": False, "kind": "none", "connected": False, "titleMenu": True,
+                  "black": True, "save": {"guard": False, "loading": True}}
+        safe = {**unsafe, "black": False, "save": {"guard": False, "loading": False}}
+        ready = {**safe, "titleMenu": True}
+        lab.snapshot = mock.Mock(side_effect=[unsafe, safe, safe, safe, ready])
+        lab.shot = mock.Mock(return_value=True)
+        lab.sh = mock.Mock()
+        lab.title_row_position = mock.Mock(return_value=None)
+        text = iter(["FIGHT OR FLIGHT\nE CONTINUE",
+                     "FIGHT OR FLIGHT\nE CONTINUE",
+                     "FIGHT OR FLIGHT\nE CONTINUE",
+                     "THEYS GONE\nPRESS ANY KEY",
+                     "CONTINUE\nQUIT TO DESKTOP"])
+
+        def read_text(_path, *, splash=False):
+            return "" if splash else next(text)
+
+        with (mock.patch.object(scenario, "screenshot_text",
+                                side_effect=read_text),
+              mock.patch.object(scenario.time, "sleep")):
+            actual, detail = lab.reveal_title("host", allow_splash_menu=True)
+        self.assertEqual((actual, detail), (ready, ""))
+        self.assertEqual(lab.sh.call_args_list, [
+            mock.call("hold", "host", "e", "0.6"),
+            mock.call("hold", "host", "Down", "0.6"),
+        ])
 
     def test_title_splash_is_not_repeatedly_navigated_while_transitioning(self):
         lab = scenario.Lab.__new__(scenario.Lab)
@@ -779,6 +812,32 @@ class TitleSafetyTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("test stops here", detail)
             lab.debug.assert_called_once_with("guest", "main-menu")
+
+    def test_quit_keeps_an_empty_auto_hosted_lobby_but_leaves_a_partner_session(self):
+        lab = scenario.Lab.__new__(scenario.Lab)
+        lab.out = Path("/unused")
+        lobby = {"kind": "steam", "host": True, "guest": False, "connected": False, "partner": "",
+                 "pawn": True, "black": False, "save": {"loading": False}}
+        lab.snapshot = mock.Mock(return_value=lobby)
+        lab.wait_for = mock.Mock(return_value=None)
+        lab.debug = mock.Mock(return_value=(False, "test stops here"))
+        with mock.patch.object(scenario.shutil, "which", return_value="/usr/bin/tesseract"):
+            ok, detail = lab.quit_via_menu("host")
+            self.assertFalse(ok)
+            self.assertIn("test stops here", detail)
+            lab.debug.assert_called_once_with("host", "main-menu")
+
+            lab.debug.reset_mock(return_value=True)
+            lab.debug.return_value = (True, "ok")
+            lab.snapshot.return_value = {**lobby, "connected": True, "partner": "Guest"}
+            ok, detail = lab.quit_via_menu("host")
+            self.assertFalse(ok)
+            self.assertIn("session did not end", detail)
+            lab.debug.assert_called_once_with("host", "leave-session")
+            predicate = lab.wait_for.call_args.args[1]
+            self.assertTrue(predicate(lobby))
+            self.assertFalse(predicate({**lobby, "kind": "lan-host"}))
+            self.assertFalse(predicate({**lobby, "kind": "steam", "host": False, "guest": True}))
 
 
 class LabStopTests(unittest.TestCase):

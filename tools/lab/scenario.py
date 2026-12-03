@@ -263,6 +263,11 @@ def has_title_splash(text: str) -> bool:
     return "PRESS ANY KEY" in text and "GONE" in text
 
 
+def has_title_continue_prompt(text: str) -> bool:
+    text = re.sub(r"[^A-Z]+", " ", text.upper())
+    return "FIGHT OR FLIGHT" in text and "CONTINUE" in text
+
+
 def has_title_menu(text: str) -> bool:
     text = re.sub(r"[^A-Z]+", " ", text.upper())
     return "PRESS ANY KEY" not in text and any(label in text for label in ("CONTINUE", "NEW GAME"))
@@ -475,10 +480,11 @@ class Lab:
                      allow_splash_menu: bool = False) -> tuple[dict | None, str]:
         deadline = time.monotonic() + timeout
         dismissed_splash = False
+        dismissed_continue_prompt = False
         while time.monotonic() < deadline:
             state = self.snapshot(name)
-            if state and (state.get("pawn") is not False or state.get("kind") != "none"
-                          or state.get("connected") is not False):
+            if state and (state.get("pawn") is not False or state.get("connected") is not False
+                          or not without_partner(state)):
                 return None, "title state was invalid, gameplay resumed, or a session started"
             if state:
                 if not self.shot(name, "title-ready"):
@@ -487,6 +493,14 @@ class Lab:
                 text = screenshot_text(image)
                 if has_load_failure(text):
                     return None, "native LOAD FAILED dialog is visible"
+                if has_title_continue_prompt(text):
+                    save = state.get("save", {})
+                    if (not dismissed_continue_prompt and state.get("black") is False
+                            and save.get("loading") is False and save.get("guard") is False):
+                        self.sh("hold", name, "e", "0.6")
+                        dismissed_continue_prompt = True
+                    time.sleep(3)
+                    continue
                 ready = state.get("titleMenu") is True and state.get("save", {}).get("guard") is False
                 if ready and has_title_menu(text) and not has_quit_confirmation(text):
                     return state, ""
@@ -508,11 +522,11 @@ class Lab:
         state = self.snapshot(name)
         if not state:
             return False, "game did not answer the initial snapshot"
-        if state.get("kind") != "none":
+        if not without_partner(state):
             ok, text = self.debug(name, "leave-session")
             if not ok:
                 return False, f"could not leave the session: {text}"
-            state = self.wait_for(name, lambda s: s.get("kind") == "none" and not s.get("connected"), timeout=30)
+            state = self.wait_for(name, without_partner, timeout=30)
             if not state:
                 return False, "session did not end"
         if state.get("pawn") is False and (state.get("black") is True or state.get("save", {}).get("loading") is True):
@@ -520,8 +534,8 @@ class Lab:
                 return False, "could not capture the loading screen before cleanup"
             if has_load_failure(screenshot_text(self.out / f"{name}-cleanup-load-state.png")):
                 return False, "native LOAD FAILED dialog is visible; clone retained"
-            state = self.wait_for(name, lambda s: s.get("kind") == "none" and s.get("connected") is False
-                                  and s.get("black") is False and s.get("save", {}).get("loading") is False
+            state = self.wait_for(name, lambda s: without_partner(s) and s.get("black") is False
+                                  and s.get("save", {}).get("loading") is False
                                   and (s.get("pawn") is True or
                                        (s.get("pawn") is False and s.get("titleMenu") is True)),
                                   timeout=240, interval=3)
@@ -638,6 +652,15 @@ def settled_guest(state: dict) -> bool:
     return (connected(state) and save.get("guard") is True and save.get("adopted") is True
             and save.get("pinned") is False and save.get("loading") is False
             and save.get("verifying") is False and state.get("health", 0) > 0)
+
+
+def without_partner(state: dict) -> bool:
+    """No co-op partner: no session, or only the empty Steam lobby a signed-in player hosts automatically
+    (the plugin reopens it right after leave-session, so waiting for no session would never finish)."""
+    if state.get("connected") or state.get("partner"):
+        return False
+    kind = state.get("kind")
+    return kind == "none" or (kind == "steam" and state.get("host") is True and state.get("guest") is False)
 
 
 def solo_gameplay(state: dict) -> bool:

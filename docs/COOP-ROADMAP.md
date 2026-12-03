@@ -24,7 +24,7 @@ QA levels are defined in [DEVELOPMENT.md](DEVELOPMENT.md#qa-levels-and-evidence)
 | Guest save safety (sandbox, recovery) | Automated: `saveguard`, `save-recovery`, `save-recovery-autolan`, `guard-*` | Not rerun since the recovery rework | Works on one PC; pause-menu return on a borrowed save is unvalidated |
 | Avatars, animation, items, appearance, flashlight | Automated (`coop`) | Two-PC tested (no flashlight) | Works |
 | Time, weather, shared sleep | Automated (`coop`, `sleep`) | Time/weather two-PC tested; sleep untested | Works |
-| Story signature, catch-up, joining mid-mission | Mid-join passed; catch-up reached the new save but the guest then faulted during PBC3 | One debug-driven job catch-up | **Intermittent failure**; mission participation and long campaign runs untested |
+| Story signature, catch-up, joining mid-mission | Latest `story` and `midjoin` gameplay checks passed; catch-up reached the new save, but the PBC3 mesh control was not exercised at the intended point | One debug-driven job catch-up | **Intermittent failure**; original guest fault remains unexplained; mission participation and long campaign runs untested |
 | Debug-spawned enemies (stand-ins, hits, kills) | Automated (`coop`, `standin`) | Up to 21 stand-ins over Steam (2026-11-08) | Works |
 | Natural enemies (swarms) | Partial: 5 horde-class pawn replicas per `horde` run | 2026-11-06: none streamed, guest hurt by unseen enemies; fix untested on two PCs | **Unproven** |
 | Natural hordes (crowd members) | 13 `horde` runs: host 120, guest 0 | Untested | **Broken** |
@@ -32,15 +32,32 @@ QA levels are defined in [DEVELOPMENT.md](DEVELOPMENT.md#qa-levels-and-evidence)
 | Shared menu pause, weapon wheel | Paired-lab | Partial | Works; tutorial popups pause one player only (**broken**) |
 | Passenger riding | — | Two-PC: works with defects (attack, weapon, prompt, label) | Defective |
 | Game shutdown in the lab | Both games SIGSEGV on menu quit, also without the co-op ASI; now scored `KNOWN`, separately from gameplay | Not observed | Lab environment issue; cause unknown |
-| Native engine replication | Idle listener persisted for 60 s; local streaming-call fix restored host title return with filters enabled; guest had no initialized Steam user | Historical movement and enemy replication experiments were partial | **Blocked**: joined-session teardown and a second Steam user are needed |
-| Host stability with far-region enemy replicas | 1 host access violation in 7 comparable `coop` runs; focused test recreated two partial human-NPC rebuilds and survived 20 s once | Untested | **Unexplained**; [broad regression](REPLICATION-RESEARCH.md#separate-gameplay-and-shutdown-verdicts-host-fault-and-startup-hang-2026-12-01-one-pc-two-games-lan), [focused test](REPLICATION-RESEARCH.md#targeted-human-npc-replica-rebuild-regression-2026-12-01-one-pc-two-games-lan) |
+| Native engine replication | Idle listener persisted for 60 s; local streaming-call fix restored host title return with filters enabled; both lab games now have distinct initialized Steam users ([evidence](REPLICATION-RESEARCH.md#distinct-steam-users-in-the-one-pc-lab-2026-12-03-one-pc-two-games)) | Historical movement and enemy replication experiments were partial | **Blocked**: joined-session teardown is unverified |
+| Host stability with far-region enemy replicas | 2 host access violations in 9 comparable `coop` runs; latest fault followed 14 enemy-replica mesh rebuilds after a guest checkpoint reload | Untested | **Unexplained**; [latest fault](REPLICATION-RESEARCH.md#standard-co-op-regression-after-guest-checkpoint-reload-2026-12-01-one-pc-two-games-lan), [focused test](REPLICATION-RESEARCH.md#targeted-human-npc-replica-rebuild-regression-2026-12-01-one-pc-two-games-lan) |
 | Lab game startup | 2 hosts stuck on a black screen before the first plugin tick; recovered by reboot or targeted SIGTERM | Not observed | Intermittent; cause unknown |
 | More than two players | — | — | Not supported: the protocol and session model are two-peer |
 
-The latest full one-PC regression, `coop-20261201T115722`, passed all 57
-gameplay checks; the host's known shutdown crash was reported separately and
-the guest shutdown was unverified
-([run](REPLICATION-RESEARCH.md#separate-gameplay-and-shutdown-verdicts-host-fault-and-startup-hang-2026-12-01-one-pc-two-games-lan)).
+The `coop-20261201T185857` rerun passed initial co-op checks but lost the
+session after guest checkpoint reload; the host faulted after 14 enemy
+replicas finished lazy mesh rebuilds. The timing does not establish cause.
+The next `coop-20261201T193031` run passed all 57 gameplay checks, including
+the same reload, reconnection, teleports and story checks; the prior host
+fault is intermittent, not fixed. Both runs' evidence is in the
+[research log](REPLICATION-RESEARCH.md).
+
+`pair-20261201T191738` verified join, avatars, story signature and both
+menu-based quits, but the scenario returned FAIL because OCR did not
+recognize the CO-OP menu visible in its archived screenshot. The title-tip
+cleanup path passes unit tests; neither the pair nor coop run showed the
+`FIGHT OR FLIGHT` prompt, so that specific live path remains unverified.
+Shutdown was the known lab SIGSEGV in both successful menu-cleanup runs.
+
+The separate `dropinout` run passed all executed leave, own-save return and
+rejoin checks; it is INCOMPLETE because the two crash-injection checks were
+skipped. `story` and `midjoin` both passed gameplay, including guest-save
+restoration, joining an active PBC2 mission and staying connected through
+PBC3. All are one-PC evidence only; shutdown remains the known lab SIGSEGV
+where recorded.
 The focused `replica-rebuild-20261201T130353` run then reproduced two partial
 human-NPC rebuilds and passed its 20-second host-survival check once. The
 intermittent access violation remains unexplained; this single pass does not
@@ -126,15 +143,17 @@ changing normal replica behavior
    and die, without a crash on either side, in two consecutive one-PC runs?
    *Start:* `src/coop/research.cpp` behind `[Research]` keys; repeat
    Run C's matching controller/pawn pair, not Runs A or B.
-   *Current blockers:* the lab guest has no initialized Steam user. Matched
+   *Current blockers:* the one-PC lab now gives each game its own
+   initialized Steam user
+   ([evidence](REPLICATION-RESEARCH.md#distinct-steam-users-in-the-one-pc-lab-2026-12-03-one-pc-two-games)). Matched
    host-only controls reproduced a black title return with global streaming-RPC
    drops; requiring a live controller `NetConnection` preserved local calls
    and restored the return in the regression
    ([evidence](REPLICATION-RESEARCH.md#matched-native-listener-filter-controls-2026-12-01-one-pc-one-game)).
    Joined-session teardown and filtering remain unverified.
-   Establish a separate authenticated account before attempting a native
-   join. The `native-readiness` scenario checks startup and identities without
-   starting a listener.
+   The `native-readiness` scenario checks startup and identities without
+   starting a listener; Steam transport between the two lab accounts is the
+   next check before a native join.
    *Stop rule:* each run tests one written hypothesis. If two consecutive
    runs do not move the question forward, stop, record why in the handoff
    and keep the current architecture.
