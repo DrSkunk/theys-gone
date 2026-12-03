@@ -328,8 +328,10 @@ class Lab:
         self.lobby = 0
 
     def sh(self, *args: str, timeout: float = 1200, check: bool = True) -> subprocess.CompletedProcess:
-        if args[:1] == ("start",) and "--steam-home" in args:
-            self.sandboxed.add(args[1])
+        if args[:1] == ("start",):
+            self.keep_log(args[1])
+            if "--steam-home" in args:
+                self.sandboxed.add(args[1])
         started = time.monotonic()
         result = subprocess.run([str(LAB_SH), *args], capture_output=True, text=True, timeout=timeout)
         self.commands.write(f"$ lab.sh {' '.join(args)}  [{result.returncode}, {time.monotonic() - started:.0f}s]\n"
@@ -338,6 +340,16 @@ class Lab:
         if check and result.returncode:
             raise RuntimeError(f"lab.sh {' '.join(args)} failed: {(result.stderr or result.stdout).strip()[-400:]}")
         return result
+
+    def keep_log(self, name: str) -> None:
+        """The plugin truncates its log at startup; keeps an earlier session's log as <name>-run<N>.log."""
+        log = self.win64(name) / "TheysGone.log"
+        if not log.exists():
+            return
+        runs = 1
+        while (self.out / f"{name}-run{runs}.log").exists():
+            runs += 1
+        shutil.copy2(log, self.out / f"{name}-run{runs}.log")
 
     @staticmethod
     def win64(name: str) -> Path:

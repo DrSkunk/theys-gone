@@ -1004,6 +1004,23 @@ class LabStopTests(unittest.TestCase):
                 self.assertTrue(retained)
 
 
+class LabRestartLogTests(unittest.TestCase):
+    def test_restarts_keep_each_earlier_session_log(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(scenario, "LAB", Path(temp)):
+            lab = scenario.Lab(Path(temp) / "out", Path(temp) / "TheysGone.asi")
+            run = mock.Mock(returncode=0, stdout="", stderr="")
+            with mock.patch.object(scenario.subprocess, "run", return_value=run):
+                lab.sh("start", "host")
+                log = lab.win64("host") / "TheysGone.log"
+                log.parent.mkdir(parents=True)
+                for session in ("first", "second"):
+                    log.write_text(session, encoding="utf-8")
+                    lab.sh("start", "host", "--steam-home", "/x")
+            self.assertEqual((lab.out / "host-run1.log").read_text(encoding="utf-8"), "first")
+            self.assertEqual((lab.out / "host-run2.log").read_text(encoding="utf-8"), "second")
+            self.assertEqual(lab.sandboxed, {"host"})
+
+
 class LabEntryTests(unittest.TestCase):
     def run_enter(self, mode, health="123.000"):
         with tempfile.TemporaryDirectory() as temp:
