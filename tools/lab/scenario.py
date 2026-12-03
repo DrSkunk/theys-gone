@@ -1006,6 +1006,10 @@ def start_steam_host(lab: Lab, checks: Checks, name: str = "host", save: Path | 
     entered = lab.sh("enter", name, "600", check=False)
     if not checks.check(f"{name} reaches gameplay", entered.returncode == 0, entered.stdout.strip()[-200:]):
         return 0
+    return open_steam_lobby(lab, checks, name)
+
+
+def open_steam_lobby(lab: Lab, checks: Checks, name: str = "host") -> int:
     ready = lab.wait_for(name, lambda s: steam_state(s).get("available") is True, timeout=60, interval=3)
     if not checks.check(f"{name} has Steam", ready is not None, str(steam_state(ready or lab.snapshot(name) or {}))):
         return 0
@@ -1590,24 +1594,28 @@ def leave_to_own_save(lab: Lab, checks: Checks, guest: str = "guest") -> dict:
     host = lab.snapshot("host")
     checks.check("host removes the departed guest's avatar",
                  bool(host and host.get("avatar", {}).get("live") is False))
-    # A guest playing on the host's save returns to the title, then continues its own save.
+    return return_to_own_save(lab, checks, guest)
+
+
+def return_to_own_save(lab: Lab, checks: Checks, guest: str = "guest", why: str = "", timeout: float = 60) -> dict:
+    """A guest playing on the host's save returns to the title, then continues its own save."""
     title = lab.wait_for(guest, lambda s: s.get("pawn") is False and without_partner(s) and s.get("guest") is not True,
-                         timeout=60, interval=3)
-    if not checks.check("guest returns to the title menu", title is not None):
+                         timeout=timeout, interval=3)
+    if not checks.check(f"guest returns to the title menu{why}", title is not None):
         return {}
     back, detail = lab.reveal_title(guest, allow_splash_menu=True)
-    if not checks.check("guest drops the host's save after leaving", back is not None, detail):
+    if not checks.check(f"guest drops the host's save after leaving{why}", back is not None, detail):
         return {}
     row = lab.title_row_position(guest, "CONTINUE")
-    if not checks.check("guest's own save has a verified Continue row", row is not None and row[1] == 0):
+    if not checks.check(f"guest's own save has a verified Continue row{why}", row is not None and row[1] == 0):
         return {}
-    if not lab.check_saves(checks, guest, "guest's own saves untouched by the session"):
+    if not lab.check_saves(checks, guest, f"guest's own saves untouched by the session{why}"):
         return {}
     entered = lab.sh("enter", guest, "600", check=False)
-    if not checks.check("guest continues its own save", entered.returncode == 0, entered.stdout.strip()[-200:]):
+    if not checks.check(f"guest continues its own save{why}", entered.returncode == 0, entered.stdout.strip()[-200:]):
         return {}
     own = lab.wait_for(guest, solo_gameplay, timeout=120, interval=3)
-    if not checks.check("guest plays its own save outside the session",
+    if not checks.check(f"guest plays its own save outside the session{why}",
                         own is not None):
         return {}
     return own
@@ -1622,12 +1630,12 @@ def wait_exit_report(name: str, timeout: float = 60) -> tuple[int | None, str]:
         time.sleep(2)
 
 
-def crash_and_recover(lab: Lab, checks: Checks, guest: str = "guest") -> None:
+def crash_and_recover(lab: Lab, checks: Checks, guest: str = "guest") -> bool:
     """Kills the joined guest's game outright, then restarts it to its own save and rejoins."""
     killed = lab.sh("crash", guest, check=False)
     if not checks.check("the lab kills the joined guest's game", killed.returncode == 0,
                         (killed.stdout + killed.stderr).strip()[-200:]):
-        return
+        return False
     gone = lab.wait_for("host", lambda s: s.get("connected") is False, timeout=15, interval=1)
     checks.check("host notices a crashed guest within 15 s", gone is not None)
     checks.check("host keeps playing after the guest crashes",
@@ -1645,14 +1653,14 @@ def crash_and_recover(lab: Lab, checks: Checks, guest: str = "guest") -> None:
     stopped = lab.sh("stop", guest, check=False)
     if not checks.check("crashed guest's lab service stops", stopped.returncode == 0,
                         (stopped.stdout + stopped.stderr).strip()[-200:]):
-        return
+        return False
     if not lab.check_saves(checks, guest, "guest's own saves untouched by the crash"):
-        return
+        return False
     lab.sh("start", guest, "--steam-home", str(SECOND_STEAM))
     title, detail = lab.reveal_title(guest, timeout=300)
     if not checks.check("crashed guest restarts to its own title", bool(
             title and without_partner(title) and title.get("guest") is not True), detail):
-        return
+        return False
     row = lab.title_row_position(guest, "CONTINUE")
     checks.check("crashed guest's own save has a verified Continue row", row is not None and row[1] == 0)
     lab.settle_saves(guest)
@@ -1660,12 +1668,46 @@ def crash_and_recover(lab: Lab, checks: Checks, guest: str = "guest") -> None:
     ok, text = join_host(lab, guest)
     checks.check("crashed guest joins again from the title", ok, text)
     entered, failure = wait_for_join(lab, guest, timeout=900)
-    if checks.check("crashed guest reaches gameplay again", entered is not None, failure):
-        check_joined(lab, checks, "host", guest, "after crash")
+    return (checks.check("crashed guest reaches gameplay again", entered is not None, failure)
+            and check_joined(lab, checks, "host", guest, "after crash"))
+
+
+def crash_host_and_recover(lab: Lab, checks: Checks, guest: str = "guest") -> None:
+    """Kills the host's game; the guest goes back to its own save, the host resumes and the guest rejoins."""
+    story = ((lab.snapshot("host") or {}).get("story") or {}).get("hash")
+    killed = lab.sh("crash", "host", check=False)
+    if not checks.check("the lab kills the host's game", killed.returncode == 0,
+                        (killed.stdout + killed.stderr).strip()[-200:]):
+        return
+    if not return_to_own_save(lab, checks, guest, " after the host crashes", timeout=120):
+        return
+    print(f"INFO crashed host: {wait_exit_report('host')[1]}", flush=True)
+    stopped = lab.sh("stop", "host", check=False)
+    if not checks.check("crashed host's lab service stops", stopped.returncode == 0,
+                        (stopped.stdout + stopped.stderr).strip()[-200:]):
+        return
+    lab.sh("start", "host")
+    entered = lab.sh("enter", "host", "600", check=False)
+    if not checks.check("crashed host continues its own save", entered.returncode == 0,
+                        entered.stdout.strip()[-200:]):
+        return
+    resumed = lab.wait_for("host", lambda s: s.get("pawn") is True and (s.get("story") or {}).get("valid") is True,
+                           timeout=120, interval=3)
+    checks.check("crashed host resumes its story progress", bool(resumed and resumed["story"]["hash"] == story),
+                 f"before {story}, after {(resumed or {}).get('story')}")
+    if lab.transport == "steam":
+        lab.lobby = open_steam_lobby(lab, checks, "host")
+        if not lab.lobby:
+            return
+    lab.settle_saves(guest)
+    lab.guard_saves(guest)
+    ok, text = join_host(lab, guest)
+    checks.check("guest hot-joins the restarted host", ok, text)
+    check_joined(lab, checks, "host", guest, "after host crash")
 
 
 def scenario_dropinout(lab: Lab, checks: Checks) -> None:
-    """Join, leave cleanly, rejoin from the guest's own world, then crash the guest, restart it and rejoin."""
+    """Join, leave cleanly, rejoin from the guest's own world, then crash each game in turn and recover."""
     if not start_host(lab, checks) or not start_guest(lab, checks):
         return
     if not check_joined(lab, checks, "host", "guest", "join"):
@@ -1678,7 +1720,8 @@ def scenario_dropinout(lab: Lab, checks: Checks) -> None:
     checks.check("guest hot-joins again from its own world", ok, text)
     if not check_joined(lab, checks, "host", "guest", "rejoin"):
         return
-    crash_and_recover(lab, checks)
+    if crash_and_recover(lab, checks):
+        crash_host_and_recover(lab, checks)
 
 
 def scenario_save_recovery(lab: Lab, checks: Checks) -> None:
