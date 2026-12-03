@@ -62,7 +62,8 @@ enum class GuestState { idle, requesting, receiving, adopted, failed };
 struct Guest {
     GuestState state = GuestState::idle;
     Receiver receiver;
-    double nextRequest = 0, lastProgress = 0, firstRequest = -1;
+    double nextRequest = 0, lastProgress = 0, firstRequest = -1, offeredAt = 0;
+    bool timed = false;
     int verifyFailures = 0;
     std::string error;
 } g_guest;
@@ -288,7 +289,11 @@ void GuestHandle(const Header& header, const char* data, int size, const SaveTra
             Log("save transfer: ignoring invalid offer (%u bytes)", offer.size);
             return;
         }
-        if (fresh) Log("save transfer: host offered snapshot %08x (%u bytes)", header.transfer, offer.size);
+        if (fresh) {
+            Log("save transfer: host offered snapshot %08x (%u bytes)", header.transfer, offer.size);
+            g_guest.offeredAt = context.now;
+            g_guest.timed = false;
+        }
         g_guest.state = GuestState::receiving;
         g_guest.lastProgress = context.now;
         return;
@@ -407,6 +412,11 @@ void SaveTransferTick(const SaveTransferContext& context) {
     }
     if (g_guest.state != GuestState::receiving) return;
     if (g_guest.receiver.Complete()) {
+        if (!g_guest.timed) {
+            g_guest.timed = true;
+            Log("save transfer: received in %.1f s; pull window %u chunks", context.now - g_guest.offeredAt,
+                static_cast<unsigned>(g_guest.receiver.Window()));
+        }
         if (context.loading) return;
         if (g_guest.receiver.Verified()) {
             Adopt();

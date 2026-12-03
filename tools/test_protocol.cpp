@@ -1101,18 +1101,31 @@ void TestSaveSync() {
     assert(receiver.NextPull(now, 4).empty());
     assert(receiver.Offer(9, static_cast<uint32_t>(bundle.size()), digest.data()) && receiver.Complete());
     {
-        std::vector<uint8_t> large(kChunkBytes * (kPullWindow + 50), 7);
+        std::vector<uint8_t> large(kChunkBytes * kPullWindowMax * kPullWindowMax, 7);
         auto sha = coop::Sha256::Of(large.data(), large.size());
         Receiver windowed;
         assert(windowed.Offer(4, static_cast<uint32_t>(large.size()), sha.data()));
         size_t requested = 0;
         for (int tick = 0; tick < 10; ++tick) requested += windowed.NextPull(0, 24).size();
-        assert(requested == kPullWindow); // nothing arrives: the window stays full until the retry window passes
-        auto more = windowed.NextPull(0, 24);
-        assert(more.empty());
+        assert(requested == kPullWindowStart); // nothing arrives: the window stays full until the retry window passes
+        assert(windowed.NextPull(0, 24).empty());
         assert(windowed.Chunk(4, 0, large.data(), kChunkBytes));
         assert(windowed.NextPull(0, 24).size() == 1); // each arrival frees one slot
-        assert(windowed.NextPull(kPullRetrySeconds, 200).size() == kPullWindow); // unanswered pulls are retried
+        // Unanswered pulls halve the window once, and are retried within the smaller window.
+        assert(windowed.NextPull(kPullRetrySeconds, 200).size() == kPullWindowStart / 2);
+        assert(windowed.Window() == kPullWindowStart / 2);
+        // Expired pulls from before the cut, not yet retried, do not halve it again.
+        assert(windowed.NextPull(kPullRetrySeconds + 0.1, 200).empty() && windowed.Window() == kPullWindowStart / 2);
+        // Arrivals grow it by about one chunk per window.
+        for (uint32_t index = 1; index <= kPullWindowStart; ++index)
+            assert(windowed.Chunk(4, index, large.data() + index * kChunkBytes, kChunkBytes));
+        assert(windowed.Window() == kPullWindowStart / 2 + 1);
+        // Retries that go unanswered again keep halving it, down to the floor.
+        for (int round = 0; round < 40; ++round) windowed.NextPull(kPullRetrySeconds * (3 + round), 200);
+        assert(windowed.Window() == kPullWindowMin);
+        for (uint32_t index = kPullWindowStart + 1; index < large.size() / kChunkBytes; ++index)
+            windowed.Chunk(4, index, large.data() + index * kChunkBytes, kChunkBytes);
+        assert(windowed.Window() == kPullWindowMax);
     }
     Receiver wrong;
     assert(wrong.Offer(3, static_cast<uint32_t>(bundle.size()), digest.data()));

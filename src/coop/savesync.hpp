@@ -22,8 +22,9 @@ constexpr uint32_t kMaxBundleBytes = 64u << 20;
 constexpr size_t kMaxPull = 128;
 constexpr double kPullRetrySeconds = 0.5;
 // Chunks requested and not yet received or retried. Steam queues a fast sender's messages and then rejects
-// them (LimitExceeded); 96 KB drains well inside the retry window at Steam's default 256 KB/s send rate.
-constexpr size_t kPullWindow = 96;
+// them (LimitExceeded), together with the host's gameplay packets. The window halves when pulls go unanswered
+// and grows by one chunk per window of arrivals, so the transfer shares the link instead of saturating it.
+constexpr size_t kPullWindowMin = 8, kPullWindowStart = 32, kPullWindowMax = 128;
 
 enum Type : uint8_t { kRequest = 1, kOffer = 2, kPull = 3, kChunk = 4 };
 
@@ -206,7 +207,7 @@ public:
         std::memcpy(sha_, sha, 32);
         uint32_t chunks = ChunkCount(size);
         have_.assign(chunks, false);
-        requested_.assign(chunks, -1e9);
+        requested_.assign(chunks, kNeverRequested);
         return true;
     }
 
@@ -219,6 +220,7 @@ public:
         std::memcpy(bundle_.data() + offset, data, size);
         have_[index] = true;
         ++received_;
+        window_ = std::min<double>(kPullWindowMax, window_ + 1.0 / window_);
         return true;
     }
 
@@ -226,9 +228,21 @@ public:
     std::vector<uint32_t> NextPull(double now, size_t max) {
         std::vector<uint32_t> out;
         size_t chunks = have_.size(), pending = 0;
-        for (size_t index = 0; index < chunks; ++index)
-            if (!have_[index] && now - requested_[index] < kPullRetrySeconds) ++pending;
-        max = std::min(max, pending < kPullWindow ? kPullWindow - pending : 0);
+        bool lost = false;
+        for (size_t index = 0; index < chunks; ++index) {
+            if (have_[index]) continue;
+            if (now - requested_[index] < kPullRetrySeconds) {
+                ++pending;
+            } else if (requested_[index] > kNeverRequested && requested_[index] >= lastCut_) {
+                lost = true;
+            }
+        }
+        if (lost) {
+            window_ = std::max<double>(kPullWindowMin, window_ / 2);
+            lastCut_ = now;
+        }
+        size_t window = static_cast<size_t>(window_);
+        max = std::min(max, pending < window ? window - pending : 0);
         for (size_t step = 0; step < chunks && out.size() < max; ++step) {
             size_t index = (cursor_ + step) % chunks;
             if (have_[index] || now - requested_[index] < kPullRetrySeconds) continue;
@@ -247,6 +261,7 @@ public:
         return std::memcmp(digest.data(), sha_, 32) == 0;
     }
     uint32_t Transfer() const { return transfer_; }
+    size_t Window() const { return static_cast<size_t>(window_); }
     float Progress() const { return have_.empty() ? 0.f : static_cast<float>(received_) / have_.size(); }
     const std::vector<uint8_t>& Bundle() const { return bundle_; }
 
@@ -257,6 +272,9 @@ private:
     std::vector<bool> have_;
     std::vector<double> requested_;
     size_t received_ = 0, cursor_ = 0;
+    static constexpr double kNeverRequested = -1e9;
+    // A loss halves the window once; pulls requested before the last cut do not halve it again.
+    double window_ = kPullWindowStart, lastCut_ = kNeverRequested;
 };
 
 } // namespace coop::savesync
