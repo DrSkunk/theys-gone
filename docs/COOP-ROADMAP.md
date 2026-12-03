@@ -19,7 +19,7 @@ QA levels are defined in [DEVELOPMENT.md](DEVELOPMENT.md#qa-levels-and-evidence)
 
 | Area | One-PC lab | Two PCs / Steam | State |
 |---|---|---|---|
-| Join from title, hot join, leave, rejoin | Automated: `pair`, `dropinout`, `coop` | 2026-11-06 Steam join worked with the old menu; the drop-in CO-OP menu is untested | Works on one PC |
+| Join from title, hot join, leave, rejoin | Automated: `pair`, `dropinout`, `coop`; over Steam between two accounts: `steam-pair` (1 PASS, 1 guest load fault in 2 runs) | 2026-11-06 Steam join worked with the old menu; the drop-in CO-OP menu is untested on two PCs | Works on one PC; [Steam lab evidence](REPLICATION-RESEARCH.md#steam-lobby-co-op-between-two-accounts-on-one-pc-2026-12-03-one-pc-two-games-steam) |
 | Host-save transfer | Automated | 7.5 MB in about 36 s with ~1,300 Steam send failures | Works; Steam pacing is a known defect |
 | Guest save safety (sandbox, recovery) | Automated: `saveguard`, `save-recovery`, `save-recovery-autolan`, `guard-*` | Not rerun since the recovery rework | Works on one PC; pause-menu return on a borrowed save is unvalidated |
 | Avatars, animation, items, appearance, flashlight | Automated (`coop`) | Two-PC tested (no flashlight) | Works |
@@ -152,8 +152,10 @@ changing normal replica behavior
    ([evidence](REPLICATION-RESEARCH.md#matched-native-listener-filter-controls-2026-12-01-one-pc-one-game)).
    Joined-session teardown and filtering remain unverified.
    The `native-readiness` scenario checks startup and identities without
-   starting a listener; Steam transport between the two lab accounts is the
-   next check before a native join.
+   starting a listener. Steam lobbies and transport between the two lab
+   accounts now work in `steam-pair`
+   ([evidence](REPLICATION-RESEARCH.md#steam-lobby-co-op-between-two-accounts-on-one-pc-2026-12-03-one-pc-two-games-steam));
+   joined-session teardown is the remaining check before a native join.
    *Stop rule:* each run tests one written hypothesis. If two consecutive
    runs do not move the question forward, stop, record why in the handoff
    and keep the current architecture.

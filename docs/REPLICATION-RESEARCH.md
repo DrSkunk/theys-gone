@@ -29,7 +29,7 @@ Sections are not in chronological order. Index by date:
 | 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review; Native crowd manager spawn placement; Grounded crowd placement; Title sandbox diagnostics; Title sandbox failure regression; Crowd matrix getter trace; Hot-join adoption failure |
 | 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up; Horde POI actor and shutdown follow-up; Windows exit-code diagnostics and native teardown; Horde revalidation after Windows exit diagnostics; Supervised broad co-op revalidation |
 | 2026-12-01 | Split gameplay/shutdown verdicts; Startup-hang recovery; Broad co-op regression; Targeted human-NPC replica rebuild regression; Native listener readiness and teardown; Native host listener without streaming-RPC drops; Mid-mission LAN join regression; Guest fault after story catch-up; Companion-suppression control; Complete companion mesh control; Matched native-listener filter controls; Complete companion mesh catch-up rerun; Broad co-op feature check and cleanup timeout; Drop-in/out and own-save rejoin; Story save ownership and mission isolation; Joining during PBC2 |
-| 2026-12-03 | Distinct Steam users in the one-PC lab |
+| 2026-12-03 | Distinct Steam users in the one-PC lab; Steam lobby co-op between two accounts on one PC |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -7016,3 +7016,53 @@ separate-PC behavior.
 - **Not established:** Steam transport, lobbies, invites or native
   replication between the two accounts. This is still one PC, not two-PC
   evidence.
+- **Correction (same day):** the sandboxed client in this run was offline.
+  Its `connection_log.txt` shows "GetCMListForConnect -- web API call
+  failed" and repeated "Logged Off" reconnects: Steam resolves names from
+  `resolv.conf`, whose host stub `127.0.0.53` is unreachable in the pasta
+  namespace. The guest game still reported its cached user, so this run
+  established distinct users but not an online second account. See the next
+  entry for the fix.
+
+### Steam lobby co-op between two accounts on one PC (2026-12-03, one PC, two games, Steam)
+
+- **Change:** debug commands `host-steam [private|friends|public]` and
+  `join-steam <lobbyId>`, Steam fields (user, lobby, partner, members,
+  owner, visibility) in the snapshot, and a `steam-pair` scenario. The host
+  plays under the desktop account and opens a public lobby; the title-screen
+  guest, under the sandboxed account, joins it by ID. The run then checks
+  flashlights both ways, time, weather, a debug enemy pack, leaving to the
+  guest's own save, and a hot-rejoin of the same lobby.
+- **Run 1:** `steam-pair-20261203T192103`, **FAIL**. The public lobby
+  opened; the guest's `JoinLobby` returned `EChatRoomEnterResponse` 5. The
+  sandboxed client was offline (previous entry's correction). A DNS probe
+  inside the namespace timed out against `127.0.0.53` and answered through
+  pasta's `--dns-forward`. `lab.sh` now forwards DNS to `10.89.0.1` and
+  bind-mounts a sandbox `resolv.conf` naming it; the host's own
+  `resolv.conf` is untouched.
+- **Run 2:** `steam-pair-20261203T194335`, **FAIL**. The guest joined the
+  lobby, connected over SteamNetworkingMessages and installed the host's save
+  (11 files) over Steam. About 6 s into loading it the guest died:
+  `fault: exception 0xc0000005 at DaysGone.exe+0x1e00206 (read
+  0x40000000b)`, stack starting at `d3d11.dll+0x1bb00b`; gamescope then
+  segfaulted after its child exited. This signature appears in no archived
+  lab log. The guest's Windows exit code was `0xffff7001`. The runner now
+  stops waiting for a join when the game exits or reports a join failure,
+  and prints the last fault line.
+- **Run 3:** `steam-pair-20261203T200537`, **PASS** (gameplay PASS,
+  shutdown KNOWN: both games recorded the known `IPC:CSteamEngin` SIGSEGV
+  after exit code 0). Both games were in the Steam session; the guest was a
+  non-owner member of the host's public lobby and each named the other as
+  partner. Avatars, story signature (`0cb9fb73`), flashlights both ways,
+  time (18.56) and weather followed; 8 host enemies streamed as 8 guest
+  replicas and hit the guest's stand-in for 12. The guest left, returned to
+  the title, continued its own unchanged save, and hot-joined the same
+  lobby again from its own world with matching story. The host kept its
+  public lobby throughout. The guest's own saves and the base copy were
+  unchanged.
+- **Observed:** Steam lobby join, Steam transport, host-save transfer over
+  Steam and the core co-op loop between two accounts work in the one-PC
+  lab. **Unknown:** the run 2 guest load fault (1 of 2 loads after the DNS
+  fix); whether Steam send failures during save transfer still occur (not
+  scored); invites and friends-only lobbies. Both clients share one PC and
+  one public IP, so this is not two-PC or real-network evidence.

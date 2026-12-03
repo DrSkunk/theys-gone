@@ -213,6 +213,49 @@ class CrowdTransformTests(unittest.TestCase):
                 self.assertEqual([item.state for item in poi_checks], ["SKIP"])
 
 
+class SteamPairTests(unittest.TestCase):
+    def test_public_lobby_needs_an_owned_settled_public_lobby(self):
+        hosting = {"kind": "steam", "steam": {"owner": True, "visibility": "public", "lobby": "109775241058543776",
+                                              "busy": False}}
+        self.assertTrue(scenario.hosts_public_lobby(hosting))
+        self.assertEqual(scenario.steam_lobby(hosting), 109775241058543776)
+        for change in ({"visibility": "private"}, {"owner": False}, {"lobby": "0"}, {"busy": True}):
+            with self.subTest(change=change):
+                state = {"kind": "steam", "steam": {**hosting["steam"], **change}}
+                self.assertFalse(scenario.hosts_public_lobby(state))
+        self.assertEqual(scenario.steam_lobby({"steam": {"lobby": "x"}}), 0)
+        self.assertEqual(scenario.steam_lobby({}), 0)
+
+    def test_join_wait_stops_on_a_join_error_or_a_dead_game(self):
+        def lab_with(log_after: str, alive: bool, states: list):
+            lab = mock.Mock()
+            lab.log_text.side_effect = ["start\n", "start\n" + log_after] * 3
+            lab.snapshot.side_effect = states
+            lab.alive.return_value = alive
+            return lab
+
+        with mock.patch.object(scenario.time, "sleep"):
+            lab = lab_with("[1] session event: Could not join: unexpected error\n", True, [{"pawn": False}])
+            self.assertEqual(scenario.wait_for_join(lab, "guest", 60), (None, "Could not join: unexpected error"))
+            lab = lab_with("[1] fault: exception 0xc0000005 at DaysGone.exe+0x1\n", False, [None])
+            state, failure = scenario.wait_for_join(lab, "guest", 60)
+            self.assertIsNone(state)
+            self.assertIn("the game exited", failure)
+            self.assertIn("DaysGone.exe+0x1", failure)
+            lab = lab_with("", True, [{"pawn": False}, {"pawn": True}])
+            self.assertEqual(scenario.wait_for_join(lab, "guest", 60), ({"pawn": True}, ""))
+
+    def test_retries_only_while_steam_is_busy(self):
+        lab = mock.Mock()
+        lab.debug.side_effect = [(False, "Steam is busy; retry"), (True, "ok")]
+        with mock.patch.object(scenario.time, "sleep"):
+            self.assertEqual(scenario.retry_debug(lab, "guest", "join-steam", "1"), (True, "ok"))
+        lab = mock.Mock()
+        lab.debug.return_value = (False, "join-steam needs a Steam lobby ID")
+        self.assertFalse(scenario.retry_debug(lab, "guest", "join-steam", "x")[0])
+        self.assertEqual(lab.debug.call_count, 1)
+
+
 class NativeReadinessTests(unittest.TestCase):
     def test_requires_distinct_initialized_users_not_only_client_startup(self):
         host = "network: Steam ready as 11111111111111111 on Days Gone using SteamNetworkingMessages"
@@ -1717,6 +1760,9 @@ class GuestStateTests(unittest.TestCase):
         self.assertTrue(scenario.start_guest_from_title(lab, scenario.Checks()))
         self.assertEqual(events, ["baseline", "startup checked", "baseline", "join"])
         self.assertIn("guest", lab.guarded)
+
+        lab.reveal_title.return_value = ({"kind": "steam", "host": True, "guest": False, "connected": False}, "")
+        self.assertTrue(scenario.start_guest_from_title(lab, scenario.Checks()))
 
         lab.debug.reset_mock()
         lab.reveal_title.return_value = ({"kind": "lan-join", "connected": True}, "")

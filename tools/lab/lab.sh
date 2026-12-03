@@ -280,14 +280,18 @@ cmd_start() {
         # its own network namespace with internet access and no port mirroring to the host. pasta runs
         # it as root in a user namespace, which Steam refuses, so bwrap maps the real user back. bwrap's
         # user namespace shows the host's root-owned /tmp/.X11-unix as foreign, which gamescope
-        # rejects, so the sandbox gets its own; x_display reaches it through the socket file.
+        # rejects, so the sandbox gets its own; x_display reaches it through the socket file. Steam
+        # resolves names itself from resolv.conf, whose host stub (127.0.0.53) the namespace cannot
+        # reach; without DNS the client stays logged off while games still see its cached user.
         rm -rf "$dir/tmp"
         mkdir -p "$dir/tmp/.X11-unix"
         chmod 1777 "$dir/tmp" "$dir/tmp/.X11-unix"
+        printf 'nameserver 10.89.0.1\n' >"$dir/resolv.conf"
         local sandbox=("$PASTA" --foreground --quiet --config-net --address 10.89.0.2 --netmask 24
-                       --gateway 10.89.0.1 -t none -u none -T none -U none --
+                       --gateway 10.89.0.1 --dns-forward 10.89.0.1 -t none -u none -T none -U none --
                        bwrap --unshare-user --uid "$(id -u)" --gid "$(id -g)"
-                       --dev-bind / / --bind "$dir/tmp" /tmp --tmpfs /dev/shm
+                       --dev-bind / / --ro-bind "$dir/resolv.conf" /etc/resolv.conf
+                       --bind "$dir/tmp" /tmp --tmpfs /dev/shm
                        --unshare-ipc --die-with-parent --setenv HOME "$steam_home")
         local script
         script="$(printf '%q ' "$steam_home/.local/share/Steam/steam.sh" -silent -nofriendsui -no-browser) >\"\$LAB_DIR/steam.log\" 2>&1 & sleep $STEAM_WAIT; exec $(printf '%q ' "${launch[@]}" STEAM_COMPAT_CLIENT_INSTALL_PATH="$steam_home/.local/share/Steam" "${game[@]}")"

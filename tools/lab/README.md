@@ -22,7 +22,11 @@ touching the desktop or a real install, so paired co-op tests can be scripted.
   it its own network namespace with internet access. Games find their Steam
   client on TCP `127.0.0.1:57343`, which only the first client to start can
   bind. In a shared network namespace a sandboxed game therefore signs in as
-  the desktop's account. `lab.sh` uses `pasta` from `PATH`, else
+  the desktop's account. Steam resolves names itself from `resolv.conf`, and
+  the host's stub resolver (`127.0.0.53`) is unreachable from the namespace,
+  so pasta forwards DNS to `10.89.0.1` and the sandbox sees a `resolv.conf`
+  naming it. Without that the client stays logged off while games still
+  report its cached user. `lab.sh` uses `pasta` from `PATH`, else
   `$THEYS_GONE_LAB/bin/pasta` (override with `THEYS_GONE_LAB_PASTA`). The
   `passt` package can be unpacked there without root. Its display is reached
   through the X socket file in the sandbox's `/tmp`. Sign the client in once
@@ -196,6 +200,7 @@ idle. Quit existing games through their menus before stopping their helpers.
 |---|---|
 | `shutdown` | One isolated game reaches the native title and quits through its menu; no gameplay or co-op is exercised |
 | `pair` | The title CO-OP menu and normal status are visible, both games reach gameplay, and the guest joins the host's save |
+| `steam-pair` | The host (desktop account) opens a public Steam lobby; the title-screen guest (`--steam-home` account) joins it by ID. Scores lobby membership and partners, avatars, story, flashlights, time, weather, debug enemies, leaving to the guest's own save and a Steam hot-rejoin |
 | `native-readiness` | Two solo games use the native-replication research settings and check for distinct initialized Steam users. Does **not** start a listener, join the guest, or test replication; missing initialization reports SKIP/INCOMPLETE. Joined-session teardown remains unverified |
 | `native-listener` | Host only: probes an idle `SteamNetDriver`, waits 60 seconds and probes again, then tests return to the title with `DropStreamingStatus=0` and `DropLevelVisibility=0`. No guest joins; this is a teardown diagnostic, not a viable guest configuration. A failed return retains the running clone |
 | `native-listener-drops` | The same host-only diagnostic with both streaming-RPC drops enabled. Drops now require a live controller `NetConnection`; local host streaming must remain intact. Earlier global drops left the host black on return to the title; a failed return retains the running clone |
