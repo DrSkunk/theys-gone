@@ -30,7 +30,7 @@ Sections are not in chronological order. Index by date:
 | 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up; Horde POI actor and shutdown follow-up; Windows exit-code diagnostics and native teardown; Horde revalidation after Windows exit diagnostics; Supervised broad co-op revalidation |
 | 2026-12-01 | Split gameplay/shutdown verdicts; Startup-hang recovery; Broad co-op regression; Targeted human-NPC replica rebuild regression; Native listener readiness and teardown; Native host listener without streaming-RPC drops; Mid-mission LAN join regression; Guest fault after story catch-up; Companion-suppression control; Complete companion mesh control; Matched native-listener filter controls; Complete companion mesh catch-up rerun; Broad co-op feature check and cleanup timeout; Drop-in/out and own-save rejoin; Story save ownership and mission isolation; Joining during PBC2 |
 | 2026-12-03 | Distinct Steam users in the one-PC lab; Steam lobby co-op between two accounts on one PC; Steam drop-in/out, crash recovery and save transfer pacing |
-| 2026-12-04 | Crash baseline and native Steam join; Guarded native combat attempts; Native presentation stage control; Native host input and focus control; Native loading join trace |
+| 2026-12-04 | Crash baseline and native Steam join; Guarded native combat attempts; Native presentation stage control; Native host input and focus control; Native loading join trace; Ordered native loading caller trace |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -7587,3 +7587,55 @@ separate-PC behavior.
   exit does not prove a clean native shutdown, so guest shutdown remains
   unverified. Final evidence and both stopped clones were archived intact
   under the deployment lock; preflight was idle.
+
+### Ordered native loading caller trace (2026-12-04, one PC, two games, Steam)
+
+- **Question and method:** which calls surround the host loading widget's
+  construction during a native guest join? The protected
+  `native-loading-trace` control compared an idle listener with a join. It
+  logged up to 32 selected loading-related ProcessEvent entries in order
+  with native executable caller stacks; the trace is not a complete event
+  sequence and can affect timing. No takeover or enemy spawn was attempted.
+- **Build and result:** `42ea234` plus uncommitted tracing changes, game
+  build 19221447, ASI SHA-256
+  `b524455480bd0de8b847eb77543ee8b497ccb6235145742560336af416bc141a`.
+  `native-loading-trace-20261204T113330` **FAIL** (gameplay FAIL, shutdown
+  UNVERIFIED), not a two-PC test.
+- **Observed:** the idle listener recorded 128 distinct class/function
+  entries in 10.3 seconds and no selected loading events; the join recorded
+  333 in 14.8 seconds. In the host log, the remote controller's BeginPlay
+  entry appeared at +4.567 s, the loading level's
+  `cin_main_menu_C.ReceiveBeginPlay` at +4.576 s, the loading widget's
+  `Construct` at +4.583 s, the local controller's loading-level visibility
+  event at +4.584 s, and loading audio events at +4.585 s. The widget and
+  level BeginPlay stacks share the same enclosing native frames. Both
+  joined screenshots from each game showed loading tips on manual
+  inspection, including the second pair that OCR marked SKIP. The host
+  moved 15.1 m under W at the listener stage and 0.0 m under S after
+  joining; input versus obstruction remains unresolved.
+- **Derived:** the recorded native stack enters `exe+0x59a1c0` via its
+  `exe+0x59a5f0` return address, then `exe+0x59bc00` and
+  `exe+0x5bec90`, before activating the loading level. On this build,
+  the class-registration code names `ABendAmbientGenerator` and its
+  constructor installs a vtable whose `+0x460` slot points to
+  `exe+0x59a1c0`. The reflected `BendGameplayStatics.ShowLoadingScreen`
+  thunk also calls `exe+0x5bec90`; the observed caller requests its enabled
+  state. The widget was constructed within the loading level's BeginPlay
+  call chain, not merely alongside it.
+- **Unknown:** the stack does not identify which ambient-generator instance
+  made the request, why it ran, or why the loading state persisted. The
+  remote controller appeared first, but timing alone does not prove it
+  caused the request. Identify the generator and its controller before
+  changing the loading screen or its initialization. Continuous save
+  protection through takeover and two-PC behavior remain unverified.
+- **Cleanup and later verification:** the native connection closed and both
+  guarded save checks passed before debug protection was restored. Both
+  automated menu quits failed and the scenario retained the games. After
+  identifying each isolated window and confirming no visible `LOAD FAILED`
+  dialog, normal window-close requests stopped both games. All 37 host,
+  48 guest and 26 base-copy baseline files matched after exit, with no
+  profile changes. The host had the known Steam-thread SIGSEGV; the guest
+  had no OS crash record. Both Windows supervisors reported zero exits,
+  which does not establish a clean guest shutdown. The stopped clones and
+  final evidence were archived intact under the deployment lock; lab
+  preflight was idle.

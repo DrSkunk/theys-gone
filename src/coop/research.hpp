@@ -3,6 +3,7 @@
 #include "ue.hpp"
 
 #include <string>
+#include <string_view>
 #include <cstddef>
 #include <vector>
 
@@ -12,6 +13,27 @@ namespace detail {
 
 inline bool ParameterFits(int offset, int elementSize, int parmsSize) {
     return offset >= 0 && elementSize > 0 && offset <= parmsSize && elementSize <= parmsSize - offset;
+}
+
+enum class LoadingTraceKind { none, construct, beginPlay, visibility, opened };
+
+inline LoadingTraceKind LoadingTraceCandidate(std::string_view function) {
+    if (function == "Construct") return LoadingTraceKind::construct;
+    if (function == "ReceiveBeginPlay") return LoadingTraceKind::beginPlay;
+    if (function == "ServerUpdateLevelVisibility") return LoadingTraceKind::visibility;
+    if (function == "OnLoadingScreenOpened") return LoadingTraceKind::opened;
+    return LoadingTraceKind::none;
+}
+
+inline bool LoadingTraceMatches(LoadingTraceKind kind, std::string_view cls) {
+    switch (kind) {
+    case LoadingTraceKind::construct: return cls == "UI_LoadingScreenWidget_C";
+    case LoadingTraceKind::beginPlay: return cls == "BendDefaultPlayerController_C" || cls == "cin_main_menu_C";
+    case LoadingTraceKind::visibility: return cls == "BendDefaultPlayerController_C";
+    case LoadingTraceKind::opened: return cls == "OW_MusicManager_C" || cls == "OW_Master_InteractiveMusic_C";
+    case LoadingTraceKind::none: return false;
+    }
+    return false;
 }
 
 struct LifetimeProperty {

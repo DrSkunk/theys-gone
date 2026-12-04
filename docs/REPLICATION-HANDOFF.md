@@ -53,11 +53,16 @@ investigations are in the [research log](REPLICATION-RESEARCH.md).
   loading-level visibility event, but its aggregate counts do not establish
   order or cause. Both games stuck on loading screens during cleanup; after
   normal window-close requests their save hashes matched the baselines.
-  The host had the known lab shutdown crash and the guest's clean exit was
-  unverified. See the research log. Stop repeating the same spawn request;
-  capture the loading events' order and callers and separately test an
-  unobstructed input path. Do not suppress the widget without establishing
-  its cause. The observed
+  An ordered follow-up placed the widget construction inside the loading
+  level's BeginPlay chain, reached through an `ABendAmbientGenerator`
+  loading-screen request after the remote controller's BeginPlay. It did
+  not identify the generator instance or why loading persisted. Both games
+  again needed normal window-close requests, their post-exit save hashes
+  matched, the host had the known lab shutdown crash, and the guest's clean
+  exit was unverified. See the research log. Stop repeating the same spawn
+  request; identify the generator and its controller, and separately test
+  an unobstructed input path. Do not suppress the widget without establishing
+  the underlying cause. The observed
   teardown needed four fixes in `research.cpp`:
   - `net-disconnect` keeps the guest's world for the `?closed` travel and
     only calls `UEngine::ShutdownWorldNetDriver` (`exe+0x2c0d870`); stock

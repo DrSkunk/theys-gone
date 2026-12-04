@@ -1510,6 +1510,26 @@ void TestResearchParameterBounds() {
     assert(!ParameterFits(std::numeric_limits<int>::max(), 1, 4));
 }
 
+void TestResearchLoadingTraceTargets() {
+    using coop::research::detail::LoadingTraceCandidate;
+    using coop::research::detail::LoadingTraceKind;
+    using coop::research::detail::LoadingTraceMatches;
+    auto matches = [](const char* function, const char* cls) {
+        return LoadingTraceMatches(LoadingTraceCandidate(function), cls);
+    };
+    assert(matches("Construct", "UI_LoadingScreenWidget_C"));
+    assert(matches("ReceiveBeginPlay", "BendDefaultPlayerController_C"));
+    assert(matches("ReceiveBeginPlay", "cin_main_menu_C"));
+    assert(matches("ServerUpdateLevelVisibility", "BendDefaultPlayerController_C"));
+    assert(matches("OnLoadingScreenOpened", "OW_MusicManager_C"));
+    assert(matches("OnLoadingScreenOpened", "OW_Master_InteractiveMusic_C"));
+    assert(!matches("Tick", "UI_LoadingScreenWidget_C"));
+    assert(!matches("Construct", "UI_HudWidget_C"));
+    assert(!matches("ReceiveBeginPlay", "SwarmerController_C"));
+    assert(!matches("ServerUpdateLevelVisibility", "cin_main_menu_C"));
+    assert(LoadingTraceCandidate("Tick") == LoadingTraceKind::none);
+}
+
 void TestStreamingMerge() {
     using coop::streaming::TileRecord;
     auto rec = [](int32_t tile, int32_t lod) { TileRecord r; r.tile = tile; r.lod = lod; return r; };
@@ -1717,6 +1737,7 @@ int main() {
     TestStreamingMerge();
     TestResearchLifetime();
     TestResearchParameterBounds();
+    TestResearchLoadingTraceTargets();
     TestSession();
     TestSavePolicy();
     TestSaveSync();

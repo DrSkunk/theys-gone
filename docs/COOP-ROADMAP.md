@@ -181,9 +181,15 @@ changing normal replica behavior
    baselines; the host had the known lab shutdown crash and the guest's
    clean exit remains unverified
    ([evidence](REPLICATION-RESEARCH.md#native-loading-join-trace-2026-12-04-one-pc-two-games-steam)).
-   *Next:* stop repeating the same ambient request. Capture the order and
-   callers of the loading events during a join before changing UI behavior.
-   Separately distinguish blocked input from an obstructed movement path.
+   An ordered caller trace then showed the remote controller beginning
+   play before the loading level and widget. The widget was constructed
+   inside the loading-level BeginPlay chain, called from an
+   `ABendAmbientGenerator` loading-screen request. The trace did not identify
+   the generator instance or explain why loading persisted
+   ([evidence](REPLICATION-RESEARCH.md#ordered-native-loading-caller-trace-2026-12-04-one-pc-two-games-steam)).
+   *Next:* identify which ambient generator and controller make that
+   loading request before changing their behavior. Separately distinguish
+   blocked input from an obstructed movement path.
    Investigate targeting, damage and appearance only after the setup shows
    an active AI and protection is verified.
    Follow the [port gates](REPLICATION-HANDOFF.md#follow-up-gates-toward-campaign-co-op);

@@ -148,10 +148,16 @@ struct TraceHash {
     }
 };
 
+struct TraceFunction {
+    bool perObject = false;
+    detail::LoadingTraceKind loading = detail::LoadingTraceKind::none;
+};
+
 bool g_tracing = false;
 double g_traceStart = 0;
 std::unordered_map<TraceKey, TraceEntry, TraceHash> g_trace;
-std::unordered_map<UObject*, bool> g_tracePerObject;
+std::unordered_map<UObject*, TraceFunction> g_traceFunctions;
+unsigned g_loadingTraceCount = 0;
 
 double Seconds() {
     LARGE_INTEGER frequency, counter;
@@ -2505,9 +2511,11 @@ bool NetDisconnect(std::string& summary) {
 
 void TraceStart() {
     g_trace.clear();
+    g_traceFunctions.clear();
+    g_loadingTraceCount = 0;
     g_traceStart = Seconds();
     g_tracing = true;
-    Log("research: ProcessEvent trace started");
+    Log("research: ProcessEvent trace started (loading-event callers enabled, limit=32)");
 }
 
 bool Tracing() { return g_tracing; }
@@ -2539,21 +2547,47 @@ void WatchJoinedController() {
     g_watchedPawn = pawn;
 }
 
+void TraceLoadingEvent(UObject* obj, UObject* fn, void* parms, detail::LoadingTraceKind kind) {
+    if (g_loadingTraceCount >= 32 || !IsLive(obj) || !IsLive(obj->cls) || !IsLive(fn) ||
+        !detail::LoadingTraceMatches(kind, Name(obj->cls)))
+        return;
+    std::string extra;
+    if (kind == detail::LoadingTraceKind::visibility) {
+        FName package{};
+        bool read = ReadEventParam(fn, parms, "PackageName", package);
+        std::string level = read ? NameString(package.index) : "<unreadable>";
+        if (read && level != "<bad-name>" && level.find("loading_screen") == std::string::npos) return;
+        uint8_t visible = 0;
+        bool visibleRead = ReadEventParam(fn, parms, "bIsVisible", visible);
+        extra = " package=" + level + " visibleRaw=" + (visibleRead ? std::to_string(visible) : "<unreadable>");
+    }
+    ++g_loadingTraceCount;
+    std::string stack = ExeStack();
+    if (stack.empty()) stack = " <no executable frames>";
+    Log("research: trace +%.3fs loading event %s.%s on %s%s; caller:%s", Seconds() - g_traceStart,
+        Name(obj->cls).c_str(), Name(fn).c_str(), FullName(obj).c_str(), extra.c_str(), stack.c_str());
+    if (g_loadingTraceCount == 32)
+        Log("research: trace loading-event limit reached; later events are not logged");
+}
+
 void TraceEvent(UObject* obj, UObject* fn, void* parms) {
     if (!g_tracing || !obj || !fn) return;
     WatchJoinedController();
     if (g_trace.size() >= 200000) return;
-    auto [perObject, inserted] = g_tracePerObject.try_emplace(fn, false);
+    auto [function, inserted] = g_traceFunctions.try_emplace(fn);
     if (inserted && IsLive(fn)) {
         auto name = Name(fn);
-        perObject->second = name.starts_with("OnRep_") || name == "ReceiveBeginPlay" || name == "ClientRestart";
+        function->second.perObject = name.starts_with("OnRep_") || name == "ReceiveBeginPlay" || name == "ClientRestart";
+        function->second.loading = detail::LoadingTraceCandidate(name);
     }
-    auto& entry = g_trace[{obj->cls, fn, perObject->second ? obj : nullptr}];
+    if (function->second.loading != detail::LoadingTraceKind::none)
+        TraceLoadingEvent(obj, fn, parms, function->second.loading);
+    auto& entry = g_trace[{obj->cls, fn, function->second.perObject ? obj : nullptr}];
     if (entry.count++ == 0) {
         entry.object = IsLive(obj) ? FullName(obj) : "<stale>";
         static UObject* playerStateClass = FindClass("PlayerState");
         static UObject* controllerClass = FindClass("Controller");
-        if (perObject->second && IsLive(obj) &&
+        if (function->second.perObject && IsLive(obj) &&
             ((playerStateClass && IsA(obj, playerStateClass)) || (controllerClass && IsA(obj, controllerClass))))
             Log("research: trace +%.3fs first %s on %s", Seconds() - g_traceStart, Name(fn).c_str(), Name(obj).c_str());
     }
@@ -2590,6 +2624,7 @@ bool TraceStop(const std::wstring& path, std::string& summary) {
     std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.first < b.first; });
     std::fprintf(file, "# %.1f s, %d unique class.function pairs (OnRep_*, ReceiveBeginPlay, ClientRestart: per object)\n",
                  Seconds() - g_traceStart, static_cast<int>(rows.size()));
+    std::fprintf(file, "# Selected loading events and their native caller stacks are in TheysGone.log (limit 32).\n");
     for (auto& [name, entry] : rows) {
         std::fprintf(file, "%8llu %s  on %s\n", static_cast<unsigned long long>(entry->count), name.c_str(),
                      entry->object.c_str());
