@@ -452,14 +452,19 @@ class Lab:
         self.record_baselines()
         return changes
 
-    def check_saves(self, checks: "Checks", name: str, label: str) -> bool:
-        """Checks the saves guarded so far and stops guarding them, e.g. before the player plays alone."""
+    def check_saves(self, checks: "Checks", name: str, label: str, allow: tuple[str, ...] = ()) -> bool:
+        """Checks the saves guarded so far and stops guarding them, e.g. before the player plays alone.
+        Changes to files named in `allow` are reported but do not fail the check."""
         if name not in self.guarded:
             return checks.check(label, False, "no save baseline was recorded")
         baseline = self.guarded[name]
         changes = self.observe_saves(name, label, baseline)
+        allowed = [change for change in changes if Path(change).name in allow]
+        changes = [change for change in changes if change not in allowed]
         if changes:
             return checks.check(label, False, ", ".join(changes[:5]))
+        if allowed:
+            print(f"INFO {label}: allowed changes {', '.join(allowed)}", flush=True)
         del self.guarded[name]
         try:
             self.record_baselines()
@@ -1081,14 +1086,16 @@ def scenario_steam_pair(lab: Lab, checks: Checks) -> None:
         check_story_matches(lab, checks, "after the Steam rejoin")
 
 
+NATIVE_GUEST_CONFIG = {
+    "Transport": "menu", "PeerHost": "", "Discovery": "0", "Port": str(HOST_PORT + 1), "PlayerName": "Guest",
+    "Research.PawnReplication": "1", "Research.BendHealthReplication": "1",
+    "Research.ClientNavigation": "1", "Research.ClientPossess": "1",
+}
+
+
 def scenario_native_readiness(lab: Lab, checks: Checks) -> None:
     """Two solo games with native research settings have distinct initialized Steam users."""
-    guest_config = {
-        "Transport": "menu", "PeerHost": "", "Discovery": "0", "PlayerName": "Guest",
-        "Research.PawnReplication": "1", "Research.BendHealthReplication": "1",
-        "Research.ClientNavigation": "1", "Research.ClientPossess": "1",
-    }
-    for name, config in (("host", NATIVE_HOST_CONFIG), ("guest", guest_config)):
+    for name, config in (("host", NATIVE_HOST_CONFIG), ("guest", NATIVE_GUEST_CONFIG)):
         lab.create(name, **config)
         if name == "guest":
             lab.sh("start", name, "--steam-home", str(SECOND_STEAM))
@@ -1136,6 +1143,312 @@ def scenario_native_readiness(lab: Lab, checks: Checks) -> None:
             finally:
                 if "host" in debug_started:
                     end_native_debug(lab, checks, "host")
+
+
+def native_client_connections(probe: str) -> int:
+    counts = re.findall(r"^NETDRIVER SteamNetDriver \S+ ServerConnection=.+? ClientConnections=(\d+)$", probe,
+                        re.MULTILINE)
+    return max((int(count) for count in counts), default=0)
+
+
+def native_server_connection(probe: str) -> str | None:
+    match = re.search(r"^NETDRIVER SteamNetDriver \S+ ServerConnection=(?!null )(.+?) ClientConnections=\d+$", probe,
+                      re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def native_world_driver(probe: str) -> str | None:
+    """The net driver of the game world (ORWorld), or None."""
+    match = re.search(r"^WORLD World /Game/Maps/ORWorld/ORWorld\.ORWorld NetDriver=(\S+(?: \S+)?) DemoNetDriver=",
+                      probe, re.MULTILINE)
+    if match is None:
+        return "no ORWorld line"
+    return None if match.group(1) == "null" else match.group(1)
+
+
+def native_proxies(probe: str, cls: str) -> int:
+    """Actors of a class that this game holds as replicated proxies (not authority)."""
+    return sum(int(count) for count in re.findall(rf"^PROXY\s+(\d+) {re.escape(cls)} role=[12]$", probe, re.MULTILINE))
+
+
+def native_swarmers(probe: str) -> list[dict]:
+    swarmers = []
+    for match in re.finditer(r"^SWARMER: (.+?) vtable=\S+ class=\S+ Role=(\d+) .*\n  Health=(\S+) .*?Location=(\S+(?: \S+ \S+\))?)"
+                             r"\n  IsAlive=(\S+) bIsDying=\S+ bTearOff=(\S+)", probe, re.MULTILINE):
+        name, role, health, location, alive, tear_off = match.groups()
+        try:
+            value = float(health)
+        except ValueError:
+            value = None
+        at = re.fullmatch(r"\((-?[\d.]+) (-?[\d.]+) (-?[\d.]+)\)", location)
+        swarmers.append({"name": name, "role": int(role), "health": value, "alive": alive == "true",
+                         "tearOff": tear_off == "true", "at": [float(v) for v in at.groups()] if at else None})
+    return swarmers
+
+
+def native_diag_pawns(log: str) -> list[dict]:
+    pawns = []
+    for match in re.finditer(r"research: diag PAWN (.+?) Role=(\d+) RemoteRole=(\d+) .*?GetNetConnection=(\S+) "
+                             r".*? at=\((-?\d+) (-?\d+) (-?\d+)\)", log):
+        name, role, remote, connection, *at = match.groups()
+        pawns.append({"name": name, "role": int(role), "remoteRole": int(remote), "connection": connection,
+                      "at": [int(v) for v in at]})
+    return pawns
+
+
+def native_remote_pawn(pawns: list[dict]) -> dict | None:
+    """On the host, the guest's pawn is the one owned by a network connection."""
+    return next((p for p in pawns if p["role"] == 3 and p["connection"] not in ("null", "<stale>")), None)
+
+
+def native_driven_pawn(pawns: list[dict]) -> dict | None:
+    """On the guest, the pawn it drives through the joined controller is its autonomous proxy."""
+    return next((p for p in pawns if p["role"] == 2), None)
+
+
+def native_probe(lab: Lab, checks: Checks, name: str, label: str) -> str | None:
+    probe_path = lab.win64(name) / "TheysGone-net.txt"
+    probe_path.unlink(missing_ok=True)
+    ok, text = lab.debug(name, "net-probe", timeout=120)
+    if not ok or not probe_path.is_file():
+        checks.check(f"{label}: {name} native network probe completes", False, text)
+        return None
+    probe = probe_path.read_text(encoding="utf-8", errors="replace")
+    shutil.copy2(probe_path, lab.out / f"{name}-net-{label.replace(' ', '-').replace(',', '')}.txt")
+    return probe
+
+
+def native_diag(lab: Lab, name: str) -> list[dict]:
+    before = len(lab.log_text(name))
+    ok, _ = lab.debug(name, "net-diag", timeout=40)
+    return native_diag_pawns(lab.log_text(name)[before:]) if ok else []
+
+
+def native_positions(lab: Lab) -> tuple[dict | None, dict | None]:
+    return native_remote_pawn(native_diag(lab, "host")), native_driven_pawn(native_diag(lab, "guest"))
+
+
+NATIVE_HOLD_MINUTES = 10
+# The native session rewrites each player's own profile (its timestamp and per-player counters); story slots
+# must stay unchanged.
+NATIVE_PROFILE = ("profile.sav",)
+
+
+def native_revert(lab: Lab) -> tuple[bool, str]:
+    """A second net-takeover returns the local player; the reply is generic, so the log line is the evidence."""
+    before = len(lab.log_text("guest"))
+    ok, text = lab.debug("guest", "net-takeover", timeout=40)
+    line = next((line for line in lab.log_text("guest")[before:].splitlines()
+                 if "net-takeover: returned the local player" in line), None)
+    return ok and line is not None and "SetPlayer failed" not in line, line or text
+
+
+def scenario_native_join(lab: Lab, checks: Checks) -> None:
+    """Hypothesis: the guest joins the host through SteamNetDriver with the Run G pipeline, drives its own
+    pawn beside the host for 10 minutes while it sees the host's enemy spawn, move and die, then hands control
+    back and returns to its title without taking the host down."""
+    for name, config in (("host", NATIVE_HOST_CONFIG), ("guest", NATIVE_GUEST_CONFIG)):
+        lab.create(name, **config)
+        if name == "guest":
+            lab.sh("start", name, "--steam-home", str(SECOND_STEAM))
+        else:
+            lab.sh("start", name)
+        entered = lab.sh("enter", name, "600", check=False)
+        if not checks.check(f"{name} starts its own gameplay", entered.returncode == 0,
+                            entered.stdout.strip()[-200:]):
+            return
+    lab.settle_saves("host")
+    lab.settle_saves("guest")
+    ready, detail = distinct_steam_users(lab.log_text("host"), lab.log_text("guest"))
+    if not checks.check("both games have distinct initialized Steam users", ready, detail):
+        return
+    lab.sh("config", "guest", f"Research.ConnectUrl=steam.{steam_identity(lab.log_text('host'))}")
+
+    debug_started: list[str] = []
+    taken_over = False
+    try:
+        for name in ("host", "guest"):
+            ok, text = lab.debug(name, "begin")
+            if not checks.check(f"{name} opens a protected debug session", ok, text):
+                return
+            debug_started.append(name)
+            lab.guard_saves(name)
+            ok, text = lab.debug(name, "god-on")
+            if not checks.check(f"{name} enables damage protection", ok, text):
+                return
+
+        ok, text = lab.debug("host", "net-listen", timeout=40)
+        if not checks.check("host opens a native Steam listener", ok, text):
+            return
+        ok, text = lab.debug("guest", "net-connect", timeout=60)
+        if not checks.check("guest starts a native connect", ok, text):
+            return
+        joined = wait_log(lab, "guest", "research: LoadMap intercept done", timeout=90)
+        if not checks.check("guest merges the host's level", joined is not None, joined or ""):
+            return
+        time.sleep(10)
+        host_probe = native_probe(lab, checks, "host", "after join")
+        guest_probe = native_probe(lab, checks, "guest", "after join")
+        if host_probe is None or guest_probe is None:
+            return
+        checks.check("host has one native client connection", native_client_connections(host_probe) == 1,
+                     f"{native_client_connections(host_probe)} connections")
+        server = native_server_connection(guest_probe)
+        if not checks.check("guest has a native server connection", server is not None, server or ""):
+            return
+        checks.check("guest sees the host's Deacon as a proxy",
+                     native_proxies(guest_probe, "BendDefaultPlayerPawn_C") >= 1)
+
+        ok, text = lab.debug("host", "net-possess", timeout=40)
+        if not checks.check("host spawns and possesses the guest's native pawn", ok, text):
+            return
+        if not checks.check("guest's pawn reaches it as an autonomous proxy",
+                            lab_wait(lambda: native_driven_pawn(native_diag(lab, "guest")), 60) is not None):
+            return
+        ok, text = lab.debug("guest", "net-takeover", timeout=40)
+        taken_over = ok
+        if not checks.check("guest takes over the joined controller", ok, text):
+            return
+        time.sleep(3)
+        check_native_walk(lab, checks, "after the takeover")
+        check_native_enemy(lab, checks)
+
+        rounds = 0
+        for minute in range(NATIVE_HOLD_MINUTES):
+            started = time.monotonic()
+            lab.sh("hold", "guest", "w" if minute % 2 == 0 else "s", "2", check=False)
+            host_probe = native_probe(lab, checks, "host", f"minute {minute + 1}")
+            guest_probe = native_probe(lab, checks, "guest", f"minute {minute + 1}")
+            alive = all((lab.snapshot(n) or {}).get("health", 0) > 0 for n in ("host", "guest"))
+            if not (host_probe and guest_probe and alive and native_client_connections(host_probe) == 1
+                    and native_server_connection(guest_probe)):
+                break
+            rounds += 1
+            time.sleep(max(0.0, 60 - (time.monotonic() - started)))
+        if not checks.check(f"the native session holds for {NATIVE_HOLD_MINUTES} minutes",
+                            rounds == NATIVE_HOLD_MINUTES, f"{rounds} of {NATIVE_HOLD_MINUTES} minutes"):
+            return
+        check_native_walk(lab, checks, f"after {NATIVE_HOLD_MINUTES} minutes")
+
+        ok, text = native_revert(lab)
+        taken_over = False
+        if not checks.check("guest hands control back to its own controller", ok, text):
+            return
+        # Days Gone's GoToMainMenu keeps the world, so the guest must close its net driver itself.
+        ok, text = lab.debug("guest", "net-disconnect", timeout=40)
+        if not checks.check("guest runs the engine's disconnect", ok, text):
+            return
+        closed = lab_wait(lambda: (lambda p: p is not None and native_client_connections(p) == 0)(
+            native_probe(lab, checks, "host", "after the guest left")), 90)
+        checks.check("host drops the guest's native connection", closed is not None)
+        time.sleep(15)
+        settled = lab.wait_for("guest", lambda s: s.get("black") is False
+                               and s.get("save", {}).get("loading") is not True,
+                               timeout=240, interval=5)
+        print(f"INFO guest after disconnect: pawn={(settled or {}).get('pawn')} "
+              f"health={(settled or {}).get('health')}", flush=True)
+        checks.check("guest settles after the disconnect", settled is not None)
+        probe = native_probe(lab, checks, "guest", "after disconnect")
+        # The detached driver object stays listed until garbage collection; the game world must drop it.
+        driver = native_world_driver(probe) if probe is not None else "no probe"
+        checks.check("guest's game world has no net driver after the disconnect", driver is None, driver or "")
+        lab.check_saves(checks, "guest", "guest's own saves unchanged during the native session",
+                        allow=NATIVE_PROFILE)
+        end_native_debug(lab, checks, "guest")
+        debug_started.remove("guest")
+        if (lab.snapshot("guest") or {}).get("pawn"):
+            ok, text = lab.debug("guest", "main-menu")
+            checks.check("guest asks to return to its title", ok, text)
+        title = lab.wait_for("guest", lambda s: s.get("pawn") is False and s.get("black") is False, timeout=180,
+                             interval=5)
+        checks.check("guest reaches its title after the native session", title is not None)
+        time.sleep(30)
+        state = lab.snapshot("host") or {}
+        checks.check("host keeps playing 30 seconds after the guest left",
+                     state.get("pawn") is True and state.get("health", 0) > 0, str(state.get("health")))
+    finally:
+        if taken_over:
+            checks.check("guest hands control back during cleanup", *native_revert(lab))
+        for name in reversed(debug_started):
+            try:
+                lab.check_saves(checks, name, f"{name}'s saves unchanged during the native session",
+                                allow=NATIVE_PROFILE)
+            finally:
+                end_native_debug(lab, checks, name)
+
+
+def lab_wait(probe: Callable[[], object], timeout: float, interval: float = 5) -> object | None:
+    deadline = time.monotonic() + timeout
+    while True:
+        value = probe()
+        if value:
+            return value
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(interval)
+
+
+def check_native_walk(lab: Lab, checks: Checks, label: str) -> None:
+    host_before, guest_before = native_positions(lab)
+    if not checks.check(f"{label}: both games report the guest's native pawn",
+                        host_before is not None and guest_before is not None,
+                        f"host {host_before}, guest {guest_before}"):
+        return
+    lab.sh("hold", "guest", "w", "4", check=False)
+    time.sleep(2)
+    host_after, guest_after = native_positions(lab)
+    if not host_after or not guest_after:
+        checks.check(f"{label}: guest walks its native pawn", False, f"host {host_after}, guest {guest_after}")
+        return
+    walked = horizontal_meters(guest_after["at"], guest_before["at"])
+    seen = horizontal_meters(host_after["at"], host_before["at"])
+    gap = horizontal_meters(host_after["at"], guest_after["at"])
+    checks.check(f"{label}: guest walks its native pawn", walked >= 2, f"{walked:.1f} m")
+    checks.check(f"{label}: host sees the guest's walk", seen >= 2 and gap <= 3,
+                 f"host saw {seen:.1f} m; copies {gap:.1f} m apart")
+
+
+def check_native_enemy(lab: Lab, checks: Checks) -> None:
+    before = native_probe(lab, checks, "guest", "before the enemy")
+    if before is None:
+        return
+    proxies = sum(1 for s in native_swarmers(before) if s["role"] == 1)
+    ok, text = lab.debug("host", "spawn-single", timeout=40)
+    if not checks.check("host spawns an enemy beside both players", ok, text):
+        return
+    time.sleep(8)
+    first = native_probe(lab, checks, "guest", "enemy spawned")
+    if first is None:
+        return
+    known = {s["name"] for s in native_swarmers(before)}
+    seen = [s for s in native_swarmers(first) if s["role"] == 1]
+    checks.check("guest receives the host's new enemy", len(seen) > proxies, f"{proxies} -> {len(seen)} proxies")
+    fresh = [s for s in seen if s["name"] not in known and s["at"]]
+    # The enemy's AI may stand still (run native-join-20261204T043521); the host teleports it 4 m instead.
+    ok, text = lab.debug("host", "move-owned-enemy", timeout=40)
+    checks.check("host moves its enemy 4 m", ok, text)
+    time.sleep(4)
+    second = native_probe(lab, checks, "guest", "enemy moved")
+    host = native_probe(lab, checks, "host", "enemy moved")
+    if second is not None and fresh:
+        after = {s["name"]: s for s in native_swarmers(second)}
+        moves = [horizontal_meters(after[s["name"]]["at"], s["at"]) for s in fresh
+                 if s["name"] in after and after[s["name"]]["at"]]
+        checks.check("guest sees the host's new enemy move", any(m >= 3 for m in moves),
+                     ", ".join(f"{m:.1f} m" for m in moves) or "no position")
+        authority = [s["at"] for s in native_swarmers(host or "") if s["role"] == 3 and s["at"]]
+        gaps = [min(horizontal_meters(after[s["name"]]["at"], at) for at in authority) for s in fresh
+                if s["name"] in after and after[s["name"]]["at"] and authority]
+        checks.check("guest's enemy copy stays with the host's", any(g <= 2 for g in gaps),
+                     ", ".join(f"{g:.1f} m from the nearest host enemy" for g in gaps) or "no host enemy")
+    ok, text = lab.debug("host", "kill-owned-enemy", timeout=40)
+    if not checks.check("host kills its enemy", ok, text):
+        return
+    time.sleep(5)
+    dead = native_probe(lab, checks, "guest", "enemy killed")
+    if dead is not None:
+        corpses = [s for s in native_swarmers(dead) if not s["alive"] and s["tearOff"]]
+        checks.check("guest sees the enemy die", bool(corpses), str(corpses[:2]))
 
 
 def check_warning_screenshot(lab: Lab, checks: Checks, label: str, description: str,
@@ -2905,6 +3218,7 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "native-readiness": scenario_native_readiness,
     "native-listener": scenario_native_listener,
     "native-listener-drops": scenario_native_listener_drops,
+    "native-join": scenario_native_join,
     "saveguard": scenario_saveguard,
     "guard-burst": scenario_guard_burst,
     "guard-filesystem": scenario_guard_filesystem,

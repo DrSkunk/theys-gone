@@ -348,6 +348,71 @@ class NativeReadinessTests(unittest.TestCase):
         self.assertIn(mock.call.debug("host", "end", timeout=40), lab.method_calls)
 
 
+class NativeJoinProbeTests(unittest.TestCase):
+    PROBE = "\n".join([
+        "NETDRIVER SteamNetDriver /Engine/Transient.SteamNetDriver_1 ServerConnection=SteamNetConnection "
+        "/Engine/Transient.SteamNetConnection_0 ClientConnections=0",
+        "NETDRIVER SteamNetDriver /Engine/Transient.SteamNetDriver_0 ServerConnection=null ClientConnections=1",
+        "SWARMER: SwarmerPawn_C /Game/ORWorld.ORWorld:PersistentLevel.SwarmerPawn_C_60 vtable=0x3b1 "
+        "class=SwarmerPawn_C Role=1 RemoteRole=3 bReplicates=true bReplicateMovement=true bNetStartup=false "
+        "bNetTemporary=false NetUpdateFrequency=100 NetDriverName=GameNetDriver Owner=null",
+        "  Health=-320 bReplicateHealthToAll=true Controller=null Location=(1.0 2.0 3.0)",
+        "  IsAlive=false bIsDying=false bTearOff=true bHidden=false Mesh=null SkeletalMesh=? AnimInstance=?",
+        "SWARMER: SwarmerPawn_C /Game/ORWorld.ORWorld:PersistentLevel.SwarmerPawn_C_2 vtable=0x3b1 "
+        "class=SwarmerPawn_C Role=3 RemoteRole=1 bReplicates=true bReplicateMovement=true bNetStartup=true "
+        "bNetTemporary=false NetUpdateFrequency=100 NetDriverName=GameNetDriver Owner=null",
+        "  Health=? bReplicateHealthToAll=true Controller=null Location=unavailable",
+        "  IsAlive=? bIsDying=false bTearOff=false bHidden=false Mesh=null SkeletalMesh=? AnimInstance=?",
+        "PROXY      2 BendDefaultPlayerPawn_C role=1",
+        "PROXY      1 BendDefaultPlayerPawn_C role=2",
+        "PROXY      4 BendDefaultPlayerPawn_C_Child role=1",
+    ])
+
+    def test_connections_are_read_per_driver(self):
+        self.assertEqual(scenario.native_client_connections(self.PROBE), 1)
+        self.assertEqual(scenario.native_server_connection(self.PROBE),
+                         "SteamNetConnection /Engine/Transient.SteamNetConnection_0")
+        idle = "NETDRIVER SteamNetDriver /Engine/SteamNetDriver_0 ServerConnection=null ClientConnections=0"
+        self.assertEqual(scenario.native_client_connections(idle), 0)
+        self.assertIsNone(scenario.native_server_connection(idle))
+
+    def test_world_driver_ignores_detached_drivers(self):
+        world = ("WORLD World /Game/Maps/ORWorld/ORWorld.ORWorld NetDriver={} DemoNetDriver=null "
+                 "NetworkManager=null NavigationSystem=null GameState=null")
+        joined = world.format("SteamNetDriver /Engine/Transient.SteamNetDriver_0")
+        self.assertEqual(scenario.native_world_driver(joined), "SteamNetDriver /Engine/Transient.SteamNetDriver_0")
+        self.assertIsNone(scenario.native_world_driver(self.PROBE + "\n" + world.format("null")))
+        self.assertEqual(scenario.native_world_driver(self.PROBE), "no ORWorld line")
+
+    def test_proxies_count_only_the_exact_class(self):
+        self.assertEqual(scenario.native_proxies(self.PROBE, "BendDefaultPlayerPawn_C"), 3)
+
+    def test_swarmers_report_role_health_and_death(self):
+        dead, owned = scenario.native_swarmers(self.PROBE)
+        self.assertEqual((dead["role"], dead["health"], dead["alive"], dead["tearOff"]), (1, -320.0, False, True))
+        self.assertTrue(dead["name"].endswith("SwarmerPawn_C_60"))
+        self.assertEqual(dead["at"], [1.0, 2.0, 3.0])
+        self.assertEqual((owned["role"], owned["health"], owned["alive"], owned["at"]), (3, None, False, None))
+
+    def test_diag_finds_the_connection_owned_and_autonomous_pawns(self):
+        log = "\n".join([
+            "[1] research: diag PAWN BendDefaultPlayerPawn_C /Game/P.Pawn_C_0 Role=3 RemoteRole=1 Controller=x "
+            "PlayerState=y GetNetConnection=null IsLocallyControlled=true InputComponent=z Owner=null "
+            "ownerWeak=0000000000000000 at=(10 20 30) MovementMode=1 tick=1",
+            "[2] research: diag PAWN BendDefaultPlayerPawn_C /Game/P.Pawn_C_1 Role=3 RemoteRole=2 Controller=x "
+            "PlayerState=y GetNetConnection=SteamNetConnection /Engine/T.Conn_0 IsLocallyControlled=false "
+            "InputComponent=null Owner=c ownerWeak=0000000100000002 at=(-500 700 -12) MovementMode=1 tick=1",
+            "[3] research: diag PAWN BendDefaultPlayerPawn_C /Game/P.Pawn_C_2 Role=2 RemoteRole=3 Controller=x "
+            "PlayerState=y GetNetConnection=SteamNetConnection /Engine/T.Conn_0 IsLocallyControlled=true "
+            "InputComponent=i Owner=c ownerWeak=0000000100000002 at=(-499 701 -12) MovementMode=1 tick=1",
+        ])
+        pawns = scenario.native_diag_pawns(log)
+        self.assertEqual(len(pawns), 3)
+        self.assertEqual(scenario.native_remote_pawn(pawns)["at"], [-500, 700, -12])
+        self.assertTrue(scenario.native_driven_pawn(pawns)["name"].endswith("Pawn_C_2"))
+        self.assertIsNone(scenario.native_remote_pawn(pawns[:1]))
+
+
 class NativeListenerTests(unittest.TestCase):
     def test_listener_must_be_idle_and_owned_by_the_world(self):
         world = ("WORLD World /Game/World NetDriver=SteamNetDriver /Engine/SteamNetDriver_0 DemoNetDriver=null "
