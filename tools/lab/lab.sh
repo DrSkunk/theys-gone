@@ -378,6 +378,18 @@ cmd_hold() {
     DISPLAY="$display" xdotool keydown "$key" sleep "$seconds" keyup "$key"
 }
 
+cmd_focus() {
+    local name="${1:?instance name}" display window
+    need xprop
+    need xdotool
+    display="$(x_display "$name")"
+    [ -n "$display" ] || die "$name has no display (is it running?)"
+    DISPLAY="$display" xprop -root GAMESCOPE_FOCUSED_APP GAMESCOPE_FOCUSED_WINDOW _NET_ACTIVE_WINDOW
+    window="$(DISPLAY="$display" xdotool getwindowfocus)"
+    echo "X_INPUT_FOCUS=$window"
+    DISPLAY="$display" xprop -id "$window" WM_CLASS WM_NAME _NET_WM_NAME _NET_WM_PID STEAM_GAME
+}
+
 cmd_shot() {
     local name="${1:?instance name}" out="${2:?output png}" socket dir shot
     need gamescopectl
@@ -490,6 +502,7 @@ lab.sh - headless Days Gone instances (lab: $LAB, base: $BASE)
   enter <name> [timeout]         pass the title splash, Continue, wait for gameplay
   key <name> <keys...>           xdotool keys to the instance's own display
   hold <name> <key> [seconds]    hold a key (default 0.4 s); use for game controls
+  focus <name>                   read the instance's Xwayland focus properties
   shot <name> <out.png>          screenshot through gamescope
   debug <name> <command> [...]   tools/debug_control.py against the instance
   log <name> [tail args]         show TheysGone.log
@@ -503,7 +516,7 @@ EOF
 command="${1:-help}"
 shift || true
 case "$command" in
-    create|destroy|config|deploy|start|stop|crash|key|hold|shot|debug|log|enter|list|help) "cmd_$command" "$@" ;;
+    create|destroy|config|deploy|start|stop|crash|key|hold|focus|shot|debug|log|enter|list|help) "cmd_$command" "$@" ;;
     steam-login) cmd_steam_login "$@" ;;
     *) die "unknown command $command (lab.sh help)" ;;
 esac

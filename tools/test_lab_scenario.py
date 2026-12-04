@@ -672,6 +672,147 @@ class NativeJoinProbeTests(unittest.TestCase):
         self.assertEqual(states["presentation solo 2: host visibly shows gameplay"], "FAIL")
         self.assertEqual(states["presentation solo: host has a live in-world pawn"], "PASS")
 
+    def test_native_presentation_records_focus_and_fresh_ui_evidence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            lab, checks = mock.Mock(out=Path(temp)), scenario.Checks()
+            lab.sh.side_effect = [
+                SimpleNamespace(returncode=0, stdout="GAMESCOPE_FOCUSED_WINDOW(CARDINAL) = 12345\n"
+                                                      "X_INPUT_FOCUS=12345\n", stderr=""),
+                SimpleNamespace(returncode=0, stdout="GAMESCOPE_FOCUSED_APP: no such atom\n", stderr=""),
+            ]
+            lab.log_text.side_effect = ["old", "old\nui-probe: images listed=4\n", "", ""]
+            lab.debug.side_effect = [(True, "ok"), (True, "ok")]
+            scenario.native_presentation_diagnostics(lab, checks, "joined", ("host", "guest"))
+            states = {item.name: item.state for item in checks.items}
+            self.assertEqual(states["presentation joined: host compositor focus recorded"], "PASS")
+            self.assertEqual(states["presentation joined: host X input focus recorded"], "PASS")
+            self.assertEqual(states["presentation joined: host UI probe recorded"], "PASS")
+            self.assertEqual(states["presentation joined: guest compositor focus recorded"], "SKIP")
+            self.assertEqual(states["presentation joined: guest X input focus recorded"], "SKIP")
+            self.assertEqual(states["presentation joined: guest UI probe recorded"], "SKIP")
+            self.assertIn("without a completion marker", checks.items[-1].detail)
+            self.assertEqual((Path(temp) / "host-ui-presentation-joined.txt").read_text(),
+                             "\nui-probe: images listed=4\n")
+            self.assertFalse((Path(temp) / "guest-ui-presentation-joined.txt").exists())
+
+    def test_native_presentation_host_input_requires_protection_and_measures_same_pawn(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        lab.sh.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+        before = {"name": "local", "role": 3, "local": True, "at": [0, 0, 0]}
+        after = dict(before, at=[300, 0, 0])
+        with (mock.patch.object(scenario, "check_native_save_block", return_value=True),
+              mock.patch.object(scenario, "native_diag", side_effect=[[before], [after]]),
+              mock.patch.object(scenario, "capture_native_screens") as screenshots,
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.native_presentation_host_input(lab, checks, "listener")
+        lab.sh.assert_called_once_with("hold", "host", "w", "4", check=False)
+        screenshots.assert_called_once()
+        self.assertEqual(checks.items[-1].state, "PASS")
+        self.assertEqual(checks.items[-1].detail, "3.0 m")
+
+        lab.sh.reset_mock()
+        checks = scenario.Checks()
+        with (mock.patch.object(scenario, "check_native_save_block", return_value=True),
+              mock.patch.object(scenario, "native_diag", side_effect=[[before], [before]]),
+              mock.patch.object(scenario, "capture_native_screens"),
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.native_presentation_host_input(lab, checks, "takeover")
+        self.assertEqual(checks.items[-1].state, "SKIP")
+        self.assertIn("obstacle or input focus", checks.items[-1].detail)
+
+        lab.sh.reset_mock()
+        checks = scenario.Checks()
+        with (mock.patch.object(scenario, "check_native_save_block", return_value=True),
+              mock.patch.object(scenario, "native_diag", side_effect=[[before], [dict(after, name="different")]]),
+              mock.patch.object(scenario, "capture_native_screens"),
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.native_presentation_host_input(lab, checks, "takeover")
+        self.assertEqual(checks.items[-1].state, "SKIP")
+        self.assertIn("same local pawn", checks.items[-1].detail)
+
+        lab.sh.reset_mock()
+        with mock.patch.object(scenario, "check_native_save_block", return_value=False):
+            scenario.native_presentation_host_input(lab, scenario.Checks(), "takeover")
+        lab.sh.assert_not_called()
+
+    def test_native_host_reverse_input_reports_its_own_direction(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        lab.sh.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+        before = {"name": "local", "role": 3, "local": True, "at": [0, 0, 0]}
+        after = dict(before, at=[0, -300, 0])
+        with (mock.patch.object(scenario, "check_native_save_block", return_value=True),
+              mock.patch.object(scenario, "native_diag", side_effect=[[before], [after]]),
+              mock.patch.object(scenario, "capture_native_screens"),
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.native_presentation_host_input(lab, checks, "joined", key="s")
+        lab.sh.assert_called_once_with("hold", "host", "s", "4", check=False)
+        self.assertEqual(checks.items[-1].name, "presentation joined: host moves under S input")
+        self.assertEqual(checks.items[-1].state, "PASS")
+
+    def test_native_trace_requires_and_archives_a_fresh_nonempty_trace(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = root / "evidence"
+            out.mkdir()
+            trace = root / "TheysGone-trace.txt"
+            trace.write_text("stale", encoding="utf-8")
+            lab, checks = mock.Mock(out=out), scenario.Checks()
+            lab.win64.return_value = root
+            lab.debug.return_value = (True, "ok")
+            self.assertTrue(scenario.start_native_trace(lab, checks, "join"))
+            self.assertFalse(trace.exists())
+            text = "# 10.1 s, 2 unique class.function pairs (per object)\n2 SomeClass.SomeFunction\n"
+            trace.write_text(text, encoding="utf-8")
+            self.assertTrue(scenario.finish_native_trace(lab, checks, "join"))
+            self.assertEqual((out / "host-trace-native-join.txt").read_text(), text)
+            trace.write_text("# 10.1 s, 0 unique class.function pairs\n", encoding="utf-8")
+            self.assertFalse(scenario.finish_native_trace(lab, checks, "empty"))
+            self.assertFalse((out / "host-trace-native-empty.txt").exists())
+
+    def test_native_loading_trace_stops_on_failed_connect_and_disconnects_safely(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        lab.quit_blocked = {}
+        lab.log_text.return_value = ""
+        lab.sh.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+        lab.debug.side_effect = lambda name, command, **kwargs: (command != "net-connect", "test")
+        with (mock.patch.multiple(
+                scenario, distinct_steam_users=mock.Mock(return_value=(True, "")),
+                steam_identity=mock.Mock(return_value="11111111111111111"),
+                native_presentation_stage=mock.Mock(), end_native_debug=mock.Mock()),
+              mock.patch.object(scenario, "start_native_trace", return_value=True) as start,
+              mock.patch.object(scenario, "finish_native_trace", return_value=True) as finish,
+              mock.patch.object(scenario, "disconnect_native_during_cleanup", return_value=True) as disconnect,
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.SCENARIOS["native-loading-trace"](lab, checks)
+        self.assertEqual(start.call_args_list, [mock.call(lab, checks, "listener"), mock.call(lab, checks, "join")])
+        self.assertEqual(finish.call_args_list, [mock.call(lab, checks, "listener"), mock.call(lab, checks, "join")])
+        disconnect.assert_called_once_with(lab, checks, join_observed=False)
+        self.assertNotIn("net-possess", [call.args[1] for call in lab.debug.call_args_list])
+        self.assertEqual(lab.quit_blocked, {})
+
+    def test_native_loading_trace_checks_joined_input_without_takeover(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        lab.quit_blocked = {}
+        lab.log_text.return_value = ""
+        lab.sh.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+        lab.debug.return_value = (True, "ok")
+        with (mock.patch.multiple(
+                scenario, distinct_steam_users=mock.Mock(return_value=(True, "")),
+                steam_identity=mock.Mock(return_value="11111111111111111"),
+                wait_log=mock.Mock(return_value="research: LoadMap intercept done"),
+                native_probe=mock.Mock(return_value="probe"), native_client_connections=mock.Mock(return_value=1),
+                native_server_connection=mock.Mock(return_value="connection"), native_proxies=mock.Mock(return_value=1),
+                native_presentation_stage=mock.Mock(), end_native_debug=mock.Mock()),
+              mock.patch.object(scenario, "start_native_trace", return_value=True),
+              mock.patch.object(scenario, "finish_native_trace", return_value=True),
+              mock.patch.object(scenario, "native_presentation_host_input") as host_input,
+              mock.patch.object(scenario, "disconnect_native_during_cleanup", return_value=True) as disconnect,
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.SCENARIOS["native-loading-trace"](lab, checks)
+        host_input.assert_called_once_with(lab, checks, "joined", key="s")
+        disconnect.assert_called_once_with(lab, checks, join_observed=True)
+        self.assertNotIn("net-possess", [call.args[1] for call in lab.debug.call_args_list])
+
     def test_combat_rejects_spawn_acknowledgement_for_the_wrong_count(self):
         lab, checks = mock.Mock(), scenario.Checks()
         lab.debug.return_value = (True, "ok")
@@ -1426,6 +1567,40 @@ class TitleSafetyTests(unittest.TestCase):
             self.assertTrue(predicate(lobby))
             self.assertFalse(predicate({**lobby, "kind": "lan-host"}))
             self.assertFalse(predicate({**lobby, "kind": "steam", "host": False, "guest": True}))
+
+
+class LabFocusTests(unittest.TestCase):
+    def test_focus_reads_each_instances_own_x_display(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+            root = Path(temp)
+            instance = root / "host"
+            instance.mkdir()
+            (instance / "gamescope.log").write_text("Starting Xwayland on :42\n")
+            xprop = root / "xprop"
+            xprop.write_text('#!/bin/sh\nprintf "display=%s\\nargs=%s\\n" "$DISPLAY" "$*"\n')
+            xprop.chmod(0o755)
+            xdotool = root / "xdotool"
+            xdotool.write_text('#!/bin/sh\n[ "$1" = getwindowfocus ] && echo 12345\n')
+            xdotool.chmod(0o755)
+            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "THEYS_GONE_LAB": str(root)}
+
+            def focus():
+                return subprocess.run(["bash", str(scenario.LAB_SH), "focus", "host"],
+                                      capture_output=True, text=True, env=env)
+
+            normal = focus()
+            self.assertEqual(normal.returncode, 0, normal.stderr)
+            self.assertIn("display=:42\n", normal.stdout)
+            self.assertIn("GAMESCOPE_FOCUSED_APP", normal.stdout)
+            self.assertIn("X_INPUT_FOCUS=12345", normal.stdout)
+            self.assertIn("args=-id 12345 WM_CLASS WM_NAME _NET_WM_NAME _NET_WM_PID STEAM_GAME", normal.stdout)
+            socket_dir = instance / "tmp" / ".X11-unix"
+            socket_dir.mkdir(parents=True)
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(socket_dir / "X42"))
+                sandboxed = focus()
+            self.assertEqual(sandboxed.returncode, 0, sandboxed.stderr)
+            self.assertIn(f"display=unix:{socket_dir}/X42\n", sandboxed.stdout)
 
 
 class LabStopTests(unittest.TestCase):

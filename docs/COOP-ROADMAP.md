@@ -169,9 +169,21 @@ changing normal replica behavior
    loading screens in its joined and takeover captures; its live pawn and
    save-loading snapshot did not explain the image
    ([evidence](REPLICATION-RESEARCH.md#native-presentation-stage-control-2026-12-04-one-pc-two-games-steam)).
-   *Next:* stop repeating the same ambient request. Determine whether the
-   host loading image is game state or capture: compare per-instance
-   compositor focus and UI ownership with host input and pawn movement.
+   A follow-up recorded the host's own in-viewport loading widget and its
+   focused game window during the loading images. The host moved before
+   joining but not after takeover, where an obstacle was possible
+   ([evidence](REPLICATION-RESEARCH.md#native-host-input-and-focus-control-2026-12-04-one-pc-two-games-steam)).
+   A join trace recorded construction of the host loading widget, loading
+   audio events and the local controller reporting the loading level visible;
+   the aggregated trace does not establish their order or cause. Both games
+   stuck on loading screens during automated cleanup, then exited after
+   normal window-close requests. Post-exit save hashes matched their
+   baselines; the host had the known lab shutdown crash and the guest's
+   clean exit remains unverified
+   ([evidence](REPLICATION-RESEARCH.md#native-loading-join-trace-2026-12-04-one-pc-two-games-steam)).
+   *Next:* stop repeating the same ambient request. Capture the order and
+   callers of the loading events during a join before changing UI behavior.
+   Separately distinguish blocked input from an obstructed movement path.
    Investigate targeting, damage and appearance only after the setup shows
    an active AI and protection is verified.
    Follow the [port gates](REPLICATION-HANDOFF.md#follow-up-gates-toward-campaign-co-op);

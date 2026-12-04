@@ -1500,6 +1500,16 @@ void TestResearchLifetime() {
     std::free(growing.data);
 }
 
+void TestResearchParameterBounds() {
+    using coop::research::detail::ParameterFits;
+    assert(ParameterFits(0, 4, 4));
+    assert(ParameterFits(4, 4, 8));
+    assert(!ParameterFits(1, 4, 4));
+    assert(!ParameterFits(-1, 1, 4));
+    assert(!ParameterFits(0, 0, 4));
+    assert(!ParameterFits(std::numeric_limits<int>::max(), 1, 4));
+}
+
 void TestStreamingMerge() {
     using coop::streaming::TileRecord;
     auto rec = [](int32_t tile, int32_t lod) { TileRecord r; r.tile = tile; r.lod = lod; return r; };
@@ -1706,6 +1716,7 @@ int main() {
     TestReadableRegionCache();
     TestStreamingMerge();
     TestResearchLifetime();
+    TestResearchParameterBounds();
     TestSession();
     TestSavePolicy();
     TestSaveSync();

@@ -30,7 +30,7 @@ Sections are not in chronological order. Index by date:
 | 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up; Horde POI actor and shutdown follow-up; Windows exit-code diagnostics and native teardown; Horde revalidation after Windows exit diagnostics; Supervised broad co-op revalidation |
 | 2026-12-01 | Split gameplay/shutdown verdicts; Startup-hang recovery; Broad co-op regression; Targeted human-NPC replica rebuild regression; Native listener readiness and teardown; Native host listener without streaming-RPC drops; Mid-mission LAN join regression; Guest fault after story catch-up; Companion-suppression control; Complete companion mesh control; Matched native-listener filter controls; Complete companion mesh catch-up rerun; Broad co-op feature check and cleanup timeout; Drop-in/out and own-save rejoin; Story save ownership and mission isolation; Joining during PBC2 |
 | 2026-12-03 | Distinct Steam users in the one-PC lab; Steam lobby co-op between two accounts on one PC; Steam drop-in/out, crash recovery and save transfer pacing |
-| 2026-12-04 | Crash baseline and native Steam join; Guarded native combat attempts; Native presentation stage control |
+| 2026-12-04 | Crash baseline and native Steam join; Guarded native combat attempts; Native presentation stage control; Native host input and focus control; Native loading join trace |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -7491,3 +7491,99 @@ separate-PC behavior.
   SIGSEGV; guest clean native exit remained unverified. Both stopped clones
   were moved intact into the run archive under the deployment lock; the lab
   preflight reported idle.
+
+### Native host input and focus control (2026-12-04, one PC, two games, Steam)
+
+- **Question and method:** is the host's loading image associated with its
+  own game UI or a different focused window, and does host input move the
+  same local pawn before and after the guest joins? The presentation
+  scenario used the earlier stages, added per-instance Xwayland/Gamescope
+  focus and in-viewport widget probes, and held W for four seconds on the
+  protected host at the listener and takeover stages. No enemy was spawned.
+- **Build and result:** `1053f02` plus uncommitted lab diagnostics, game
+  build 19221447, ASI SHA-256
+  `9cc36351bd1b75d370c42f3c2cb3ec5326eaabf2b428278f16bcdbe4d0e3e35d`.
+  `native-presentation-20261204T104201` **FAIL** (gameplay FAIL, shutdown
+  KNOWN), not a two-PC test.
+- **Observed presentation:** manual inspection showed the host world in all
+  six pre-join images and in the image after listener-stage input. Both
+  host and guest joined images showed loading screens. Both host takeover
+  images and its post-input image showed loading screens; both guest
+  takeover images showed gameplay. These are samples, not continuous video.
+  At the joined and takeover probes, the host's `UI_LoadingScreenWidget_C`
+  owned in-viewport images including a spinner flagged visible; the listener
+  probe did not list that widget. The guest's joined probe also listed it,
+  but its takeover probe did not. The widget and image flags do not
+  independently prove what was drawn.
+- **Observed focus and movement:** at all sampled host stages,
+  `GAMESCOPE_FOCUSED_WINDOW`, `_NET_ACTIVE_WINDOW` and X input focus
+  identified the same Days Gone window, whose reported PID matched the
+  host game process. The guest had its own focused Days Gone window.
+  `GAMESCOPE_FOCUSED_APP` was absent, so the then-current scorer marked
+  compositor focus SKIP even though the window evidence was archived; the
+  scorer now also accepts the observed window property. The host's same
+  locally controlled pawn moved 14.8 m under W before joining and 0.0 m
+  after takeover. The pre-join post-input image shows vegetation and rocks
+  ahead, so obstruction remains a plausible reason for no movement; the
+  result does not prove that input was blocked. The guest moved 8.4 m and
+  the host's copy ended 0.0 m away.
+- **Derived:** the host loading image coincided with its own in-viewport
+  loading widget and its focused game window. This supports a host-game
+  loading UI problem rather than merely the wrong focused window, but does
+  not identify the function or lifecycle event that created the widget.
+  The snapshot's `black=false` and save `loading=false` did not detect it.
+  Determine what requests the host loading UI during the join before
+  suppressing or removing it.
+- **Unknown:** why the host widget appeared or remained, whether the host
+  could move in an unobstructed direction, the effect on ambient spawning,
+  continuous save protection through takeover, and two-PC behavior.
+- **Cleanup:** both games exited through their menus; both matched the known
+  lab Steam-thread SIGSEGV at shutdown. Story-slot hashes matched both
+  post-exit baselines, only profiles changed as allowed, and base-copy saves
+  were unchanged. Both stopped clones were archived intact under the lab
+  deployment lock, and the lab preflight reported idle.
+
+### Native loading join trace (2026-12-04, one PC, two games, Steam)
+
+- **Question and method:** which host loading-related events occur during a
+  guest join but not with an idle listener? The protected
+  `native-loading-trace` control collected separate ProcessEvent summaries,
+  captured both displays after joining, and held S on the host after the
+  earlier W movement. It did not spawn enemies or take over the guest.
+  Summaries aggregate calls by class and function, not in event order, and
+  tracing can affect timing.
+- **Build and result:** `1053f02` plus uncommitted lab diagnostics, game
+  build 19221447, ASI SHA-256
+  `676f2e34d5c427053851536cb97dcc2a0b597cf6259b7c5f8c7a94ebd1825e24`.
+  `native-loading-trace-20261204T110513` **FAIL** (gameplay FAIL, shutdown
+  UNVERIFIED), not a two-PC test.
+- **Observed:** the host's idle-listener trace recorded 128 distinct
+  class/function entries in 10.2 seconds; the join trace recorded 916 in
+  14.8 seconds. Only the join trace included
+  `UI_LoadingScreenWidget_C.Construct`, loading-screen audio events, the
+  loading level's `cin_main_menu_C.ReceiveBeginPlay`, and the host local
+  controller's `ServerUpdateLevelVisibility` with `loading_screen` visible.
+  It also recorded `ReceiveBeginPlay` on the remote controller. Both host
+  and guest joined screenshots showed loading tips on manual inspection,
+  even where OCR returned SKIP rather than recognizing the tip. The host
+  moved 15.2 m under W at the listener stage and 0.0 m under S after
+  joining; input delivery versus obstruction is still unresolved.
+- **Derived and unknown:** the loading widget is constructed during the
+  observed join window, but aggregate counts do not show whether it follows
+  the controller or level events, what called it, or why it remained.
+  Neither the host snapshot nor save-loading flag identified the visible
+  loading screen. Capture ordered events and callers before attempting a
+  fix; do not infer that hiding the widget is safe. Continuous save
+  protection and two-PC behavior remain unverified.
+- **Cleanup and later verification:** the native connection closed and both
+  guarded save checks passed before debug protection was restored. The
+  automated menu quits failed: both games remained on loading screens, so
+  the run's post-exit checks were SKIP. Later, with the isolated game
+  windows identified and no `LOAD FAILED` dialog visible, normal Alt+F4
+  requests exited the guest and host. Post-exit hashes matched both guarded
+  baselines and the base copy, with no permitted profile changes either.
+  The Windows supervisors recorded zero exits; the host also had the known
+  Steam-thread SIGSEGV, while no guest OS crash record was found. A zero
+  exit does not prove a clean native shutdown, so guest shutdown remains
+  unverified. Final evidence and both stopped clones were archived intact
+  under the deployment lock; preflight was idle.

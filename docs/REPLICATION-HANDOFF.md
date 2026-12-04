@@ -45,9 +45,19 @@ investigations are in the [research log](REPLICATION-RESEARCH.md).
   does not establish whether the game or capture was stuck, or why the spawn
   did not activate. A staged control then showed host gameplay before the
   guest joined and loading screens after joining and takeover; the host
-  still reported a live pawn. See the research log. Stop repeating the same
-  spawn request; investigate host input, UI and compositor focus before
-  drawing a conclusion about the loading images. The observed
+  still reported a live pawn. A further control found an in-viewport host
+  loading widget and the host's own focused game window during the loading
+  images. W moved the host before joining, but did not move it after
+  takeover, where an obstruction was possible. A join trace found
+  construction of that widget, loading audio events and a local-controller
+  loading-level visibility event, but its aggregate counts do not establish
+  order or cause. Both games stuck on loading screens during cleanup; after
+  normal window-close requests their save hashes matched the baselines.
+  The host had the known lab shutdown crash and the guest's clean exit was
+  unverified. See the research log. Stop repeating the same spawn request;
+  capture the loading events' order and callers and separately test an
+  unobstructed input path. Do not suppress the widget without establishing
+  its cause. The observed
   teardown needed four fixes in `research.cpp`:
   - `net-disconnect` keeps the guest's world for the `?closed` travel and
     only calls `UEngine::ShutdownWorldNetDriver` (`exe+0x2c0d870`); stock

@@ -10,6 +10,10 @@ namespace coop::research {
 
 namespace detail {
 
+inline bool ParameterFits(int offset, int elementSize, int parmsSize) {
+    return offset >= 0 && elementSize > 0 && offset <= parmsSize && elementSize <= parmsSize - offset;
+}
+
 struct LifetimeProperty {
     uint16_t index;
     uint16_t padding;

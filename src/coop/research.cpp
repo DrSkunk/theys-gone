@@ -2560,8 +2560,10 @@ void TraceEvent(UObject* obj, UObject* fn, void* parms) {
     if (entry.samples.size() >= 3 || !parms || !IsLive(fn)) return;
     std::string sample;
     int count = 0;
+    int size = *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(fn) + off::FunctionParmsSize);
     for (auto p = Children(fn); p && count < 24; p = Next(p), ++count) {
         if (!IsLive(p) || !IsLive(p->cls)) break;
+        if (!detail::ParameterFits(PropertyOffset(p), ElementSize(p), size)) break;
         if (count) sample += ", ";
         sample += Name(p) + "=" + Value(p, static_cast<const uint8_t*>(parms));
     }
@@ -2662,7 +2664,7 @@ std::string Parameters(UObject* fn, const void* parms) {
     for (auto p = Children(fn); p && count < 16; p = Next(p), ++count) {
         if (!IsLive(p) || !IsLive(p->cls)) break;
         int offset = PropertyOffset(p);
-        if (offset < 0 || offset + ElementSize(p) > size) break;
+        if (!detail::ParameterFits(offset, ElementSize(p), size)) break;
         if (Name(p) == "ReturnValue") continue;
         if (!text.empty()) text += ", ";
         text += Name(p) + "=" + (parms ? Value(p, static_cast<const uint8_t*>(parms)) : std::string("?"));

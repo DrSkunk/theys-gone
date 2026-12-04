@@ -1317,6 +1317,29 @@ def native_diag(lab: Lab, name: str) -> list[dict]:
     return native_diag_pawns(lab.log_text(name)[before:]) if ok else []
 
 
+def start_native_trace(lab: Lab, checks: Checks, label: str) -> bool:
+    (lab.win64("host") / "TheysGone-trace.txt").unlink(missing_ok=True)
+    ok, detail = lab.debug("host", "trace-on")
+    return checks.check(f"host {label} trace starts", ok, detail)
+
+
+def finish_native_trace(lab: Lab, checks: Checks, label: str) -> bool:
+    ok, detail = lab.debug("host", "trace-off", timeout=120)
+    if not ok:
+        return checks.check(f"host {label} trace recorded", False, detail)
+    path = lab.win64("host") / "TheysGone-trace.txt"
+    try:
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            header = stream.readline().strip()
+    except OSError as error:
+        return checks.check(f"host {label} trace recorded", False, str(error))
+    count = re.match(r"# [\d.]+ s, (\d+) unique class\.function pairs", header)
+    if not count or int(count.group(1)) == 0:
+        return checks.check(f"host {label} trace recorded", False, header or "trace is empty")
+    shutil.copy2(path, lab.out / f"host-trace-native-{label}.txt")
+    return checks.check(f"host {label} trace recorded", True, header)
+
+
 def native_positions(lab: Lab) -> tuple[dict | None, dict | None]:
     return native_remote_pawn(native_diag(lab, "host")), native_driven_pawn(native_diag(lab, "guest"))
 
@@ -1336,7 +1359,8 @@ def native_revert(lab: Lab) -> tuple[bool, str]:
     return ok and line is not None and "SetPlayer failed" not in line, line or text
 
 
-def scenario_native_join(lab: Lab, checks: Checks, *, combat: bool = False, presentation: bool = False) -> None:
+def scenario_native_join(lab: Lab, checks: Checks, *, combat: bool = False, presentation: bool = False,
+                         trace_join: bool = False) -> None:
     """Hypothesis: the guest joins the host through SteamNetDriver with the Run G pipeline, drives its own
     pawn beside the host for 10 minutes while a host enemy's proxy has a mesh and animation and receives
     movement and death state, then returns to its title without taking the host down."""
@@ -1381,17 +1405,33 @@ def scenario_native_join(lab: Lab, checks: Checks, *, combat: bool = False, pres
             return
         if presentation:
             native_presentation_stage(lab, checks, "listener")
-        native_connect_requested = True
-        ok, text = lab.debug("guest", "net-connect", timeout=60)
-        if not checks.check("guest starts a native connect", ok, text):
+        if trace_join:
+            if not start_native_trace(lab, checks, "listener"):
+                return
+            try:
+                time.sleep(10)
+            finally:
+                baseline_trace = finish_native_trace(lab, checks, "listener")
+            if not baseline_trace or not start_native_trace(lab, checks, "join"):
+                return
+        join_trace = True
+        try:
+            native_connect_requested = True
+            ok, text = lab.debug("guest", "net-connect", timeout=60)
+            if not checks.check("guest starts a native connect", ok, text):
+                return
+            joined = wait_log(lab, "guest", "research: LoadMap intercept done", timeout=90)
+            joined_line = next((line for line in (joined or "").splitlines()
+                                if "research: LoadMap intercept done" in line), "")
+            if not checks.check("guest merges the host's level", joined is not None, joined_line):
+                return
+            native_join_observed = True
+            time.sleep(10)
+        finally:
+            if trace_join:
+                join_trace = finish_native_trace(lab, checks, "join")
+        if not join_trace:
             return
-        joined = wait_log(lab, "guest", "research: LoadMap intercept done", timeout=90)
-        joined_line = next((line for line in (joined or "").splitlines()
-                            if "research: LoadMap intercept done" in line), "")
-        if not checks.check("guest merges the host's level", joined is not None, joined_line):
-            return
-        native_join_observed = True
-        time.sleep(10)
         host_probe = native_probe(lab, checks, "host", "after join")
         guest_probe = native_probe(lab, checks, "guest", "after join")
         if host_probe is None or guest_probe is None:
@@ -1405,6 +1445,9 @@ def scenario_native_join(lab: Lab, checks: Checks, *, combat: bool = False, pres
                      native_proxies(guest_probe, "BendDefaultPlayerPawn_C") >= 1)
         if presentation:
             native_presentation_stage(lab, checks, "joined", guest=True)
+        if trace_join:
+            native_presentation_host_input(lab, checks, "joined", key="s")
+            return
 
         ok, text = lab.debug("host", "net-possess", timeout=40)
         if not checks.check("host spawns and possesses the guest's native pawn", ok, text):
@@ -1527,6 +1570,11 @@ def scenario_native_combat(lab: Lab, checks: Checks) -> None:
 def scenario_native_presentation(lab: Lab, checks: Checks) -> None:
     """Compare screenshots and passive AI state before listening, after joining and after takeover."""
     scenario_native_join(lab, checks, presentation=True)
+
+
+def scenario_native_loading_trace(lab: Lab, checks: Checks) -> None:
+    """Compare host ProcessEvent calls before and during the guest join, then probe reverse input."""
+    scenario_native_join(lab, checks, presentation=True, trace_join=True)
 
 
 def lab_wait(probe: Callable[[], object], timeout: float, interval: float = 5) -> object | None:
@@ -1715,6 +1763,69 @@ def capture_native_screens(lab: Lab, checks: Checks, label: str, context: str, n
                         "no loading tip recognized; inspect the screenshot for gameplay")
 
 
+def native_presentation_diagnostics(lab: Lab, checks: Checks, stage: str, names: tuple[str, ...]) -> None:
+    for name in names:
+        focus = lab.sh("focus", name, check=False)
+        window = re.search(r"GAMESCOPE_FOCUSED_WINDOW(?:\([^)]+\))?\s*=\s*(0x[0-9a-fA-F]+|\d+)", focus.stdout)
+        app = re.search(r"GAMESCOPE_FOCUSED_APP(?:\([^)]+\))?\s*=\s*(\d+)", focus.stdout)
+        input_window = re.search(r"^X_INPUT_FOCUS=(0x[0-9a-fA-F]+|\d+)$", focus.stdout, re.MULTILINE)
+        focus_error = (focus.stderr or focus.stdout).strip()[-200:] or "focus command failed"
+        if focus.returncode == 0 and (window or app):
+            detail = f"window={window.group(1)}" if window else f"app={app.group(1)}"
+            checks.check(f"presentation {stage}: {name} compositor focus recorded", True, detail)
+        else:
+            checks.skip(f"presentation {stage}: {name} compositor focus recorded",
+                        focus_error if focus.returncode else "Gamescope focus properties unavailable")
+        if focus.returncode == 0 and input_window:
+            checks.check(f"presentation {stage}: {name} X input focus recorded", True,
+                         f"window={input_window.group(1)}")
+        else:
+            checks.skip(f"presentation {stage}: {name} X input focus recorded",
+                        focus_error if focus.returncode else "X input focus unavailable")
+
+        mark = len(lab.log_text(name))
+        ok, detail = lab.debug(name, "ui-probe", timeout=120)
+        ui = lab.log_text(name)[mark:]
+        if ok and "ui-probe: images listed=" in ui:
+            (lab.out / f"{name}-ui-presentation-{stage}.txt").write_text(ui, encoding="utf-8")
+            checks.check(f"presentation {stage}: {name} UI probe recorded", True)
+        else:
+            reason = "probe returned without a completion marker" if ok else detail or "UI probe unavailable"
+            checks.skip(f"presentation {stage}: {name} UI probe recorded", reason)
+
+
+def native_presentation_host_input(lab: Lab, checks: Checks, stage: str, *, key: str = "w") -> None:
+    if not check_native_save_block(lab, checks, "host"):
+        return
+
+    label = f"presentation {stage}: host moves under {key.upper()} input"
+
+    def local_pawn() -> dict | None:
+        local = [pawn for pawn in native_diag(lab, "host") if pawn["role"] == 3 and pawn["local"] is True]
+        return local[0] if len(local) == 1 else None
+
+    before = local_pawn()
+    if before is None:
+        checks.skip(label, "host's local pawn was not identified")
+        return
+    result = lab.sh("hold", "host", key, "4", check=False)
+    if not checks.check(f"presentation {stage}: host {key.upper()} input sent", result.returncode == 0,
+                        (result.stderr or result.stdout).strip()[-200:]):
+        return
+    time.sleep(2)
+    after = local_pawn()
+    if after is None or after["name"] != before["name"]:
+        checks.skip(label, "the same local pawn was not identified")
+    else:
+        moved = horizontal_meters(before["at"], after["at"])
+        if moved >= 2:
+            checks.check(label, True, f"{moved:.1f} m")
+        else:
+            checks.skip(label, f"{moved:.1f} m; an obstacle or input focus may prevent movement")
+    capture_native_screens(lab, checks, f"native-presentation-{stage}-after-input",
+                           f"presentation {stage} after input", ("host",))
+
+
 def native_presentation_stage(lab: Lab, checks: Checks, stage: str, *, guest: bool = False) -> None:
     names = ("host", "guest") if guest else ("host",)
     for sample in (1, 2):
@@ -1730,6 +1841,10 @@ def native_presentation_stage(lab: Lab, checks: Checks, stage: str, *, guest: bo
     if probe is not None:
         print(f"INFO presentation {stage}: {len(active_native_swarmers(probe))} active of "
               f"{len(native_swarmers(probe))} parsed swarmers", flush=True)
+    if stage in ("listener", "joined", "takeover"):
+        native_presentation_diagnostics(lab, checks, stage, names)
+    if stage in ("listener", "takeover"):
+        native_presentation_host_input(lab, checks, stage)
 
 
 def capture_native_combat_screenshots(lab: Lab, checks: Checks) -> None:
@@ -3623,6 +3738,7 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "native-join": scenario_native_join,
     "native-combat": scenario_native_combat,
     "native-presentation": scenario_native_presentation,
+    "native-loading-trace": scenario_native_loading_trace,
     "saveguard": scenario_saveguard,
     "guard-burst": scenario_guard_burst,
     "guard-filesystem": scenario_guard_filesystem,
