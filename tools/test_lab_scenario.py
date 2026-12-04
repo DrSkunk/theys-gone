@@ -67,12 +67,12 @@ class CompanionResourceTraceTests(unittest.TestCase):
         lab.log_text.return_value = (
             "research: companion-resource entity=1 stage=resolve asset-owner=asset async-global=idle gpu-ready=unknown\n"
             "research: companion-resource entity=1 stage=component component-owner=component "
-            "assigned-asset=yes async-global=idle gpu-ready=unknown\n"
+            "assigned-asset=yes set-mesh-virtual-rva=0x2e7efa0 async-global=idle gpu-ready=unknown\n"
         )
         checks = scenario.Checks()
         with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
             scenario.check_companion_resource_trace(lab, checks)
-        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS"])
+        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS", "PASS"])
 
     def test_trace_check_fails_if_resource_readiness_is_mislabeled(self):
         lab = mock.Mock()
@@ -80,12 +80,25 @@ class CompanionResourceTraceTests(unittest.TestCase):
             "research: companion-resource entity=1 stage=resolve asset-owner=asset "
             "async-global=idle gpu-ready=ready\n"
             "research: companion-resource entity=1 stage=component component-owner=component "
-            "assigned-asset=yes async-global=idle gpu-ready=ready\n"
+            "assigned-asset=yes set-mesh-virtual-rva=0x2e7efa0 async-global=idle gpu-ready=ready\n"
         )
         checks = scenario.Checks()
         with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
             scenario.check_companion_resource_trace(lab, checks)
-        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "FAIL"])
+        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS", "FAIL"])
+
+    def test_trace_check_fails_when_set_mesh_target_is_missing(self):
+        lab = mock.Mock()
+        lab.log_text.return_value = (
+            "research: companion-resource entity=1 stage=resolve asset-owner=asset "
+            "async-global=idle gpu-ready=unknown\n"
+            "research: companion-resource entity=1 stage=component component-owner=component "
+            "assigned-asset=yes async-global=idle gpu-ready=unknown\n"
+        )
+        checks = scenario.Checks()
+        with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
+            scenario.check_companion_resource_trace(lab, checks)
+        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "FAIL", "PASS"])
 
     def test_trace_check_fails_when_no_companion_records_were_captured(self):
         lab = mock.Mock()
@@ -93,7 +106,7 @@ class CompanionResourceTraceTests(unittest.TestCase):
         checks = scenario.Checks()
         with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
             scenario.check_companion_resource_trace(lab, checks)
-        self.assertEqual([item.state for item in checks.items], ["FAIL", "FAIL", "FAIL"])
+        self.assertEqual([item.state for item in checks.items], ["FAIL", "FAIL", "FAIL", "FAIL"])
 
     def test_trace_check_is_inactive_without_opt_in(self):
         lab = mock.Mock()
@@ -101,6 +114,57 @@ class CompanionResourceTraceTests(unittest.TestCase):
         with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=0"]):
             scenario.check_companion_resource_trace(lab, checks)
         lab.log_text.assert_not_called()
+        self.assertEqual(checks.items, [])
+
+    def test_reflection_dump_is_generated_and_archived_when_enabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            win64 = root / "win64"
+            out = root / "out"
+            win64.mkdir()
+            out.mkdir()
+            (win64 / "TheysGone-reflection.txt").write_text(
+                "CLASS Class /Script/Engine.SkeletalMesh\nCLASS Class /Script/Engine.SkeletalMeshComponent\n",
+                encoding="utf-8",
+            )
+            lab = mock.Mock()
+            lab.debug.return_value = (True, "2 classes")
+            lab.win64.return_value = win64
+            lab.out = out
+            checks = scenario.Checks()
+            with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
+                scenario.capture_companion_reflection_dump(lab, checks)
+            lab.debug.assert_called_once_with("guest", "dump-reflection", timeout=60)
+            self.assertEqual([item.state for item in checks.items], ["PASS", "PASS"])
+            self.assertTrue((out / "guest-reflection.txt").is_file())
+            self.assertEqual(
+                (out / "guest-reflection.txt").read_text(encoding="utf-8"),
+                (win64 / "TheysGone-reflection.txt").read_text(encoding="utf-8"),
+            )
+
+    def test_reflection_dump_reports_missing_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            win64 = root / "win64"
+            out = root / "out"
+            win64.mkdir()
+            out.mkdir()
+            lab = mock.Mock()
+            lab.debug.return_value = (True, "2 classes")
+            lab.win64.return_value = win64
+            lab.out = out
+            checks = scenario.Checks()
+            with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
+                scenario.capture_companion_reflection_dump(lab, checks)
+            self.assertEqual([item.state for item in checks.items], ["PASS", "FAIL"])
+            self.assertFalse((out / "guest-reflection.txt").exists())
+
+    def test_reflection_dump_is_inactive_without_opt_in(self):
+        lab = mock.Mock()
+        checks = scenario.Checks()
+        with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=0"]):
+            scenario.capture_companion_reflection_dump(lab, checks)
+        lab.debug.assert_not_called()
         self.assertEqual(checks.items, [])
 
 

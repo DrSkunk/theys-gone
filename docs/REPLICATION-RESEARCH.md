@@ -7875,6 +7875,10 @@ separate-PC behavior.
   check was moved to the end of the scripted catch-up path. The corrected
   run, `catchup-20261204T150441`, passed gameplay in 577 seconds; the runner
   validated 32 trace lines covering ownership and component assignment.
+- A fresh run, `catchup-20261204T155420`, passed gameplay and save-safety
+  checks in 598 seconds and stayed connected through PBC2-to-PBC3. Its 32
+  companion trace lines contained no guest `fault: exception`. The run
+  generated and archived a fresh guest reflection dump with 7,454 classes.
 - **Observed:** in the corrected run the guest first requested the missing
   Skizzo head while global async loading was active. When the head became a
   live UObject, its outer chain reached its asset package; the created
@@ -7885,21 +7889,30 @@ separate-PC behavior.
   assigned, the replica had three additional parts, and global async loading
   was idle. These are UObject/assignment observations only, not GPU
   readiness measurements.
-- **Fault and cleanup:** none of the three guest logs contained a
+- The fresh reflection dump includes `SkeletalMesh` and its `LODInfo`, but
+  no reflected per-mesh GPU/render-resource readiness API. Non-reflected
+  native layout remains unresolved; neither this run nor the dump explains
+  the intermittent D3D11 fault.
+- **Fault and cleanup:** none of the four catch-up guest logs contained a
   `fault: exception` entry. This does not prove the earlier intermittent
   fault is fixed or that the replica caused it. The final run's gameplay and
-  guest/base save-baseline checks passed. Shutdown was `KNOWN` for the
-  host's lab-baseline `IPC:CSteamEngin` SIGSEGV and `UNVERIFIED` for the
-  guest; both stopped clones were retained intact, and preflight confirmed
-  the lab idle.
+  guest/base save-baseline checks passed. In the fresh run both menu quits
+  stopped the games, but host and guest each had the known lab-baseline
+  `IPC:CSteamEngin` SIGSEGV. Both clones were retained intact, and preflight
+  confirmed the lab idle.
 - **Derived and unknown:** the trace establishes the asset package and
   component/world ownership at replica construction, and shows the partial
   replica becoming complete in a later rebuild. Global async-loading state
   did not identify per-mesh GPU readiness. The D3D11 fault's resource owner,
   readiness, and causal relationship to Skizzo remain unknown. No production
-  replica behavior was changed.
+  replica behavior was changed. A follow-up opt-in now records the
+  build-specific `SetSkeletalMesh` virtual target at byte offset `0x928`;
+  that target has not yet been captured in a live run or validated offline.
 - **Archive:** `~/TheysGone-lab/archive/catchup-20261204T150441/`; retained
   clones are in `~/TheysGone-lab/archive/catchup-20261204T150441-clones/`.
+  The fresh reflection run is archived at
+  `~/TheysGone-lab/archive/catchup-20261204T155420/`, with retained clones
+  at `~/TheysGone-lab/archive/catchup-20261204T155420-clones/`.
   The two earlier scorer-timing runs are archived under
   `catchup-20261204T144143/` and `catchup-20261204T145329/`, with their
   stopped clones retained in matching `-clones/` directories.

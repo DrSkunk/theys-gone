@@ -72,9 +72,33 @@ def check_companion_resource_trace(lab, checks) -> None:
                  any("stage=component" in line and "component-owner=" in line and "assigned-asset=" in line
                      for line in lines),
                  f"{len(lines)} trace records")
+    checks.check("guest SetSkeletalMesh implementation target captured",
+                 any("stage=component" in line and "set-mesh-virtual-rva=0x" in line for line in lines),
+                 f"{len(lines)} trace records")
     checks.check("guest companion GPU readiness is not inferred",
                  bool(lines) and all("gpu-ready=unknown" in line for line in lines),
                  "per-mesh GPU readiness is unavailable through the verified reflection API")
+
+
+def capture_companion_reflection_dump(lab, checks) -> None:
+    if not companion_resource_trace_enabled():
+        return
+    ok, detail = lab.debug("guest", "dump-reflection", timeout=60)
+    if not checks.check("guest companion reflection dump generated", ok, detail):
+        return
+    source = lab.win64("guest") / "TheysGone-reflection.txt"
+    target = lab.out / "guest-reflection.txt"
+    try:
+        with source.open(encoding="utf-8", errors="replace") as stream:
+            classes = sum(line.startswith("CLASS ") for line in stream)
+        if not classes:
+            checks.check("guest companion reflection dump archived", False, "dump contains no classes")
+            return
+        shutil.copy2(source, target)
+    except OSError as error:
+        checks.check("guest companion reflection dump archived", False, str(error))
+        return
+    checks.check("guest companion reflection dump archived", True, f"{classes} classes")
 
 
 # Lab shutdown crash that reproduces without the co-op ASI (research log, 2026-11-30).
@@ -3257,6 +3281,7 @@ def scenario_catchup(lab: Lab, checks: Checks) -> None:
     if not following:
         check_catch_up(lab, checks, f"after {code}", host.get("story", {}).get("hash", 0))
         check_companion_resource_trace(lab, checks)
+        capture_companion_reflection_dump(lab, checks)
         return
     # The guest must not reload into the host's chained mission. During a story mission the host announces
     # the progress of its open-world save, which the guest already plays.
@@ -3269,6 +3294,7 @@ def scenario_catchup(lab: Lab, checks: Checks) -> None:
                  f"connected {guest.get('connected')} mission {guest.get('mission')} story {story}")
     check_avatars(lab, checks, f"during {following}")
     check_companion_resource_trace(lab, checks)
+    capture_companion_reflection_dump(lab, checks)
 
 
 def check_guest_beside_host_mission(lab: Lab, checks: Checks, label: str, mission_id: int) -> None:
