@@ -10,7 +10,8 @@ import time
 
 COMMANDS = (
     "inspect", "begin", "end", "status", "continue-title", "ui-probe", "god-on", "god-off", "spawn-single",
-    "spawn-pack", "cleanup", "probe-player", "probe-enemy", "enemy-health-all-on", "kill-owned-enemy", "time-shift",
+    "spawn-pack", "cleanup", "probe-player", "probe-enemy", "enemy-health-all-on", "kill-owned-enemy", "move-owned-enemy",
+    "time-shift",
     "weather-next", "dump-reflection", "dump-objects", "trace-on", "trace-off",
     "ride-test",
     "reload-save",
@@ -20,6 +21,7 @@ COMMANDS = (
     "net-probe",
     "net-listen",
     "net-connect",
+    "net-disconnect",
     "net-possess",
     "net-takeover",
     "net-diag",

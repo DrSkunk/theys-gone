@@ -2401,6 +2401,31 @@ bool DebugProbe(bool player, bool lethal = false) {
     return true;
 }
 
+// Teleports the first live, authoritative owned test enemy 4 m east so a replication check does not depend on the
+// enemy's AI choosing to move.
+bool DebugMoveOwnedEnemy() {
+    if (!IsHost()) return DebugError("Move owned test enemies on the host only");
+    for (const auto& enemy : g_debug.enemies) {
+        auto pawn = enemy.pawn.get();
+        uint8_t role = 0;
+        if (!IsLive(pawn) || !Alive(pawn) || !GetProp(pawn, "Role", role) || role != 3) continue;
+        Call where(pawn, "K2_GetActorLocation");
+        if (!where.invoke()) return DebugError("Owned test enemy location could not be read");
+        FVector from = where.get<FVector>("ReturnValue");
+        FVector to{from.x + 400, from.y, from.z};
+        if (!Call(pawn, "K2_SetActorLocation").set("NewLocation", to).setBool("bSweep", false)
+                 .setBool("bTeleport", true).invoke())
+            return DebugError("Owned test enemy could not be moved");
+        Call check(pawn, "K2_GetActorLocation");
+        FVector now = check.invoke() ? check.get<FVector>("ReturnValue") : from;
+        float moved = std::hypot(now.x - from.x, now.y - from.y) / 100;
+        Log("debug: moved owned enemy %s %.1f m to (%.0f %.0f %.0f)", Name(pawn).c_str(), moved, now.x, now.y, now.z);
+        if (moved < 3) return DebugError("Owned test enemy did not move; inspect the runtime log");
+        return true;
+    }
+    return DebugError("Moving requires a live authoritative owned test enemy");
+}
+
 bool DebugEnemyHealthAllOn() {
     if (!IsHost()) return DebugError("Enable enemy health replication on the host only");
     size_t enabled = 0;
@@ -2559,7 +2584,7 @@ void UpdateDebugTools(double now) {
     else if (command == DebugCommand::storyDiverge) {
         if (!DivergeStory()) success = DebugError("story-diverge needs a guest with the save sandbox active");
     }
-    else if (command == DebugCommand::netListen || command == DebugCommand::netConnect ||
+    else if (command == DebugCommand::netListen || command == DebugCommand::netConnect || command == DebugCommand::netDisconnect ||
              command == DebugCommand::netPossess || command == DebugCommand::netTakeover ||
              command == DebugCommand::netDiag || command == DebugCommand::netAuto || command == DebugCommand::netNudge ||
              command == DebugCommand::netInput || command == DebugCommand::netWalk) {
@@ -2581,6 +2606,8 @@ void UpdateDebugTools(double now) {
             success = research::NetTakeover(summary);
         } else if (command == DebugCommand::netDiag) {
             success = research::NetDiag(summary);
+        } else if (command == DebugCommand::netDisconnect) {
+            success = research::NetDisconnect(summary);
         } else if (command == DebugCommand::netAuto) {
             success = research::NetAutonomous(summary);
         } else if (command == DebugCommand::netNudge) {
@@ -2826,6 +2853,7 @@ void UpdateDebugTools(double now) {
             case DebugCommand::probeEnemy: success = DebugProbe(false); break;
             case DebugCommand::enemyHealthAllOn: success = DebugEnemyHealthAllOn(); break;
             case DebugCommand::killOwnedEnemy: success = DebugProbe(false, true); break;
+            case DebugCommand::moveOwnedEnemy: success = DebugMoveOwnedEnemy(); break;
             case DebugCommand::timeShift: success = DebugWorld(false); break;
             case DebugCommand::weatherNext: success = DebugWorld(true); break;
             default: success = DebugError("Debug command is unavailable in the current session"); break;
@@ -7822,6 +7850,7 @@ void Tick(bool hudFrame) {
         research::MissionWatchTick(now);
         research::AnimMirrorTick();
         research::HordeTransformProbeTick(now);
+        research::NetPossessTick(now);
     }
     UpdateDamageScope(now);
     if (g_pawn && now - g_lastScan < kTickInterval && now >= g_localSettledAt) FindLocalBike(g_pawn);
@@ -7981,6 +8010,7 @@ void HookedProcessEvent(UObject* obj, UObject* fn, void* parms) {
     if (g_ready && research::AnimMirroring() && GetCurrentThreadId() == g_gameThread && !g_inTick &&
         research::AnimMirrorEvent(obj, fn, parms))
         return;
+    if (g_ready && GetCurrentThreadId() == g_gameThread && research::NetPossessSwallow(obj, fn)) return;
     bool ownUi = g_ready && !g_inTick && GetCurrentThreadId() == g_gameThread && IsLive(obj) && IsLive(fn);
     if (ownUi) {
         g_inTick = true;

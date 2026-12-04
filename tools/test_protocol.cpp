@@ -1735,6 +1735,7 @@ int main() {
     assert(coop::ParseDebugCommand("probe-enemy") == DebugCommand::probeEnemy);
     assert(coop::ParseDebugCommand("enemy-health-all-on") == DebugCommand::enemyHealthAllOn);
     assert(coop::ParseDebugCommand("kill-owned-enemy") == DebugCommand::killOwnedEnemy);
+    assert(coop::ParseDebugCommand("move-owned-enemy") == DebugCommand::moveOwnedEnemy);
     assert(coop::ParseDebugCommand("time-shift") == DebugCommand::timeShift);
     assert(coop::ParseDebugCommand("weather-next") == DebugCommand::weatherNext);
     assert(coop::ParseDebugCommand("inspect") == DebugCommand::inspect);
@@ -1760,6 +1761,7 @@ int main() {
     assert(coop::ParseDebugCommand("net-connect") == DebugCommand::netConnect);
     assert(coop::ParseDebugCommand("net-possess") == DebugCommand::netPossess);
     assert(coop::ParseDebugCommand("net-takeover") == DebugCommand::netTakeover);
+    assert(coop::ParseDebugCommand("net-disconnect") == DebugCommand::netDisconnect);
     assert(coop::ParseDebugCommand("net-diag") == DebugCommand::netDiag);
     assert(coop::ParseDebugCommand("net-auto") == DebugCommand::netAuto);
     assert(coop::ParseDebugCommand("net-nudge") == DebugCommand::netNudge);

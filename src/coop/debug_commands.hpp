@@ -7,8 +7,8 @@ namespace coop {
 
 enum class DebugCommand {
     unknown, inspect, begin, end, status, continueTitle, uiProbe, godOn, godOff, spawnSingle, spawnPack,
-    cleanup, probePlayer, probeEnemy, enemyHealthAllOn, killOwnedEnemy, timeShift, weatherNext, dumpReflection, dumpObjects,
-    traceOn, traceOff, rideTest, reloadSave, storyProbe, storyDiverge, hitEnemy, netProbe, netListen, netConnect, netPossess, netTakeover,
+    cleanup, probePlayer, probeEnemy, enemyHealthAllOn, killOwnedEnemy, moveOwnedEnemy, timeShift, weatherNext, dumpReflection, dumpObjects,
+    traceOn, traceOff, rideTest, reloadSave, storyProbe, storyDiverge, hitEnemy, netProbe, netListen, netConnect, netDisconnect, netPossess, netTakeover,
     netDiag, netAuto, netNudge, netInput, netWalk, missionWatchOn, missionWatchOff, missionState, missionAct,
     streamFocus, streamProbe, moveBy, minimapProbe, lookCompanion, levelProbe, materialProbe, vehicleProbe, spawnActor, timeProbe,
     animMirrorOn, animMirrorBare, animMirrorNodes, animMirrorPawn, animMirrorOff, assetRefs, crowdProbe, spawnTypes, spawnHorde, wakeHorde, closeTutorial, snapshot,
@@ -76,6 +76,7 @@ inline DebugCommand ParseDebugCommand(std::string_view text) {
     if (text == "probe-enemy") return DebugCommand::probeEnemy;
     if (text == "enemy-health-all-on") return DebugCommand::enemyHealthAllOn;
     if (text == "kill-owned-enemy") return DebugCommand::killOwnedEnemy;
+    if (text == "move-owned-enemy") return DebugCommand::moveOwnedEnemy;
     if (text == "time-shift") return DebugCommand::timeShift;
     if (text == "weather-next") return DebugCommand::weatherNext;
     if (text == "dump-reflection") return DebugCommand::dumpReflection;
@@ -90,6 +91,7 @@ inline DebugCommand ParseDebugCommand(std::string_view text) {
     if (text == "net-probe") return DebugCommand::netProbe;
     if (text == "net-listen") return DebugCommand::netListen;
     if (text == "net-connect") return DebugCommand::netConnect;
+    if (text == "net-disconnect") return DebugCommand::netDisconnect;
     if (text == "net-possess") return DebugCommand::netPossess;
     if (text == "net-takeover") return DebugCommand::netTakeover;
     if (text == "net-diag") return DebugCommand::netDiag;

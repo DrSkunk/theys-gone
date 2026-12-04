@@ -86,6 +86,11 @@ void SetClientAuthoritativePosition(bool enabled);
 // Host: spawn a pawn of pawnClass (empty: BendDefaultPlayerPawn_C) next to hostPawn and let the joined
 // player's controller possess it.
 bool NetPossess(ue::UObject* hostPawn, const std::string& pawnClass, std::string& summary);
+// Destroys net-possess pawns whose controller is gone (the guest disconnected). Game thread.
+void NetPossessTick(double now);
+// ProcessEvent hook: true while NetPossessTick destroys an orphaned pawn and obj is that pawn or one of its
+// components. Their Blueprint teardown reaches the destroyed controller through a stale native pointer.
+bool NetPossessSwallow(ue::UObject* obj, ue::UObject* fn);
 // Guest: make the replicated controller the local player's controller, so this PC drives the pawn the host
 // owns (thin-client test). Running it again gives the local player back its own controller.
 bool NetTakeover(std::string& summary);
@@ -101,6 +106,8 @@ bool NetInput(std::string& summary);
 // Feed AddMovementInput to the local controller's pawn every frame for 3 s and log how far it moved.
 bool NetWalk(bool remote, bool consume, std::string& summary);
 bool NetConnect(const std::string& host, std::string& summary);
+// Runs the engine's own `disconnect` console command on a native client.
+bool NetDisconnect(std::string& summary);
 void TraceStart();
 bool TraceStop(const std::wstring& path, std::string& summary);
 bool Tracing();

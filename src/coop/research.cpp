@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <sstream>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace coop::research {
@@ -1064,8 +1065,71 @@ void RecreateClientNavigation(UObject* world, UObject* navigationClass) {
         IsLive(navigation) ? Name(navigation->cls).c_str() : "-", ObjectProp(navigation, "MainNavData").c_str());
 }
 
+struct ControllerWeakPtr {
+    int32_t index, serial;
+};
+struct ControllerList {
+    ControllerWeakPtr* data;
+    int32_t num, max;
+};
+
+// UWorld::PlayerControllerList (TArray<TWeakObjectPtr<APlayerController>>).
+ControllerList* PlayerControllers(UObject* world) {
+    if (!IsLive(world)) return nullptr;
+    auto list = reinterpret_cast<ControllerList*>(reinterpret_cast<uint8_t*>(world) + 0x560);
+    if (list->num <= 0 || list->num > 16 || !ReadableMemory(list->data, list->num * sizeof(ControllerWeakPtr)))
+        return nullptr;
+    return list;
+}
+
+// Stock LoadMap destroys only the local player's controller. A replicated client controller left in the old world's
+// PlayerControllerList becomes a null weak pointer during the purge, and a BendGame BeginDestroy path
+// (exe+0x27cc0d0) writes through it without a null check.
+void PruneForeignControllers(UObject* world) {
+    auto list = PlayerControllers(world);
+    if (!list) return;
+    UObject* localPc = nullptr;
+    if (auto local = FindInstance("LocalPlayer"); IsLive(local)) ue::GetProp(local, "PlayerController", localPc);
+    int32_t kept = 0;
+    for (int32_t i = 0; i < list->num; ++i) {
+        if (IsLive(localPc) && list->data[i].index == localPc->internalIndex) {
+            list->data[kept++] = list->data[i];
+            continue;
+        }
+        Log("research: LoadMap: dropping PlayerControllerList entry %d (object index %d)", i, list->data[i].index);
+    }
+    list->num = kept;
+}
+
+// UEngine::ShutdownWorldNetDriver(UWorld*): clears World.NetDriver (+0x38) and destroys the named driver; stock
+// LoadMap calls it on the old world before tearing it down (exe+0x2c017bb).
+constexpr uintptr_t kShutdownWorldNetDriverRva = 0x2c0d870;
+constexpr uint8_t kShutdownWorldNetDriverPrologue[] = {0x48, 0x85, 0xd2, 0x0f, 0x84, 0x48, 0x01, 0x00, 0x00,
+                                                       0x48, 0x89, 0x5c, 0x24, 0x08};
+double g_disconnectTravelUntil = 0;
+
 bool HookedLoadMap(void* engine, uint8_t* context, FURLRaw* url, UObject* pending, FStringRaw* error) {
     if (!pending) {
+        auto world = *reinterpret_cast<UObject**>(context + kContextWorld);
+        PruneForeignControllers(world);
+        if (Seconds() < std::exchange(g_disconnectTravelUntil, 0.0) && IsLive(world)) {
+            // net-disconnect's ?closed travel would reload the whole map through stock LoadMap, which Days Gone never
+            // does and which faults in its game-mode setup (exe+0x2c5763c). Only the net driver shutdown that stock
+            // LoadMap starts with is kept; the guest stays in its own world.
+            UObject* driver = nullptr;
+            ue::GetProp(world, "NetDriver", driver);
+            std::string name = IsLive(driver) ? FullName(driver) : "null";
+            auto shutdown = reinterpret_cast<void (*)(void*, UObject*)>(const_cast<uint8_t*>(
+                CheckedCode(kShutdownWorldNetDriverRva, kShutdownWorldNetDriverPrologue,
+                            sizeof kShutdownWorldNetDriverPrologue)));
+            if (shutdown && IsLive(driver)) shutdown(engine, world);
+            UObject* after = nullptr;
+            ue::GetProp(world, "NetDriver", after);
+            Log("research: LoadMap after net-disconnect skipped; %s stays loaded, NetDriver %s -> %s%s",
+                FullName(world).c_str(), name.c_str(), IsLive(after) ? FullName(after).c_str() : "null",
+                shutdown ? "" : " (ShutdownWorldNetDriver prologue mismatch)");
+            return true;
+        }
         Log("research: LoadMap without a pending game; passing through");
         return g_loadMapOriginal(engine, context, url, pending, error);
     }
@@ -1274,6 +1338,44 @@ UObject* RemoteController(uint8_t role) {
 UObject* g_takeoverOwnController = nullptr;
 UObject* NetConnectionOf(UObject* actor);
 
+// Pawns net-possess spawned for a remote controller. When the connection closes the engine destroys the controller
+// but leaves the pawn, and a BendGame update path (exe+0x585dd0) later expects that pawn's controller to be a
+// BendPlayerController and faults on the null one.
+struct PossessedPawn {
+    UObject* pawn;
+    UObject* controller;
+};
+std::vector<PossessedPawn> g_possessedPawns;
+double g_possessedCheckAt = 0;
+UObject* g_reapingPawn = nullptr;
+double g_singletonCheckAt = 0;
+
+UObject* LocalController();
+
+// ABendPlayerController's init (exe+0x783c20) stores its +0xab0 actor in one global (exe+0x4d4b028) that
+// UWorld::Tick calls into (exe+0x294eaeb). A joined player's controller overwrites it, so once the engine destroys
+// that controller the host's world tick faults on the freed actor when it returns to its title (lab run
+// native-join-20261204T040927). The global is kept on the local player's controller.
+constexpr uintptr_t kControllerSingletonWriterRva = 0x783cfe;
+constexpr uint8_t kControllerSingletonWriter[] = {0x48, 0x8b, 0x86, 0xb0, 0x0a, 0x00, 0x00, 0x0f, 0x57, 0xc0,
+                                                  0x48, 0x89, 0x05, 0x19, 0x73, 0x5c, 0x04};
+constexpr uintptr_t kControllerSingletonRva = 0x4d4b028;
+constexpr size_t kControllerSingletonOffset = 0xab0;
+
+void PinControllerSingleton() {
+    if (!CheckedCode(kControllerSingletonWriterRva, kControllerSingletonWriter, sizeof kControllerSingletonWriter))
+        return;
+    static auto bendController = FindClass("BendPlayerController");
+    auto pc = LocalController();
+    if (!pc || !bendController || !IsA(pc, bendController)) return;
+    auto own = *reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(pc) + kControllerSingletonOffset);
+    auto slot = reinterpret_cast<UObject**>(g.imageBase + kControllerSingletonRva);
+    if (!IsLive(own) || *slot == own) return;
+    Log("research: controller singleton %p pointed away from the local %s; restored to %s",
+        static_cast<void*>(*slot), Name(pc).c_str(), FullName(own).c_str());
+    *slot = own;
+}
+
 } // namespace
 
 bool NetPossess(UObject* hostPawn, const std::string& pawnClass, std::string& summary) {
@@ -1333,7 +1435,61 @@ bool NetPossess(UObject* hostPawn, const std::string& pawnClass, std::string& su
         ObjectProp(pc, "NetConnection").c_str());
     summary = std::string("Possess ") + (possessed ? "ran" : "failed") + "; " + FullName(pc) + ".Pawn=" +
               (IsLive(after) ? FullName(after) : std::string("null"));
+    g_possessedPawns.push_back({pawn, pc});
     return possessed && after == pawn;
+}
+
+void NetPossessTick(double now) {
+    if (now >= g_singletonCheckAt) {
+        g_singletonCheckAt = now + 1;
+        PinControllerSingleton();
+    }
+    if (g_possessedPawns.empty() || now < g_possessedCheckAt) return;
+    g_possessedCheckAt = now + 1;
+    std::erase_if(g_possessedPawns, [](const PossessedPawn& entry) {
+        UObject* pawn = entry.pawn;
+        UObject* controller = nullptr;
+        UObject* connection = nullptr;
+        bool pawnLive = IsLive(pawn);
+        if (pawnLive) ue::GetProp(pawn, "Controller", controller);
+        if (IsLive(controller)) ue::GetProp(controller, "NetConnection", connection);
+        if (IsLive(connection)) return false;
+        // The engine destroys the joined controller and its pawn when the connection closes, but the
+        // AmbientSpawnGenerator spawned for that player keeps the controller at +0xcf0 and keeps ticking; once
+        // garbage collection frees the controller its tick faults (exe+0x585e4a, exe+0x587483). Lab run
+        // native-join-20261204T034657 found it as the only holder. It is destroyed while the controller's memory
+        // is still valid.
+        std::string holders;
+        std::vector<UObject*> generators;
+        for (int32_t i = 0, n = ue::ObjectCount(); i < n; ++i) {
+            auto obj = ue::ObjectAt(i);
+            auto field = obj ? reinterpret_cast<UObject* const*>(reinterpret_cast<uint8_t*>(obj) + 0xcf0) : nullptr;
+            if (!obj || !IsLive(obj) || !ReadableMemory(field, sizeof *field) || *field != entry.controller) continue;
+            holders += " " + FullName(obj);
+            if (Name(obj).starts_with("AmbientSpawnGenerator")) generators.push_back(obj);
+        }
+        Log("research: net-possess: session ended for %p (pawn %s, controller %p %s, connection %s); +0xcf0 holders:%s",
+            static_cast<void*>(pawn), pawnLive ? FullName(pawn).c_str() : "gone", static_cast<void*>(entry.controller),
+            IsLive(entry.controller) ? FullName(entry.controller).c_str() : "gone",
+            IsLive(connection) ? "live" : "gone", holders.empty() ? " none" : holders.c_str());
+        for (auto generator : generators) {
+            bool destroyed = Call(generator, "K2_DestroyActor").invoke();
+            Log("research: net-possess: destroyed the departed player's %s: %s", Name(generator).c_str(),
+                destroyed && !IsLive(generator) ? "gone" : "still live");
+        }
+        if (!pawnLive) return true;
+        g_reapingPawn = pawn;
+        Call(pawn, "K2_DestroyActor").invoke();
+        g_reapingPawn = nullptr;
+        return true;
+    });
+}
+
+bool NetPossessSwallow(UObject* obj, UObject* fn) {
+    if (!g_reapingPawn || !obj || (obj != g_reapingPawn && obj->outer != g_reapingPawn)) return false;
+    Log("research: net-possess: skipped %s.%s while destroying the orphaned pawn", Name(obj).c_str(),
+        IsLive(fn) ? Name(fn).c_str() : "?");
+    return true;
 }
 
 // APlayerController::BuildInputStack (vtable +0xcc8, 0x2a98560): after a takeover the old local pawn's
@@ -1418,16 +1574,9 @@ static void MarkInputStackDirty(UObject* pc) {
 // player 0, so the controller the local player drives must be first.
 static void PromoteController(UObject* pc) {
     auto world = FindGameWorld();
-    if (!IsLive(world) || !IsLive(pc)) return;
-    struct WeakPtr {
-        int32_t index, serial;
-    };
-    struct List {
-        WeakPtr* data;
-        int32_t num, max;
-    };
-    auto list = reinterpret_cast<List*>(reinterpret_cast<uint8_t*>(world) + 0x560);
-    if (list->num <= 0 || list->num > 16 || !ReadableMemory(list->data, list->num * sizeof(WeakPtr))) return;
+    if (!IsLive(pc)) return;
+    auto list = PlayerControllers(world);
+    if (!list) return;
     for (int32_t i = 0; i < list->num; ++i)
         if (list->data[i].index == pc->internalIndex) {
             if (i == 0) return;
@@ -2293,6 +2442,29 @@ bool NetConnect(const std::string& host, std::string& summary) {
         command += static_cast<wchar_t>(c);
     }
     return NetConsole(command, summary);
+}
+
+bool NetDisconnect(std::string& summary) {
+    UObject* driver = nullptr;
+    auto world = FindGameWorld();
+    if (!world || !ue::GetProp(world, "NetDriver", driver) || !IsLive(driver)) {
+        summary = "the game world has no net driver";
+        return false;
+    }
+    UObject* server = nullptr;
+    if (!ue::GetProp(driver, "ServerConnection", server) || !IsLive(server)) {
+        summary = "the net driver has no server connection; only a native client can disconnect";
+        return false;
+    }
+    if (g_takeoverOwnController) {
+        summary = "net-takeover is active; run it again to return the local player first";
+        return false;
+    }
+    Log("research: net-disconnect: %s with server connection %s", FullName(driver).c_str(), FullName(server).c_str());
+    g_disconnectTravelUntil = Seconds() + 10;
+    bool ok = NetConsole(L"disconnect", summary);
+    if (!ok) g_disconnectTravelUntil = 0;
+    return ok;
 }
 
 void TraceStart() {
