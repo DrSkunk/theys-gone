@@ -306,6 +306,7 @@ poetry run python tools/debug_control.py --game-dir "/path/to/BendGame/Binaries/
 | `probe-player` / `probe-enemy` | Apply 5 base damage and check the health change |
 | `enemy-health-all-on` | Host: enable `bReplicateHealthToAll` only on this session's owned test enemies |
 | `kill-owned-enemy` | Host: apply bounded lethal native damage to one authoritative, session-owned test enemy and verify death; never selects ambient enemies or players |
+| `move-owned-enemy` | Host: teleport one authoritative, session-owned test enemy 4 m east and verify it moved at least 3 m; never selects ambient enemies or players |
 | `time-shift` | Host: advance the time of day by 6 hours |
 | `weather-next` | Host: switch to the next weather state |
 | `cleanup` | Destroy only the enemies this session spawned |
@@ -341,6 +342,7 @@ poetry run python tools/debug_control.py --game-dir "/path/to/BendGame/Binaries/
 | `net-connect` | Experimental, guest: join a built-in listen server at `[Research] ConnectUrl` (`steam.<host SteamID64>`) without reloading the map; `[Research] ClientNavigation=1` recreates the world's navigation system after the join |
 | `net-possess` | Experimental, host: spawn a pawn (`[Research] GuestPawnClass`, default `BendDefaultPlayerPawn_C`) 3 m from the host and let the joined player's controller possess it |
 | `net-takeover` | Experimental, guest: make the replicated controller local so this PC drives the host-owned pawn; run again to switch back. It also rebuilds the input stack for the taken-over controller, skips the own controller's `ProcessPlayerInput`, adopts the own controller's Blueprint input components and moves the taken-over controller to player index 0 (Bend's camera and many Blueprints use player 0) |
+| `net-disconnect` | Experimental, guest: run the engine's `disconnect` on a native client (after `net-takeover` has returned the local player), so the host drops the connection; the `?closed` travel reloads the current map |
 | `net-diag` | Experimental: log roles, ownership (`GetNetConnection`), input components, control rotation and tick state of every player controller and player pawn |
 | `net-auto` | Experimental, guest: toggle the taken-over pawn's local role between SimulatedProxy and AutonomousProxy |
 | `net-nudge` | Experimental, guest: call `AddYawInput(30)` on the local controller to test input without the viewport |

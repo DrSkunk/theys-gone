@@ -33,7 +33,7 @@ QA levels are defined in [DEVELOPMENT.md](DEVELOPMENT.md#qa-levels-and-evidence)
 | Shared menu pause, weapon wheel | Paired-lab | Partial | Works; tutorial popups pause one player only (**broken**) |
 | Passenger riding | — | Two-PC: works with defects (attack, weapon, prompt, label) | Defective |
 | Game shutdown in the lab | Both games SIGSEGV on menu quit, also without the co-op ASI; now scored `KNOWN`, separately from gameplay | Not observed | Lab environment issue; cause unknown |
-| Native engine replication | Idle listener persisted for 60 s; local streaming-call fix restored host title return with filters enabled; both lab games now have distinct initialized Steam users ([evidence](REPLICATION-RESEARCH.md#distinct-steam-users-in-the-one-pc-lab-2026-12-03-one-pc-two-games)) | Historical movement and enemy replication experiments were partial | **Blocked**: joined-session teardown is unverified |
+| Native engine replication | `native-join` passed twice in a row: Steam join, guest pawn takeover, 10-minute walk, host enemy moves and dies on the guest, disconnect and both menu quits ([evidence](REPLICATION-RESEARCH.md#crash-baseline-and-native-steam-join-2026-12-04-one-pc-two-games-steam)) | Historical movement and enemy replication experiments were partial | **Spike passed on one PC**; research code only, driven by debug commands |
 | Host stability with far-region enemy replicas | 2 host access violations in 9 comparable `coop` runs; latest fault followed 14 enemy-replica mesh rebuilds after a guest checkpoint reload | Untested | **Unexplained**; [latest fault](REPLICATION-RESEARCH.md#standard-co-op-regression-after-guest-checkpoint-reload-2026-12-01-one-pc-two-games-lan), [focused test](REPLICATION-RESEARCH.md#targeted-human-npc-replica-rebuild-regression-2026-12-01-one-pc-two-games-lan) |
 | Lab game startup | 2 hosts stuck on a black screen before the first plugin tick; recovered by reboot or targeted SIGTERM | Not observed | Intermittent; cause unknown |
 | More than two players | — | — | Not supported: the protocol and session model are two-peer |
@@ -146,19 +146,17 @@ changing normal replica behavior
    and die, without a crash on either side, in two consecutive one-PC runs?
    *Start:* `src/coop/research.cpp` behind `[Research]` keys; repeat
    Run C's matching controller/pawn pair, not Runs A or B.
-   *Current blockers:* the one-PC lab now gives each game its own
-   initialized Steam user
-   ([evidence](REPLICATION-RESEARCH.md#distinct-steam-users-in-the-one-pc-lab-2026-12-03-one-pc-two-games)). Matched
-   host-only controls reproduced a black title return with global streaming-RPC
-   drops; requiring a live controller `NetConnection` preserved local calls
-   and restored the return in the regression
-   ([evidence](REPLICATION-RESEARCH.md#matched-native-listener-filter-controls-2026-12-01-one-pc-one-game)).
-   Joined-session teardown and filtering remain unverified.
-   The `native-readiness` scenario checks startup and identities without
-   starting a listener. Steam lobbies and transport between the two lab
-   accounts now work in `steam-pair`
-   ([evidence](REPLICATION-RESEARCH.md#steam-lobby-co-op-between-two-accounts-on-one-pc-2026-12-03-one-pc-two-games-steam));
-   joined-session teardown is the remaining check before a native join.
+   *Status:* **answered PASS on one PC** (two Steam accounts, 2026-12-04).
+   `native-join` runs 13 and 14 passed every gameplay and teardown check in
+   a row after fixes for the guest's `?closed` reload, a stale
+   `PlayerControllerList` entry, the departed player's
+   `AmbientSpawnGenerator` and the controller-owned ambient-spawner global
+   ([evidence](REPLICATION-RESEARCH.md#crash-baseline-and-native-steam-join-2026-12-04-one-pc-two-games-steam)).
+   The join, possession and teardown are debug commands, and the enemy is a
+   debug-spawned swarmer moved by teleport; natural AI combat, guest
+   damage, missions, UI, distance streaming and two PCs are untested.
+   *Next:* write a follow-up port plan, starting with a two-PC
+   `native-join` run and natural enemies attacking the guest.
    *Stop rule:* each run tests one written hypothesis. If two consecutive
    runs do not move the question forward, stop, record why in the handoff
    and keep the current architecture.

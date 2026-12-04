@@ -25,6 +25,25 @@ investigations are in the [research log](REPLICATION-RESEARCH.md).
   health and tear-off but not the enemy's appearance or death presentation.
   A separate AI/respawn probe crashed the host; its exact trigger was not
   isolated.
+- **2026-12-04, `native-join` (one PC, two Steam accounts):** a joined
+  guest took over a host-spawned Bend pawn, walked through a 10-minute
+  session, saw a host enemy move and die, then disconnected; both games
+  survived and quit through their menus in two consecutive runs. Teardown
+  needed four fixes in `research.cpp`:
+  - `net-disconnect` keeps the guest's world for the `?closed` travel and
+    only calls `UEngine::ShutdownWorldNetDriver` (`exe+0x2c0d870`); stock
+    `LoadMap` of the same map faults in game-mode setup.
+  - The `LoadMap` passthrough without a pending game prunes
+    `PlayerControllerList` to the local controller.
+  - The host destroys the departed player's `AmbientSpawnGenerator`
+    (it caches the controller at `+0xcf0` and faults after garbage
+    collection) and any pawn left behind.
+  - Each `ABendPlayerController` stores its ambient spawner in one global
+    (`exe+0x4d4b028`) that `UWorld::Tick` uses; a joined controller
+    replaces the host's, so the research tick keeps it on the local
+    controller's spawner (`+0xab0`).
+  A general port must apply the same cleanup to every departing remote
+  controller, not only `net-possess` pawns.
 
 These are narrow research results, not working campaign co-op. Guest world
 authority, interaction, UI and mission behavior remain unresolved. Do not

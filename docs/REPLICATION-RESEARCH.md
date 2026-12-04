@@ -7128,3 +7128,179 @@ separate-PC behavior.
   queue overflow. **Derived:** the 145 kB/s transfer rate is bounded by the
   pull rate and round trip, not by Steam failures. **Unknown:** behavior on
   a real network or two PCs, and the cause of the Steam lobby loss.
+
+### Crash baseline and native Steam join (2026-12-04, one PC, two games, Steam)
+
+- **Crash baseline (no code change):** across the lab archive, the host
+  access violation at `DaysGone.exe+0x2b954fe` (read `0x1c0`) appears in 2
+  of 40 logs with heavy guest replicas and in 0 of 3 fresh runs. The startup
+  black-screen hang appears in 4 of 455 logs, none since 2026-12-01. Both
+  stay recorded as known intermittents.
+- **Scenario:** `native-join` starts both clones, has the host listen on its
+  `SteamNetDriver`, connects the sandboxed guest account to it, possesses a
+  spawned pawn for the guest, takes it over on the guest, walks, spawns a
+  swarmer next to the guest on the host, checks that the guest sees it move
+  and die, holds the session for 10 minutes with a probe each minute, then
+  returns the local player, disconnects and checks both games and saves.
+- **Run 1** `native-join-20261204T000823`, **FAIL**: the guest never
+  started. Its pasta forward of `127.0.0.1/27777` collided with the host's
+  port; the guest config now sets its own `Port`.
+- **Run 2** `native-join-20261204T002325`, **FAIL** on checks only: join,
+  takeover, walk, enemy spawn and death and the 10-minute hold passed. The
+  revert check read the generic debug reply instead of the log line, and
+  `profile.sav` changed on both games (a timestamp at bytes 170–175 and
+  per-player counters near 8200). Story slots and the base copy were
+  unchanged. The scenario now reads the revert from the log and allows
+  `profile.sav` changes, printing them.
+- **Run 3** `native-join-20261204T004356`, **FAIL**: every gameplay check
+  and the guest's title return passed, but the host kept
+  `ClientConnections=1` for over 2 minutes. `GoToMainMenu` keeps the world
+  and never calls `LoadMap`, so the guest's `SteamNetDriver` survived at
+  its title. Added the research command `net-disconnect`, which runs the
+  engine's `disconnect` command on a native client.
+- **Run 4** `native-join-20261204T010948`, **FAIL**: the guest's copy of the
+  enemy moved 1.4 m (0.2 m from the host's copy) and died. After
+  `net-disconnect` the host dropped the connection and kept playing, but:
+  - The guest faulted 1 s later at `DaysGone.exe+0x27cc11f` (write
+    `0x5d8`). `disconnect` travels to `?closed`, which calls `LoadMap` of the
+    current map without a pending game. During the old world's purge a
+    BendGame `BeginDestroy` path (`exe+0x27cc0d0`) walks
+    `UWorld::PlayerControllerList` (`world+0x560`) and writes through each
+    `TWeakObjectPtr::Get()` without a null check. Stock `LoadMap` destroys
+    only the local player's controller, so the replicated controller left
+    in the list resolves to null.
+  - The host faulted at its own `main-menu` 7 s later at
+    `DaysGone.exe+0x4544e0` (read `0x35d8`) from `exe+0x585e83`. That
+    function reads an object's `+0x3d8` field, IsA-checks it against a
+    BendGame class and calls a getter on the result even when the check
+    fails. Derived, not verified: the field is the orphaned guest pawn's
+    `Controller`, which the engine left behind when it destroyed the
+    connection's controller.
+  - Fixes (research code): the `LoadMap` passthrough without a pending game
+    drops every `PlayerControllerList` entry except the local player's
+    controller, and the host destroys each `net-possess` pawn once its
+    controller is gone.
+- **Run 5** `native-join-20261204T014843`, **FAIL**: join, takeover, walk
+  (8.5 m), enemy received (15 to 16 proxies) and killed (tearOff), the
+  10-minute hold, revert and the host dropping the connection passed. The
+  enemy-move check failed at 0.9 m against a 1 m threshold; the guest's copy
+  was 0.6 m from the host's. Neither `0x27cc11f` nor `0x4544e0` recurred,
+  but:
+  - The guest faulted 2 s after `net-disconnect` at
+    `DaysGone.exe+0x2c5763c` (read `0x378`), in the game-mode setup function
+    `exe+0x2c573c0` that stock `LoadMap` (`exe+0x2c013a0`) calls when it
+    reloads the map for `?closed`. Days Gone never reloads a map through
+    stock `LoadMap`.
+  - The host faulted in the pawn reaper's `K2_DestroyActor` at
+    `DaysGone.exe+0x1abfd5d`, called from the IsA check at `exe+0x585e6f`.
+    Blueprint frames sit between the two: the pawn's own teardown script
+    reaches the native function that follows the stale controller pointer.
+  - Fixes (research code): `net-disconnect` arms a 10-second window in
+    which the `LoadMap` passthrough keeps the current world instead of
+    reloading it, and ProcessEvent skips every script event on the reaped
+    pawn and its components while it is destroyed. The enemy-move check now
+    needs 0.5 m of movement and a guest copy within 2 m of the host's.
+- **Run 6** `native-join-20261204T022441`, **FAIL** on teardown only: every
+  gameplay check passed (walk 8.6 m with copies 0.0 m apart, enemy moved
+  1.0 m and stayed 1.0 m from the host's copy, enemy death, 10-minute hold,
+  2.7 m walk after it), and neither game faulted; both quit through their
+  menus. After `net-disconnect` the guest kept its `SteamNetDriver` and
+  server connection, so the host never dropped the guest. Stock `Browse`
+  does not shut the driver down for `?closed`; `LoadMap` does it first,
+  through `UEngine::ShutdownWorldNetDriver` (`exe+0x2c0d870`, called at
+  `exe+0x2c017bb`), which the skip had bypassed. The skip path now calls it
+  before keeping the world.
+- **Run 7** `native-join-20261204T024811`, **FAIL** before the test: the
+  host stopped at its startup black screen (log ends after the XInput
+  line), the known startup hang. Killed and rerun unchanged.
+- **Run 8** `native-join-20261204T025901`, **FAIL** on teardown: every
+  gameplay check passed again (walk 8.5 m and 6.6 m after 10 minutes,
+  copies 0.0 m apart; enemy moved 0.9 m, 1.4 m from the host's copy, and
+  died). `net-disconnect` now shut the guest's driver down
+  (`SteamNetDriver_0 -> null`), the host dropped the connection and the
+  guest stayed in its world and reached its title. The guest's probe still
+  counted a server connection, presumably the driver object waiting for
+  garbage collection. 20 s after the guest left, the host faulted again at
+  `DaysGone.exe+0x1abfd5d` under `exe+0x585dd0`, with no reaper line
+  logged before it, so the pawn still had a live controller. Disassembly
+  of `exe+0x585dd0`: it reads a cached player controller at `this+0xcf0`,
+  IsA-checks that controller's `+0x3d8` (taken to be its camera manager)
+  and copies a 0x40-byte view from it. The timing fits garbage collection
+  freeing the guest's controller under an object that still caches it.
+  The `TheysGone.asi` frames in that stack are stack-scan noise
+  (pthread helpers and an address past `.text`). The reaper now destroys
+  the pawn as soon as its controller loses its `NetConnection` and logs
+  every live object caching that controller at `+0xcf0`.
+- **Run 9** `native-join-20261204T032427`, **FAIL** on teardown: gameplay
+  passed again (enemy moved 0.6 m, 0.5 m from the host's copy; 6.9 m walk
+  after 10 minutes). The host faulted 18 s after the guest left at
+  `DaysGone.exe+0x587491` (read −1), in the same class's code:
+  `[[this+0xcf0]+0x350]+0x168`, the cached controller's `Pawn` and then
+  its `RootComponent`, through a freed controller. The reaper again logged
+  nothing; it silently drops a pawn that is no longer live, so the engine
+  most likely destroyed the guest pawn with its controller and the stale
+  holder is another object. The reaper now records the controller at
+  possess time and logs the pawn, controller, connection and every
+  `+0xcf0` holder whenever the session ends.
+- **Run 10** `native-join-20261204T034657`, **FAIL** on teardown (same
+  fault as run 8). The new log settled the question: 1 s after the guest
+  left, the guest's pawn, controller and connection were all gone, so the
+  engine destroys both itself. The only live object still caching the
+  departed controller at `+0xcf0` was
+  `AmbientSpawnGenerator_C_1`, the ambient enemy spawner the game creates
+  for each player; it keeps ticking and faults once garbage collection
+  frees the controller about 20 s later. The reaper now destroys that
+  generator as soon as the session ends. The scenario's guest check now
+  asks whether the game world still has a net driver; the detached
+  `SteamNetDriver` object stays listed until garbage collection.
+- **Run 11** `native-join-20261204T040927`, **FAIL** on the host's quit
+  only. Every gameplay check passed (walk 8.6 m and 8.3 m after 10
+  minutes, copies 0.0 m apart; enemy moved 2.2 m, 0.6 m from the host's
+  copy, and died). After `net-disconnect` the guest's world had no net
+  driver, the host dropped the connection, the reaper logged the session's
+  end and destroyed `AmbientSpawnGenerator_C_1`, and the host kept playing
+  for 82 s without the old fault. The guest reached its title and quit
+  through its menu (exit code 0). At its own `main-menu` the host then faulted
+  at `DaysGone.exe+0x294eaeb`, a virtual call from `UWorld::Tick`
+  (`exe+0x294e240`) through the global at `exe+0x4d4b028`, whose object had
+  been freed. That global's only writer is `ABendPlayerController`'s init
+  (`exe+0x783c20`), which stores the controller's `+0xab0` actor there, so
+  the joined player's controller had replaced the host's own; run 6, whose
+  guest controller was never destroyed, reached the menu cleanly. The
+  research tick now restores the global to the local player's controller
+  once a second.
+- **Run 12** `native-join-20261204T043521`, **FAIL** on one check: the
+  guest's copy of the new enemy moved 0.0 m, but the host's own log showed
+  its enemy standing still too (`moved=0.0`), and the copy sat 0.0 m from
+  the host's. Everything else passed, including the teardown: the
+  singleton pin fired on the host at join (the guest's controller had
+  replaced it with the guest's `AmbientSpawnGenerator_C_1`, so the global
+  is the world's current ambient spawner) and on the guest at takeover and
+  hand-back. The reaper destroyed the departed generator, neither game
+  logged a fault, and both quit through their menus with exit code 0. The
+  lab reports clean shutdown as SKIP at best under Wine, as in every
+  scenario; the `coop` scenario's host hit the known shutdown crash
+  instead. The scenario now moves the enemy with the new host command
+  `move-owned-enemy` (a 4 m teleport) and needs the guest's copy to move
+  at least 3 m.
+- **Runs 13 and 14** `native-join-20261204T045802` and
+  `native-join-20261204T051743`, **PASS** both (gameplay PASS, shutdown
+  KNOWN), unchanged code between them. Walks of 8.5 m after the takeover
+  and 5.0 m and 4.0 m after the 10-minute hold, copies 0.0 m apart; the
+  guest received the new enemy (15 to 16 proxies), saw the host's 4 m
+  teleport as 4.0 m with its copy 0.0 m from the host's, and saw it die
+  (health −400, tear-off). Teardown passed in both: the host dropped the
+  connection and kept playing, the guest's world lost its net driver and
+  reached its title, both saves (apart from the allowed `profile.sav`) and
+  the base copy were unchanged, and both quit through their menus. The host's
+  OS crash record in both is the known lab Steam-thread SIGSEGV
+  (`IPC:CSteamEngin`, exit code 0) seen in the regular scenarios.
+- **Verdict for roadmap item 3 (one PC, observed):** with the guest
+  joined through `SteamNetDriver`, it walked for 10 minutes beside the host,
+  saw a host enemy move and die, and both games survived the session and its
+  teardown in two consecutive runs. **Derived, not tested:** natural AI
+  combat against the guest, guest damage, interaction, missions, UI,
+  streaming over distance, more than one guest and two PCs. Everything
+  here is research code driven by debug commands (`net-listen`,
+  `net-connect`, `net-possess`, `net-takeover`, `net-disconnect`), with a
+  debug-spawned enemy moved by teleport.
