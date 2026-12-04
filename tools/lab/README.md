@@ -202,6 +202,9 @@ missing or unreadable gameplay log makes the run INCOMPLETE instead.
 `run` checks again before launching its service. A directly invoked
 `scenario.py run` records INCOMPLETE without starting a clone if the lab is not
 idle. Quit existing games through their menus before stopping their helpers.
+If a native join may still be pending or its disconnect cannot be verified,
+the runner retains both running clones without intentionally restoring debug
+save protection. That protection can expire and is not guaranteed to persist.
 
 | Scenario | What it scores |
 |---|---|
@@ -209,7 +212,9 @@ idle. Quit existing games through their menus before stopping their helpers.
 | `pair` | The title CO-OP menu and normal status are visible, both games reach gameplay, and the guest joins the host's save |
 | `steam-pair` | The host (desktop account) opens a public Steam lobby; the title-screen guest (`--steam-home` account) joins it by ID. Scores lobby membership and partners, avatars, story, flashlights, time, weather, debug enemies, leaving to the guest's own save and a Steam hot-rejoin |
 | `native-readiness` | Two solo games use the native-replication research settings and check for distinct initialized Steam users. Does **not** start a listener, join the guest, or test replication; missing initialization reports SKIP/INCOMPLETE. Joined-session teardown remains unverified |
-| `native-join` | The sandboxed guest joins the host's `SteamNetDriver` listen server, takes over a host-spawned pawn, walks, sees a host swarmer that the host teleports 4 m move and die, holds 10 minutes, then returns its player, disconnects and checks both games and saves (`profile.sav` changes are allowed and printed) |
+| `native-join` | The sandboxed guest joins the host's `SteamNetDriver` listen server, takes over a host-spawned pawn, walks, checks a new swarmer proxy's appearance, movement and death after the host spawns, teleports and kills an enemy, holds 10 minutes, then returns its player, disconnects and checks both games and saves (`profile.sav` changes are allowed and printed). Proximity does not prove proxy identity; on-screen visibility remains SKIP |
+| `native-combat` | Uses the same isolated native join and cleanup, then requests 10 swarmers from the ambient generator, samples newly active AI targets and attributes damage events to the host-owned guest pawn. It compares host and guest health, checks a uniquely nearby proxy candidate's mesh and captures screenshots. A recognized loading tip fails the gameplay check; otherwise visual confirmation remains SKIP. Proximity does not prove identity and no hit is not a pass |
+| `native-presentation` | Without spawning enemies, captures two host screenshots per stage (plus guest screenshots after joining and takeover), host world state and passive swarmer-pool probes while solo, with both games solo, listening, joined and after guest takeover. A recognized loading tip fails the visual check; otherwise gameplay visibility requires manual inspection and remains SKIP |
 | `native-listener` | Host only: probes an idle `SteamNetDriver`, waits 60 seconds and probes again, then tests return to the title with `DropStreamingStatus=0` and `DropLevelVisibility=0`. No guest joins; this is a teardown diagnostic, not a viable guest configuration. A failed return retains the running clone |
 | `native-listener-drops` | The same host-only diagnostic with both streaming-RPC drops enabled. Drops now require a live controller `NetConnection`; local host streaming must remain intact. Earlier global drops left the host black on return to the title; a failed return retains the running clone |
 | `saveguard` | A forced sandbox failure blocks the join, shows a persistent title warning and leaves the guest's own saves unchanged |
@@ -252,17 +257,16 @@ logs faults as `fault: exception ... at <module>+<offset>` (see
 
 ## Limitations
 
-- Paired lab scenarios currently use LAN UDP. The host-only native listener
-  does not test Steam joins, lobbies, invites or networking between players;
-  use two PCs for that, with
+- Paired lab scenarios use LAN UDP or Steam between isolated accounts on one
+  PC. The host-only native listener does not test a guest join; use two PCs
+  to test separate machines and real-network behavior, with
   [`tools/twopc/`](../twopc/README.md).
 - Lab runs are one-PC paired tests, not two-PC tests. Record each run in the
   [research log](../../docs/REPLICATION-RESEARCH.md) and status changes in
   the [co-op roadmap](../../docs/COOP-ROADMAP.md).
 - The desktop and sandboxed clients must be signed in to different accounts.
-  `native-readiness-20261203T185816` verified distinct initialized Steam
-  users on one PC. Steam transport between the two sandboxed accounts is not
-  yet tested; paired lab sessions use `Transport=udp`.
+  One-PC Steam sessions have been tested with one account on each client;
+  that does not establish two-PC connectivity.
 - The splash needs a key press per instance; `enter` uses Down rather than
   confirming a menu row, and stops if Continue or a fresh gameplay status
   cannot be verified.

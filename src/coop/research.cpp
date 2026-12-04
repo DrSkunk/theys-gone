@@ -435,6 +435,17 @@ bool ProbeNetwork(const std::wstring& path, UObject* localPawn, std::string& sum
                              BoolProp(obj, "bIsDying").c_str(), BoolProp(obj, "bTearOff").c_str(),
                              BoolProp(obj, "bHidden").c_str(), ObjectProp(obj, "Mesh").c_str(),
                              ObjectProp(mesh, "SkeletalMesh").c_str(), ObjectProp(mesh, "AnimScriptInstance").c_str());
+                UObject* ai = nullptr;
+                ue::GetProp(obj, "Controller", ai);
+                std::string target = "?";
+                if (IsLive(ai) && FindFunction(ai->cls, "GetCurrentTargetPawn")) {
+                    Call current(ai, "GetCurrentTargetPawn");
+                    if (current.has("ReturnValue") && current.invoke()) {
+                        auto pawn = current.get<UObject*>("ReturnValue");
+                        target = pawn ? (IsLive(pawn) ? FullName(pawn) : "<stale>") : "null";
+                    }
+                }
+                std::fprintf(file, "  AITarget=%s\n", target.c_str());
             }
             if (playerStateClass && IsA(obj, playerStateClass)) {
                 auto playerId = FindChild(playerStateClass, "PlayerId");
@@ -1439,6 +1450,29 @@ bool NetPossess(UObject* hostPawn, const std::string& pawnClass, std::string& su
     return possessed && after == pawn;
 }
 
+void NetPossessDamage(UObject* obj, UObject* fn, void* parms) {
+    if (g_possessedPawns.empty() || !obj || !fn || !parms) return;
+    static int anyDamage = FindNameIndex("ReceiveAnyDamage");
+    if (anyDamage <= 0 || !IsLive(fn) || fn->name.index != anyDamage || !IsLive(obj)) return;
+    if (std::none_of(g_possessedPawns.begin(), g_possessedPawns.end(),
+                     [obj](const PossessedPawn& entry) { return entry.pawn == obj; }))
+        return;
+    float amount = 0;
+    UObject *instigator = nullptr, *causer = nullptr, *attacker = nullptr;
+    bool amountRead = ReadEventParam(fn, parms, "Damage", amount) && std::isfinite(amount);
+    bool instigatorRead = ReadEventParam(fn, parms, "InstigatedBy", instigator);
+    bool causerRead = ReadEventParam(fn, parms, "DamageCauser", causer);
+    if (instigatorRead && IsLive(instigator)) ue::GetProp(instigator, "Pawn", attacker);
+    auto describe = [](UObject* object) {
+        return object ? (IsLive(object) ? FullName(object) : std::string("<stale>")) : std::string("null");
+    };
+    char value[32] = "?";
+    if (amountRead) std::snprintf(value, sizeof value, "%.3f", amount);
+    Log("research: native combat damage victim=[%s] amount=%s instigator=[%s] attacker=[%s] causer=[%s]",
+        FullName(obj).c_str(), value, instigatorRead ? describe(instigator).c_str() : "?",
+        describe(attacker).c_str(), causerRead ? describe(causer).c_str() : "?");
+}
+
 void NetPossessTick(double now) {
     if (now >= g_singletonCheckAt) {
         g_singletonCheckAt = now + 1;
@@ -1749,13 +1783,15 @@ void DiagPawn(UObject* pawn) {
     UObject* movement = nullptr;
     ue::GetProp(pawn, "CharacterMovement", movement);
     Log("research: diag PAWN %s Role=%s RemoteRole=%s Controller=%s PlayerState=%s GetNetConnection=%s "
-        "IsLocallyControlled=%s InputComponent=%s Owner=%s ownerWeak=%016llx at=(%.0f %.0f %.0f) "
+        "IsLocallyControlled=%s InputComponent=%s Owner=%s ownerWeak=%016llx at=(%.0f %.0f %.0f) Health=%s "
+        "bCanBeDamaged=%s "
         "MovementMode=%s tick=%s",
         FullName(pawn).c_str(), ByteProp(pawn, "Role").c_str(), ByteProp(pawn, "RemoteRole").c_str(),
         ObjectProp(pawn, "Controller").c_str(), ObjectProp(pawn, "PlayerState").c_str(),
         Describe(NetConnectionOf(pawn)).c_str(), CallBool(pawn, "IsLocallyControlled").c_str(),
         ObjectProp(pawn, "InputComponent").c_str(), ObjectProp(pawn, "Owner").c_str(),
-        static_cast<unsigned long long>(weakOwner), at.x, at.y, at.z,
+        static_cast<unsigned long long>(weakOwner), at.x, at.y, at.z, FloatProp(pawn, "Health").c_str(),
+        BoolProp(pawn, "bCanBeDamaged").c_str(),
         IsLive(movement) ? ByteProp(movement, "MovementMode").c_str() : "?", TickBytes(pawn).c_str());
 }
 

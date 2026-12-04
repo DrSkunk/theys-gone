@@ -26,10 +26,29 @@ investigations are in the [research log](REPLICATION-RESEARCH.md).
   A separate AI/respawn probe crashed the host; its exact trigger was not
   isolated.
 - **2026-12-04, `native-join` (one PC, two Steam accounts):** a joined
-  guest took over a host-spawned Bend pawn, walked through a 10-minute
-  session, saw a host enemy move and die, then disconnected; both games
-  survived and quit through their menus in two consecutive runs. Teardown
-  needed four fixes in `research.cpp`:
+  guest took over a host-spawned Bend pawn, walked intermittently during a
+  10-minute session, observed movement on a proxy near a debug-spawned enemy
+  and a proxy death state, then disconnected. Proximity did not prove identity.
+  In both runs the proxy had `SkeletalMesh=null` and `AnimInstance=null`,
+  so these checks did not show a visible enemy.
+  Both games reached their menu quits; the host had the known lab shutdown
+  crash and guest clean shutdown was unverified. No enemy combat was
+  exercised. The guest's original debug session ended at takeover, so its
+  saving block did not persist through the joined session, although the
+  pre-exit story-slot hashes were unchanged. The updated scenario rechecks
+  protection on the taken-over pawn and checks the original hashes after
+  exit. The first combat run attempted to rearm protection before the pawn
+  settled; the second rearmed it but observed no active AI. Neither verified
+  combat or continuous protection through takeover. A third run also found no
+  active AI after requesting ten swarmers; its host screenshot showed a
+  loading tip while the guest screenshot showed the game world. One image
+  does not establish whether the game or capture was stuck, or why the spawn
+  did not activate. A staged control then showed host gameplay before the
+  guest joined and loading screens after joining and takeover; the host
+  still reported a live pawn. See the research log. Stop repeating the same
+  spawn request; investigate host input, UI and compositor focus before
+  drawing a conclusion about the loading images. The observed
+  teardown needed four fixes in `research.cpp`:
   - `net-disconnect` keeps the guest's world for the `?closed` travel and
     only calls `UEngine::ShutdownWorldNetDriver` (`exe+0x2c0d870`); stock
     `LoadMap` of the same map faults in game-mode setup.
@@ -77,3 +96,39 @@ Start from the run evidence, not old commands or machine state. Isolate one
 failure or subsystem per test, retain matching replication layouts on both
 peers, and validate movement, gameplay and teardown independently. Follow the
 roadmap item's question and stop rule rather than open-ended probing.
+
+## Follow-up gates toward campaign co-op
+
+Keep the current two-player implementation as the playable path until the
+native experiment demonstrates the same safety and gameplay. A native port
+requires evidence for each gate, not just a successful engine connection:
+
+1. **Visible enemies and combat.** Identify an individual host AI and its
+   guest proxy without ambiguous nearest-actor matches; replicate the actual
+   appearance and animation assets, then check on-screen presentation.
+   Exercise natural targeting, attacks against the guest, guest shots and
+   melee, authoritative health, death and hit reactions. An invisible or
+   unidentified attacker must never be scored as working combat.
+2. **Host-owned story and saves.** Join with deliberately different saves,
+   verify the guest's original files before and after the session and exit,
+   and confirm the host alone advances missions, checkpoints and saves.
+   Repeat hot joins, departures, failures and recovery without allowing a
+   guest to overwrite its own progress.
+3. **Playing together.** Test continuous movement and camera/input,
+   character appearance, weapons, flashlights, interactions, time, weather,
+   menus, vehicles and mission transitions with both players active. Test
+   streaming boundaries, separation and regrouping explicitly; a nearby
+   teleport does not establish independent free roam.
+4. **Lifecycle and crowds.** Exercise repeated joins, leaves, reconnects and
+   clean shutdowns with no stale controllers or spawners. Test horde crowd
+   members separately, including presentation, hits, performance and
+   bandwidth; their components are not ordinary replicated actors.
+5. **Real networks and more players.** Repeat the core loop on two dedicated
+   PCs over Steam with recorded latency, save hashes and restored installs.
+   Supporting more than one guest requires a separate multi-peer session,
+   identity, authority and scaling design and tests; the existing protocol is
+   two-peer and the current native experiment proves only one guest.
+
+Promote a gate only at its measured QA level. Paired games on one PC,
+debug-generated events and skipped visual checks do not prove a two-PC
+campaign playthrough.

@@ -29,7 +29,8 @@ Sections are not in chronological order. Index by date:
 | 2026-11-29 | Scripted drop-in, drop-out and rejoin; A guest starting the host's next mission; Distance, the play area and story-signature drift; Guest catch-up and mission transitions; Joining while the host plays a story mission; Fast-travel regroup and far teleports; Shared sleep and encampment placement; Host enemies attacking a guest the host has left; Natural horde replication probes; Damage before horde pawns enter the enemy stream; Guarded damage and crowd transform follow-up; Runtime reflection for crowd member handles; Crowd member handle mapping; Repeated crowd component transform probe; Crowd placement and behavior API review; Native crowd manager spawn placement; Grounded crowd placement; Title sandbox diagnostics; Title sandbox failure regression; Crowd matrix getter trace; Hot-join adoption failure |
 | 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up; Horde POI actor and shutdown follow-up; Windows exit-code diagnostics and native teardown; Horde revalidation after Windows exit diagnostics; Supervised broad co-op revalidation |
 | 2026-12-01 | Split gameplay/shutdown verdicts; Startup-hang recovery; Broad co-op regression; Targeted human-NPC replica rebuild regression; Native listener readiness and teardown; Native host listener without streaming-RPC drops; Mid-mission LAN join regression; Guest fault after story catch-up; Companion-suppression control; Complete companion mesh control; Matched native-listener filter controls; Complete companion mesh catch-up rerun; Broad co-op feature check and cleanup timeout; Drop-in/out and own-save rejoin; Story save ownership and mission isolation; Joining during PBC2 |
-| 2026-12-03 | Distinct Steam users in the one-PC lab; Steam lobby co-op between two accounts on one PC |
+| 2026-12-03 | Distinct Steam users in the one-PC lab; Steam lobby co-op between two accounts on one PC; Steam drop-in/out, crash recovery and save transfer pacing |
+| 2026-12-04 | Crash baseline and native Steam join; Guarded native combat attempts; Native presentation stage control |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -7139,8 +7140,8 @@ separate-PC behavior.
 - **Scenario:** `native-join` starts both clones, has the host listen on its
   `SteamNetDriver`, connects the sandboxed guest account to it, possesses a
   spawned pawn for the guest, takes it over on the guest, walks, spawns a
-  swarmer next to the guest on the host, checks that the guest sees it move
-  and die, holds the session for 10 minutes with a probe each minute, then
+  swarmer next to the guest on the host, checks the guest proxy's movement
+  and death state, holds the session for 10 minutes with a probe each minute, then
   returns the local player, disconnects and checks both games and saves.
 - **Run 1** `native-join-20261204T000823`, **FAIL**: the guest never
   started. Its pasta forward of `127.0.0.1/27777` collided with the host's
@@ -7258,8 +7259,8 @@ separate-PC behavior.
   minutes, copies 0.0 m apart; enemy moved 2.2 m, 0.6 m from the host's
   copy, and died). After `net-disconnect` the guest's world had no net
   driver, the host dropped the connection, the reaper logged the session's
-  end and destroyed `AmbientSpawnGenerator_C_1`, and the host kept playing
-  for 82 s without the old fault. The guest reached its title and quit
+  end and destroyed `AmbientSpawnGenerator_C_1`, and the host remained
+  running for 82 s without the old fault. The guest reached its title and quit
   through its menu (exit code 0). At its own `main-menu` the host then faulted
   at `DaysGone.exe+0x294eaeb`, a virtual call from `UWorld::Tick`
   (`exe+0x294e240`) through the global at `exe+0x4d4b028`, whose object had
@@ -7287,20 +7288,206 @@ separate-PC behavior.
   `native-join-20261204T051743`, **PASS** both (gameplay PASS, shutdown
   KNOWN), unchanged code between them. Walks of 8.5 m after the takeover
   and 5.0 m and 4.0 m after the 10-minute hold, copies 0.0 m apart; the
-  guest received the new enemy (15 to 16 proxies), saw the host's 4 m
-  teleport as 4.0 m with its copy 0.0 m from the host's, and saw it die
-  (health −400, tear-off). Teardown passed in both: the host dropped the
-  connection and kept playing, the guest's world lost its net driver and
-  reached its title, both saves (apart from the allowed `profile.sav`) and
-  the base copy were unchanged, and both quit through their menus. The host's
+  guest gained a new enemy proxy (15 to 16 proxies), which moved 4.0 m
+  after the host's 4 m teleport and ended 0.0 m from the host enemy; a
+  proxy death state was observed (health −400, tear-off). Proximity does not
+  prove their identity. **Appearance correction:** in both archived
+  `enemy moved` probes, the host swarmer had a skeletal mesh and animation
+  instance, while the nearby guest proxy had `SkeletalMesh=null` and
+  `AnimInstance=null`; the test did not demonstrate a visible enemy.
+  The host dropped the connection and its pawn remained alive, the guest's
+  world lost its net driver and reached its title; both clone save checks
+  before exit (apart from the allowed `profile.sav`) and the final base-copy
+  check were unchanged, and both quit through their menus. The host's
   OS crash record in both is the known lab Steam-thread SIGSEGV
   (`IPC:CSteamEngin`, exit code 0) seen in the regular scenarios.
-- **Verdict for roadmap item 3 (one PC, observed):** with the guest
-  joined through `SteamNetDriver`, it walked for 10 minutes beside the host,
-  saw a host enemy move and die, and both games survived the session and its
-  teardown in two consecutive runs. **Derived, not tested:** natural AI
-  combat against the guest, guest damage, interaction, missions, UI,
-  streaming over distance, more than one guest and two PCs. Everything
-  here is research code driven by debug commands (`net-listen`,
-  `net-connect`, `net-possess`, `net-takeover`, `net-disconnect`), with a
-  debug-spawned enemy moved by teleport.
+- **Save-protection correction:** the guest log shows that its initial debug
+  session ended immediately after `net-takeover` changed the active pawn,
+  restoring the earlier saving state. Its saving block and god mode did not
+  remain active for the joined session. The unchanged pre-exit story-slot
+  hashes are observations, not proof that saving was continuously blocked.
+  The updated scenario restarts and verifies the debug saving block for the
+  taken-over pawn and retains the original hash baselines for a post-exit
+  check; the first attempt failed before rearming (below).
+- **Verdict for roadmap item 3 (one PC):** the two scripted `native-join`
+  runs passed their gameplay checks: the guest joined via `SteamNetDriver`,
+  walked intermittently during a 10-minute hold, observed movement on a
+  new proxy near a debug-spawned enemy and a proxy death state, and
+  disconnected before both menu quits. The nearby proxy lacked a skeletal
+  mesh and animation, and proximity did not prove its identity. Host shutdown
+  matched the known lab crash; guest clean shutdown was unverified.
+  **Correction:** those checks did not exercise the question's enemy fight
+  or demonstrate continuous walking, so they do not fully answer the spike.
+  **Unknown:** natural AI combat against the guest, guest damage,
+  interaction, missions, UI, streaming over distance, more than one guest
+  and two PCs. This is research code driven by debug commands
+  (`net-listen`, `net-connect`, `net-possess`, `net-takeover`,
+  `net-disconnect`), with a debug-spawned enemy moved by teleport.
+
+### Guarded native combat, first attempt (2026-12-04, one PC, two games, Steam)
+
+- **Build:** `ac3266f` plus uncommitted lab and research diagnostics; game
+  build 19221447.
+- **Setup and steps:** two disposable lab clones with distinct Steam users;
+  both loaded their own saves, opened debug sessions and enabled protection.
+  The guest joined the host's native listener and took over its joined pawn.
+  The test retained both original save-hash baselines, allowing only profile
+  changes.
+- **Result:** **FAIL**, `native-combat-20261204T093148`. The guest's original
+  debug session ended at takeover as expected, but the new `begin` failed
+  with `Debug sessions require a living, settled gameplay pawn on foot`.
+  The test stopped before spawning an enemy or testing combat.
+- **Observed:** the guest changed local pawn at 09:38:21.788 and rejected
+  `begin` at 09:38:24.849, about 3.1 seconds later. It returned control to
+  its own controller, and both games quit through their menus. Story-slot
+  hashes matched both baselines after exit; allowed profile changes were
+  reported. The base-copy saves were unchanged. The host matched the known
+  Steam-thread shutdown SIGSEGV; the guest's clean native exit remained
+  unverified.
+- **Derived:** `DebugBegin` requires five seconds of pawn settling. The
+  attempt was within that nominal window, although the combined error also
+  covers other prerequisites. The scenario now waits for an explicit
+  settled status before rearming; that change requires a new live run.
+  Early native cleanup now attempts a verified disconnect and retains both
+  running clones if it cannot establish that shutdown is safe.
+- **Unknown:** whether protection can be rearmed after settling, whether the
+  guest is continuously protected during takeover, and all combat and
+  presentation outcomes. This was not a two-PC test.
+- **Cleanup:** stopped clones were retained intact in the lab archive; the
+  lab preflight reported idle. No player install or saves were touched.
+
+### Guarded native combat, second attempt (2026-12-04, one PC, two games, Steam)
+
+- **Build:** `ac3266f` plus uncommitted lab and research diagnostics; game
+  build 19221447. ASI SHA-256
+  `9cc36351bd1b75d370c42f3c2cb3ec5326eaabf2b428278f16bcdbe4d0e3e35d`.
+- **Setup and steps:** fresh disposable clones under two Steam users.
+  After native join and takeover, the runner waited for the joined pawn
+  to settle, started a new debug session, checked saving on both games,
+  walked the guest and requested one swarmer from the ambient generator.
+- **Result:** **INCOMPLETE**, `native-combat-20261204T094326`. The debug
+  status reported `active=1 currentPawn=true savingBlocked=true` on both
+  games before the spawn request. The guest walked 8.6 m and the host's copy
+  ended 0.0 m away. The generator returned `true`, but no newly active AI
+  was identified in the 75-second sample; targeting, hits and appearance
+  were not tested.
+- **Observed:** the host's baseline contained 23 swarmer actors, including
+  15 hidden, alive authority pawns with controllers. Across all 22 sampled
+  probes, none of the parsed actors changed name, hidden state, position,
+  controller or target relative to the baseline. This does not rule out an
+  activation between samples. No combat screenshot was taken because the
+  runner returned early. The guest's world released its driver, the host
+  dropped the connection and its pawn remained alive for 30 seconds, and
+  both reached menu quits.
+  Story-slot hashes matched both baselines after exit; profiles changed as
+  allowed and the base-copy saves were unchanged. Host shutdown matched
+  the known Steam-thread SIGSEGV; guest clean native exit remained
+  unverified.
+- **Derived:** the original detector counted hidden pool members as active,
+  which could miss a later activation of an existing pawn. It has been
+  changed to require a non-hidden, alive authority pawn with a controller;
+  that classification did not hide any observed activation in this run.
+  The next run requests 10 swarmers, a count that previously activated
+  two in a separate solo experiment, and captures screenshots even when no
+  AI is found. Neither change guarantees a spawn.
+- **Unknown:** AI behavior, hits, guest rendering, continuous saving
+  protection through takeover, and two-PC behavior. `true` from the spawn
+  request is not proof of a spawned or visible enemy.
+- **Cleanup:** stopped clones were retained intact; the lab preflight
+  reported idle. No player install or saves were touched.
+
+### Guarded native combat, third attempt (2026-12-04, one PC, two games, Steam)
+
+- **Build:** `ac3266f` plus uncommitted lab and research diagnostics; game
+  build 19221447. ASI SHA-256
+  `9cc36351bd1b75d370c42f3c2cb3ec5326eaabf2b428278f16bcdbe4d0e3e35d`.
+- **Setup and steps:** fresh disposable clones under two Steam users. The
+  guest joined the host's native listener, took over its pawn, rearmed the
+  debug save block after settling and walked. The host requested ten pooled
+  swarmers and the runner sampled AI state for 75 seconds.
+- **Result:** **INCOMPLETE**, `native-combat-20261204T095813`. Both games
+  reported `active=1 currentPawn=true savingBlocked=true` before spawning.
+  The guest walked 8.6 m and the host's copy ended 0.0 m away. The generator
+  returned `true`, but no active AI was observed, so targeting, damage,
+  enemy appearance and combat remained untested.
+- **Observed:** the baseline contained 24 parsed swarmer actors and none met
+  the active detector. Across 22 sampled probes, their names, roles, hidden
+  and alive states, controllers, targets, positions and health did not
+  change; an activation between samples remains possible. The guest capture
+  showed the game world without a visible enemy. The host capture instead
+  showed a loading tip; the runner counted only capture success and did not
+  score that image as gameplay. Host debug probes continued to answer, and a
+  later snapshot after disconnect reported a live pawn. Neither proves what
+  the host was seeing during the sample.
+- **Derived:** increasing the request did not advance the combat question.
+  Stop repeating the same ambient request after these two consecutive runs
+  without an observed active AI. The scenario now detects a recognized
+  loading tip as a visual failure and otherwise leaves gameplay visibility
+  unverified; replaying the archived host image through its OCR detected the
+  tip. The presentation control below exercised the screenshot scoring.
+  The stricter uncertain-join cleanup has unit tests, but its failure path
+  has not been exercised live.
+- **Unknown:** whether the host loading image was a persistent game screen
+  or a capture artifact, whether it affected spawning, AI combat, continuous
+  save protection through takeover and two-PC behavior. A solo/listener/join
+  comparison with screenshots and pool probes is the next distinct question.
+- **Cleanup:** the guest returned its controller, both native connections
+  closed and both games quit through their menus. Story-slot hashes matched
+  both baselines after exit; profiles changed as allowed and the base-copy
+  saves were unchanged. Host shutdown matched the known lab Steam-thread
+  SIGSEGV; guest clean native exit remained unverified. Both stopped clones
+  were moved intact into the run archive under the lab deployment lock, and
+  the lab preflight reported idle.
+
+### Native presentation stage control (2026-12-04, one PC, two games, Steam)
+
+- **Question:** does the host capture show a loading tip before a second
+  game starts, only after opening a listener, or only after the guest joins?
+  Do passive swarmer-pool observations change at those stages?
+- **Method:** the `native-presentation` scenario captures two screenshots
+  five seconds apart, a host snapshot and a host network/pool probe while
+  the host is solo, both games are solo, the listener is open, the guest has
+  joined and after guest takeover. It requests no enemies. A recognized
+  loading tip fails that visual check; absence of one is not proof of
+  gameplay visibility and remains SKIP. The normal protected native
+  disconnect, post-exit save checks and clone-retention rules apply.
+- **Build and result:** `ac3266f` plus uncommitted lab and research
+  diagnostics, game build 19221447, ASI SHA-256
+  `9cc36351bd1b75d370c42f3c2cb3ec5326eaabf2b428278f16bcdbe4d0e3e35d`.
+  `native-presentation-20261204T101830` **FAIL** (gameplay FAIL, shutdown
+  KNOWN) because the scorer recognized loading tips after joining and
+  takeover. This is a one-PC control, not a two-PC test.
+- **Observed:** manual inspection showed the host's game world in all six
+  pre-join images: solo, both-solo and listener. Both host and guest images
+  after joining showed loading screens. Both host images after takeover
+  still showed loading screens, while both guest images showed its game
+  world. The host loading images were captured roughly 10 to 45 seconds after
+  the join intercept; they are samples, not continuous video. OCR missed
+  the second joined images because their next-tip prompt was absent; the
+  scorer left those visual checks SKIP. The two games used distinct
+  Gamescope sockets. The host snapshot nevertheless reported a live pawn,
+  `black=false` and save `loading=false` at every stage; those fields do not
+  prove the viewport was showing gameplay. The host's pre-join probes each
+  parsed 23 swarmers, and the post-join probes parsed 38; none met the
+  active-AI detector at any sampled stage. No spawn was requested.
+- **Also observed:** after takeover both games reported their current pawn's
+  debug save block, and the guest walked 8.5 m with the host's copy ending
+  0.0 m away. The guest returned control, its world released the driver and
+  the host listener dropped the connection. The host pawn remained alive
+  for 30 seconds; that check did not establish visible gameplay.
+- **Derived:** the loading images appeared only after native joining in
+  this control, not merely from starting the second game or listener.
+  This association does not establish whether the host game or its
+  compositor produced the image, nor whether it caused the earlier spawn
+  failures. The OCR prompt check catches some, not all, loading screens;
+  screenshots still require inspection. A next control should capture
+  per-instance focus and UI ownership alongside a host input/movement probe.
+- **Unknown:** host gameplay visibility and input during the loading images,
+  their cause, the effect on enemy spawning, continuous save protection
+  through takeover, and two-PC behavior.
+- **Cleanup:** both games exited through their menus. Post-exit story-slot
+  hashes matched both baselines; only allowed profiles changed and base-copy
+  saves were unchanged. Host shutdown matched the known lab Steam-thread
+  SIGSEGV; guest clean native exit remained unverified. Both stopped clones
+  were moved intact into the run archive under the deployment lock; the lab
+  preflight reported idle.

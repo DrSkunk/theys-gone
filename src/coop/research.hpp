@@ -86,6 +86,8 @@ void SetClientAuthoritativePosition(bool enabled);
 // Host: spawn a pawn of pawnClass (empty: BendDefaultPlayerPawn_C) next to hostPawn and let the joined
 // player's controller possess it.
 bool NetPossess(ue::UObject* hostPawn, const std::string& pawnClass, std::string& summary);
+// Log damage events on a net-possess pawn, including the damage's instigator and causer.
+void NetPossessDamage(ue::UObject* obj, ue::UObject* fn, void* parms);
 // Destroys net-possess pawns whose controller is gone (the guest disconnected). Game thread.
 void NetPossessTick(double now);
 // ProcessEvent hook: true while NetPossessTick destroys an orphaned pawn and obj is that pawn or one of its

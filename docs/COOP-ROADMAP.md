@@ -33,7 +33,7 @@ QA levels are defined in [DEVELOPMENT.md](DEVELOPMENT.md#qa-levels-and-evidence)
 | Shared menu pause, weapon wheel | Paired-lab | Partial | Works; tutorial popups pause one player only (**broken**) |
 | Passenger riding | — | Two-PC: works with defects (attack, weapon, prompt, label) | Defective |
 | Game shutdown in the lab | Both games SIGSEGV on menu quit, also without the co-op ASI; now scored `KNOWN`, separately from gameplay | Not observed | Lab environment issue; cause unknown |
-| Native engine replication | `native-join` passed twice in a row: Steam join, guest pawn takeover, 10-minute walk, host enemy moves and dies on the guest, disconnect and both menu quits ([evidence](REPLICATION-RESEARCH.md#crash-baseline-and-native-steam-join-2026-12-04-one-pc-two-games-steam)) | Historical movement and enemy replication experiments were partial | **Spike passed on one PC**; research code only, driven by debug commands |
+| Native engine replication | `native-join` passed its scripted checks twice: Steam join, pawn takeover, a 10-minute hold with intermittent walking, nearby proxy movement and a proxy death state, disconnect and both menu quits. The nearby proxy had no skeletal mesh or animation ([evidence](REPLICATION-RESEARCH.md#crash-baseline-and-native-steam-join-2026-12-04-one-pc-two-games-steam)) | Historical movement and enemy replication experiments were partial | **Partial one-PC evidence**; enemy presentation is broken, combat and clean shutdown unverified |
 | Host stability with far-region enemy replicas | 2 host access violations in 9 comparable `coop` runs; latest fault followed 14 enemy-replica mesh rebuilds after a guest checkpoint reload | Untested | **Unexplained**; [latest fault](REPLICATION-RESEARCH.md#standard-co-op-regression-after-guest-checkpoint-reload-2026-12-01-one-pc-two-games-lan), [focused test](REPLICATION-RESEARCH.md#targeted-human-npc-replica-rebuild-regression-2026-12-01-one-pc-two-games-lan) |
 | Lab game startup | 2 hosts stuck on a black screen before the first plugin tick; recovered by reboot or targeted SIGTERM | Not observed | Intermittent; cause unknown |
 | More than two players | — | — | Not supported: the protocol and session model are two-peer |
@@ -134,9 +134,10 @@ changing normal replica behavior
    transfer logs no send failures. Needs a second PC and a second Steam
    account.
 3. **Native replication spike (decides the long-term architecture).**
-   Seamless co-op needs one simulated world: the host runs the game and the
-   guest is an Unreal client, so save syncing, story catch-up and enemy
-   stand-ins would no longer be needed. Earlier runs reached guest movement
+   Seamless co-op aims for one simulated world: the host runs the game and
+   the guest is an Unreal client. This could reduce bespoke save syncing and
+   enemy stand-ins, but host-owned story and save safety still need proof.
+   Earlier runs reached guest movement
    and look, and replicated enemy movement, but crashed on map load (worked
    around), lost navigation, missed death presentation and crashed the host
    once ([handoff](REPLICATION-HANDOFF.md)). Hordes are crowd components,
@@ -146,17 +147,35 @@ changing normal replica behavior
    and die, without a crash on either side, in two consecutive one-PC runs?
    *Start:* `src/coop/research.cpp` behind `[Research]` keys; repeat
    Run C's matching controller/pawn pair, not Runs A or B.
-   *Status:* **answered PASS on one PC** (two Steam accounts, 2026-12-04).
-   `native-join` runs 13 and 14 passed every gameplay and teardown check in
-   a row after fixes for the guest's `?closed` reload, a stale
+   *Status:* **partially answered on one PC** (two Steam accounts,
+   2026-12-04). `native-join` runs 13 and 14 passed their scripted gameplay
+   checks after fixes for the guest's `?closed` reload, a stale
    `PlayerControllerList` entry, the departed player's
    `AmbientSpawnGenerator` and the controller-owned ambient-spawner global
    ([evidence](REPLICATION-RESEARCH.md#crash-baseline-and-native-steam-join-2026-12-04-one-pc-two-games-steam)).
-   The join, possession and teardown are debug commands, and the enemy is a
-   debug-spawned swarmer moved by teleport; natural AI combat, guest
-   damage, missions, UI, distance streaming and two PCs are untested.
-   *Next:* write a follow-up port plan, starting with a two-PC
-   `native-join` run and natural enemies attacking the guest.
+   The join, possession and teardown use debug commands. The enemy was
+   spawned, teleported and killed by debug commands; its guest proxy lacked
+   a skeletal mesh and animation, and it did not demonstrate combat.
+   Walking was intermittent during the 10-minute hold. Host shutdown matched
+   the known lab crash; guest clean shutdown was unverified. Natural AI
+   combat, guest damage, missions, UI, distance streaming and two PCs remain
+   untested.
+   The next two guarded combat runs rearmed saving protection but observed no
+   active AI, including with a larger ambient spawn request. In the third
+   attempt the host screenshot showed a loading tip, while the guest
+   screenshot showed the game world
+   ([evidence](REPLICATION-RESEARCH.md#guarded-native-combat-third-attempt-2026-12-04-one-pc-two-games-steam)).
+   A staged control showed the host world in every pre-join capture, then
+   loading screens in its joined and takeover captures; its live pawn and
+   save-loading snapshot did not explain the image
+   ([evidence](REPLICATION-RESEARCH.md#native-presentation-stage-control-2026-12-04-one-pc-two-games-steam)).
+   *Next:* stop repeating the same ambient request. Determine whether the
+   host loading image is game state or capture: compare per-instance
+   compositor focus and UI ownership with host input and pawn movement.
+   Investigate targeting, damage and appearance only after the setup shows
+   an active AI and protection is verified.
+   Follow the [port gates](REPLICATION-HANDOFF.md#follow-up-gates-toward-campaign-co-op);
+   two-PC Steam validation remains necessary before a real-network claim.
    *Stop rule:* each run tests one written hypothesis. If two consecutive
    runs do not move the question forward, stop, record why in the handoff
    and keep the current architecture.

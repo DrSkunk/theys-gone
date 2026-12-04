@@ -375,6 +375,8 @@ class NativeJoinProbeTests(unittest.TestCase):
         idle = "NETDRIVER SteamNetDriver /Engine/SteamNetDriver_0 ServerConnection=null ClientConnections=0"
         self.assertEqual(scenario.native_client_connections(idle), 0)
         self.assertIsNone(scenario.native_server_connection(idle))
+        self.assertIsNone(scenario.native_server_connection(idle.replace("null", "<stale>")))
+        self.assertIsNone(scenario.native_server_connection(idle.replace("null", "?")))
 
     def test_world_driver_ignores_detached_drivers(self):
         world = ("WORLD World /Game/Maps/ORWorld/ORWorld.ORWorld NetDriver={} DemoNetDriver=null "
@@ -389,10 +391,82 @@ class NativeJoinProbeTests(unittest.TestCase):
 
     def test_swarmers_report_role_health_and_death(self):
         dead, owned = scenario.native_swarmers(self.PROBE)
+        self.assertEqual(len(scenario.native_swarmers(self.PROBE.replace("\n", "\r\n"))), 2)
         self.assertEqual((dead["role"], dead["health"], dead["alive"], dead["tearOff"]), (1, -320.0, False, True))
         self.assertTrue(dead["name"].endswith("SwarmerPawn_C_60"))
         self.assertEqual(dead["at"], [1.0, 2.0, 3.0])
-        self.assertEqual((owned["role"], owned["health"], owned["alive"], owned["at"]), (3, None, False, None))
+        self.assertEqual((owned["role"], owned["health"], owned["alive"], owned["at"]), (3, None, None, None))
+        self.assertFalse(scenario.native_swarmer_has_appearance(dead))
+        unknown, = scenario.native_swarmers(self.swarmer("Enemy").replace("Health=200", "Health=nan"))
+        self.assertIsNone(unknown["health"])
+
+    @staticmethod
+    def swarmer(name, *, role=1, x=0, alive=True, tear_off=False, skeletal="null", anim="null"):
+        return (
+            f"SWARMER: SwarmerPawn_C /Game/P.{name} vtable=0x3b1 class=SwarmerPawn_C "
+            f"Role={role} RemoteRole=3 bReplicates=true Owner=AmbientSpawnGenerator_C /Game/P.Generator\n"
+            f"  Health=200 bReplicateHealthToAll=true Controller=SwarmerController_C /Game/P.Controller "
+            f"Location=({x}.0 2.0 3.0)\n"
+            f"  IsAlive={str(alive).lower()} bIsDying=false bTearOff={str(tear_off).lower()} "
+            f"bHidden=false Mesh=Mesh /Game/P.Mesh SkeletalMesh={skeletal} AnimInstance={anim}"
+        )
+
+    def test_swarmer_appearance_and_ai_target_are_parsed(self):
+        probe = self.swarmer("Enemy", skeletal="SkeletalMesh /Game/P.Body", anim="AnimInstance /Game/P.Anim")
+        probe += "\n  AITarget=BendDefaultPlayerPawn_C /Game/P.Guest"
+        enemy, = scenario.native_swarmers(probe)
+        self.assertEqual(enemy["target"], "BendDefaultPlayerPawn_C /Game/P.Guest")
+        self.assertTrue(scenario.native_swarmer_has_appearance(enemy))
+        enemy["hidden"] = None
+        self.assertIsNone(scenario.native_swarmer_has_appearance(enemy))
+        enemy["hidden"] = False
+        enemy["anim"] = "null"
+        self.assertFalse(scenario.native_swarmer_has_appearance(enemy))
+
+    def test_unreadable_enemy_appearance_is_skipped_not_failed(self):
+        enemy, = scenario.native_swarmers(
+            self.swarmer("Enemy", skeletal="?", anim="AnimInstance /Game/P.Anim"))
+        checks = scenario.Checks()
+        scenario.check_native_appearance(checks, "enemy appearance", enemy)
+        self.assertEqual(checks.items[0].state, "SKIP")
+        self.assertEqual(checks.verdict(), "INCOMPLETE")
+        enemy["hidden"] = True
+        scenario.check_native_appearance(checks, "hidden enemy", enemy)
+        self.assertEqual(checks.items[1].state, "FAIL")
+
+    def test_native_enemy_check_rejects_invisible_proxy_and_unrelated_corpse(self):
+        lab = mock.Mock()
+        lab.debug.return_value = (True, "ok")
+        lab.log_text.side_effect = ["", "debug: spawned owned pawn=SwarmerPawn_C /Game/P.HostEnemy controller=AI"]
+        fresh = self.swarmer("Enemy")
+        moved = self.swarmer("Enemy", x=400)
+        host = self.swarmer("HostEnemy", role=3, x=400)
+        unrelated_corpse = self.swarmer("Other", role=3, alive=False, tear_off=True)
+        checks = scenario.Checks()
+        with mock.patch.object(scenario, "native_probe",
+                               side_effect=["", fresh, moved, host, unrelated_corpse]), \
+                mock.patch.object(scenario.time, "sleep"):
+            scenario.check_native_enemy(lab, checks)
+        states = {item.name: item.state for item in checks.items}
+        self.assertEqual(states["guest's new enemy proxy has a mesh and animation"], "FAIL")
+        self.assertEqual(states["guest visibly renders and animates the enemy"], "SKIP")
+        self.assertEqual(states["guest receives the new enemy's death state"], "FAIL")
+        self.assertEqual(checks.verdict(), "FAIL")
+
+    def test_native_enemy_check_does_not_count_an_unknown_alive_state_as_death(self):
+        lab = mock.Mock()
+        lab.debug.return_value = (True, "ok")
+        lab.log_text.side_effect = ["", "debug: spawned owned pawn=SwarmerPawn_C /Game/P.HostEnemy controller=AI"]
+        fresh = self.swarmer("Enemy")
+        moved = self.swarmer("Enemy", x=400)
+        host = self.swarmer("HostEnemy", role=3, x=400)
+        unknown = self.swarmer("Enemy", alive=False, tear_off=True).replace("IsAlive=false", "IsAlive=?")
+        checks = scenario.Checks()
+        with mock.patch.object(scenario, "native_probe", side_effect=["", fresh, moved, host, unknown]), \
+                mock.patch.object(scenario.time, "sleep"):
+            scenario.check_native_enemy(lab, checks)
+        states = {item.name: item.state for item in checks.items}
+        self.assertEqual(states["guest receives the new enemy's death state"], "SKIP")
 
     def test_diag_finds_the_connection_owned_and_autonomous_pawns(self):
         log = "\n".join([
@@ -411,6 +485,372 @@ class NativeJoinProbeTests(unittest.TestCase):
         self.assertEqual(scenario.native_remote_pawn(pawns)["at"], [-500, 700, -12])
         self.assertTrue(scenario.native_driven_pawn(pawns)["name"].endswith("Pawn_C_2"))
         self.assertIsNone(scenario.native_remote_pawn(pawns[:1]))
+
+    def test_diag_reports_health_and_damageability_without_inventing_unreadable_values(self):
+        prefix = ("research: diag PAWN BendDefaultPlayerPawn_C /Game/P.Pawn Role=3 RemoteRole=2 "
+                  "Controller=c PlayerState=s GetNetConnection=SteamNetConnection /Engine/Conn "
+                  "IsLocallyControlled=false InputComponent=i Owner=c ownerWeak=0 at=(1 2 3)")
+        pawn, = scenario.native_diag_pawns(prefix + " Health=121.875 bCanBeDamaged=true MovementMode=1")
+        self.assertEqual((pawn["health"], pawn["damageable"], pawn["local"]), (121.875, True, False))
+        unknown, = scenario.native_diag_pawns(prefix + " Health=nan bCanBeDamaged=? MovementMode=1")
+        self.assertIsNone(unknown["health"])
+        self.assertIsNone(unknown["damageable"])
+
+    def test_combat_damage_requires_the_actual_victim_and_enemy_source(self):
+        enemy, = scenario.native_swarmers(self.swarmer("Enemy", role=3))
+        victim = "BendDefaultPlayerPawn_C /Game/P.Guest"
+        line = ("research: native combat damage victim=[{}] amount={} instigator=[{}] "
+                "attacker=[{}] causer=[{}]")
+        controller = enemy["controller"]
+        log = "\n".join((
+            line.format(victim, "12", controller, "null", "Weapon /Game/P.Claw"),
+            line.format(victim, "10", "null", enemy["name"], "null"),
+            line.format("other pawn", "12", controller, "null", "null"),
+            line.format(victim, "nan", controller, "null", "null"),
+            line.format(victim, "0", controller, "null", "null"),
+            line.format(victim, "12", "other", "other", "other"),
+            line.format(victim, "12", controller, "SwarmerPawn_C /Game/P.Other", "Weapon /Game/P.Claw"),
+            line.format(victim, "8", "other", "SwarmerPawn_C /Game/P.Other", enemy["name"]),
+            line.format(victim, "7", "null", "null", enemy["name"]),
+        ))
+        self.assertEqual([event["amount"] for event in scenario.native_combat_damage(log, victim, [enemy])],
+                         [12.0, 10.0, 7.0])
+
+    def test_enemy_pairing_rejects_ambiguous_nearby_actors(self):
+        host, = scenario.native_swarmers(self.swarmer("Enemy", role=3))
+        proxy, = scenario.native_swarmers(self.swarmer("Proxy", x=100))
+        self.assertEqual(scenario.native_unique_enemy_proxy(host, [host], [proxy]), proxy)
+        other_proxy, = scenario.native_swarmers(self.swarmer("OtherProxy", x=150))
+        self.assertIsNone(scenario.native_unique_enemy_proxy(host, [host], [proxy, other_proxy]))
+        other_host, = scenario.native_swarmers(self.swarmer("OtherHost", role=3, x=150))
+        self.assertIsNone(scenario.native_unique_enemy_proxy(host, [host, other_host], [proxy]))
+        proxy["at"][2] += 300
+        self.assertIsNone(scenario.native_unique_enemy_proxy(host, [host], [proxy]))
+
+    def test_pooled_swarmer_is_newly_active_when_it_becomes_non_hidden(self):
+        pooled = self.swarmer("Enemy", role=3).replace("bHidden=false", "bHidden=true")
+        active = pooled.replace("bHidden=true", "bHidden=false")
+        known = {enemy["name"] for enemy in scenario.active_native_swarmers(pooled)}
+        newly_active = [enemy for enemy in scenario.active_native_swarmers(active) if enemy["name"] not in known]
+        self.assertEqual(len(newly_active), 1)
+        self.assertTrue(newly_active[0]["name"].endswith("Enemy"))
+        self.assertEqual(scenario.active_native_swarmers(active.replace("bHidden=false", "bHidden=?")), [])
+
+    def test_combat_requires_damageable_authority_before_spawning(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        remote = {"name": "guest", "role": 3, "connection": "SteamNetConnection", "damageable": False}
+        driven = {"name": "guest proxy", "role": 2}
+        with mock.patch.object(scenario, "native_diag", side_effect=[[remote], [driven]]):
+            scenario.check_native_combat(lab, checks)
+        lab.debug.assert_not_called()
+        self.assertEqual(checks.verdict(), "FAIL")
+
+    def test_combat_scores_attributed_hit_and_missing_proxy_appearance(self):
+        lab = mock.Mock(out=Path("/evidence"))
+        lab.debug.return_value = (True, "ok")
+        lab.shot.return_value = True
+        remote = {"name": "BendDefaultPlayerPawn_C /Game/P.Guest", "role": 3, "connection": "SteamNetConnection",
+                  "damageable": True, "health": 100.0, "at": [0, 0, 0], "local": False}
+        driven = {"name": "BendDefaultPlayerPawn_C /Game/P.Proxy", "role": 2, "health": 100.0}
+        host_probe = self.swarmer("Enemy", role=3) + f"\n  AITarget={remote['name']}"
+        guest_probe = self.swarmer("Proxy")
+        spawn = "research: spawn-horde: requested 10 from SpawnType.Swarmer, returned true"
+        damage = (f"research: native combat damage victim=[{remote['name']}] amount=12.000 "
+                  "instigator=[SwarmerController_C /Game/P.Controller] attacker=[SwarmerPawn_C /Game/P.Enemy] "
+                  "causer=[Weapon /Game/P.Claw]")
+        lab.log_text.side_effect = ["", spawn, spawn + "\n" + damage]
+        host_after = dict(remote, health=88.0)
+        guest_after = dict(driven, health=88.0)
+        checks = scenario.Checks()
+        with (mock.patch.object(scenario, "native_diag", side_effect=[[remote], [driven]]),
+              mock.patch.object(scenario, "native_positions", return_value=(host_after, guest_after)),
+              mock.patch.object(scenario, "native_probe", side_effect=["", host_probe, host_probe, guest_probe]),
+              mock.patch.object(scenario, "check_native_save_block", return_value=True),
+              mock.patch.object(scenario, "screenshot_text", return_value=""),
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.check_native_combat(lab, checks)
+        lab.debug.assert_any_call("host", "spawn-horde", "arcade SwarmerPawn 10", timeout=40)
+        states = {item.name: item.state for item in checks.items}
+        self.assertEqual(states["combat: a newly active AI targets the guest"], "PASS")
+        self.assertEqual(states["combat: a newly active AI damages the guest pawn"], "PASS")
+        self.assertEqual(states["combat: damage changes authoritative and guest health"], "PASS")
+        self.assertEqual(states["combat: the nearby proxy candidate has a mesh and animation"], "FAIL")
+        self.assertEqual(states["combat: the guest visibly renders and animates the enemy"], "SKIP")
+        self.assertEqual(checks.verdict(), "FAIL")
+
+    def test_combat_without_an_active_enemy_records_skips_and_screenshots(self):
+        lab, checks = mock.Mock(out=Path("/evidence")), scenario.Checks()
+        lab.debug.return_value = (True, "ok")
+        lab.shot.return_value = True
+        spawn = "research: spawn-horde: requested 10 from SpawnType.Swarmer, returned true"
+        lab.log_text.side_effect = ["", spawn, spawn]
+        remote = {"name": "guest", "role": 3, "connection": "SteamNetConnection", "damageable": True,
+                  "health": 100, "local": False}
+        driven = {"name": "proxy", "role": 2, "health": 100}
+        with (mock.patch.object(scenario, "native_diag", side_effect=[[remote], [driven]]),
+              mock.patch.object(scenario, "native_probe", return_value=""),
+              mock.patch.object(scenario, "check_native_save_block", return_value=True),
+              mock.patch.object(scenario, "screenshot_text", return_value=""),
+              mock.patch.object(scenario.time, "monotonic", side_effect=[0, 0, 76]),
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.check_native_combat(lab, checks)
+        states = {item.name: item.state for item in checks.items}
+        self.assertEqual(states["combat: a new AI is active after the ambient spawn request"], "SKIP")
+        self.assertEqual(states["combat: a newly active AI damages the guest pawn"], "SKIP")
+        self.assertEqual(states["combat: guest screenshot captured"], "PASS")
+        self.assertEqual(states["combat: the guest visibly renders and animates the enemy"], "SKIP")
+        self.assertEqual(checks.verdict(), "INCOMPLETE")
+
+    def test_combat_loading_screenshot_is_not_scored_as_visible_gameplay(self):
+        lab, checks = mock.Mock(out=Path("/evidence")), scenario.Checks()
+        lab.shot.return_value = True
+        with mock.patch.object(scenario, "screenshot_text", side_effect=["Hunt deer\n) next tip", ""]):
+            scenario.capture_native_combat_screenshots(lab, checks)
+        states = {item.name: item.state for item in checks.items}
+        self.assertEqual(states["combat: host screenshot captured"], "PASS")
+        self.assertEqual(states["combat: host visibly shows gameplay"], "FAIL")
+        self.assertEqual(states["combat: guest visibly shows gameplay"], "SKIP")
+        self.assertEqual(checks.verdict(), "FAIL")
+
+    def test_combat_unreadable_screenshot_is_not_scored_as_visible_gameplay(self):
+        lab, checks = mock.Mock(out=Path("/evidence")), scenario.Checks()
+        lab.shot.return_value = True
+        with mock.patch.object(scenario, "screenshot_text", side_effect=RuntimeError("OCR unavailable")):
+            scenario.capture_native_combat_screenshots(lab, checks)
+        states = {item.name: item.state for item in checks.items}
+        self.assertEqual(states["combat: host visibly shows gameplay"], "SKIP")
+        self.assertEqual(states["combat: guest visibly shows gameplay"], "SKIP")
+        self.assertEqual(checks.verdict(), "INCOMPLETE")
+
+    def test_native_presentation_collects_stages_without_requesting_enemies(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        lab.quit_blocked = {}
+        lab.log_text.return_value = ""
+        lab.debug.return_value = (True, "ok")
+        lab.sh.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+        lab.snapshot.return_value = {"pawn": True, "health": 100}
+        lab.wait_for.return_value = {"pawn": True}
+        with (mock.patch.multiple(
+                scenario, distinct_steam_users=mock.Mock(return_value=(True, "")),
+                steam_identity=mock.Mock(return_value="11111111111111111"),
+                wait_log=mock.Mock(return_value="research: LoadMap intercept done"),
+                native_probe=mock.Mock(return_value="probe"), native_client_connections=mock.Mock(return_value=1),
+                native_server_connection=mock.Mock(return_value="connection"), native_proxies=mock.Mock(return_value=1),
+                native_idle_listener=mock.Mock(return_value="driver"), native_world_driver=mock.Mock(return_value=None),
+                lab_wait=mock.Mock(return_value={"pawn": True}),
+                protect_native_guest_after_takeover=mock.Mock(return_value=True),
+                check_native_save_block=mock.Mock(return_value=True), check_native_walk=mock.Mock(),
+                native_revert=mock.Mock(return_value=(True, "ok")), end_native_debug=mock.Mock()),
+              mock.patch.object(scenario, "native_presentation_stage") as stage,
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.SCENARIOS["native-presentation"](lab, checks)
+        self.assertEqual(stage.call_args_list, [
+            mock.call(lab, checks, "solo"), mock.call(lab, checks, "both-solo"),
+            mock.call(lab, checks, "listener"), mock.call(lab, checks, "joined", guest=True),
+            mock.call(lab, checks, "takeover", guest=True),
+        ])
+        commands = [call.args[1] for call in lab.debug.call_args_list]
+        self.assertNotIn("spawn-horde", commands)
+        self.assertNotIn("spawn-single", commands)
+        self.assertEqual(lab.quit_blocked, {})
+
+    def test_native_presentation_records_persistent_loading_and_passive_pool(self):
+        lab, checks = mock.Mock(out=Path("/evidence")), scenario.Checks()
+        lab.shot.return_value = True
+        lab.snapshot.return_value = {"pawn": True, "health": 100, "black": False, "save": {"loading": False}}
+        pooled = self.swarmer("Enemy", role=3).replace("bHidden=false", "bHidden=true")
+        with (mock.patch.object(scenario, "screenshot_text", return_value="next tip"),
+              mock.patch.object(scenario, "native_probe", return_value=pooled) as probe,
+              mock.patch.object(scenario.time, "sleep") as sleep):
+            scenario.native_presentation_stage(lab, checks, "solo")
+        self.assertEqual(lab.shot.call_args_list, [mock.call("host", "native-presentation-solo-1"),
+                                                  mock.call("host", "native-presentation-solo-2")])
+        probe.assert_called_once_with(lab, checks, "host", "presentation solo")
+        sleep.assert_called_once_with(5)
+        states = {item.name: item.state for item in checks.items}
+        self.assertEqual(states["presentation solo 1: host visibly shows gameplay"], "FAIL")
+        self.assertEqual(states["presentation solo 2: host visibly shows gameplay"], "FAIL")
+        self.assertEqual(states["presentation solo: host has a live in-world pawn"], "PASS")
+
+    def test_combat_rejects_spawn_acknowledgement_for_the_wrong_count(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        lab.debug.return_value = (True, "ok")
+        lab.log_text.side_effect = ["", "research: spawn-horde: requested 9 from SpawnType.Swarmer, returned true"]
+        remote = {"name": "guest", "role": 3, "connection": "SteamNetConnection", "damageable": True,
+                  "health": 100, "local": False}
+        driven = {"name": "proxy", "role": 2, "health": 100}
+        with (mock.patch.object(scenario, "native_diag", side_effect=[[remote], [driven]]),
+              mock.patch.object(scenario, "native_probe", return_value=""),
+              mock.patch.object(scenario, "check_native_save_block", return_value=True)):
+            scenario.check_native_combat(lab, checks)
+        states = {item.name: item.state for item in checks.items}
+        self.assertEqual(states["combat: ambient generator accepts the spawn request"], "FAIL")
+        lab.shot.assert_not_called()
+        self.assertEqual(checks.verdict(), "FAIL")
+
+    def test_guest_protection_is_rearmed_only_after_the_original_session_ends(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        prefix = "older log"
+        ended = prefix + "debug: session ended; original damage and saving state restored\n"
+        unsettled = "debug: status active=0 playerHealth=100 currentPawn=false savingBlocked=? settled=false\n"
+        settled = unsettled.replace("settled=false", "settled=true")
+        status = "debug: status active=1 playerHealth=100 owned=0 currentPawn=true savingBlocked=true\n"
+        ready = ended + unsettled + settled
+        lab.log_text.side_effect = [ended, ended, ended + unsettled, ended + unsettled, ready, ready, ready + status]
+        lab.debug.return_value = (True, "saving blocked")
+        with mock.patch.object(scenario.time, "sleep"):
+            self.assertTrue(scenario.protect_native_guest_after_takeover(lab, checks, len(prefix)))
+        self.assertEqual(lab.debug.call_args_list, [mock.call("guest", "status"), mock.call("guest", "status"),
+                                                   mock.call("guest", "begin"), mock.call("guest", "status")])
+        with mock.patch.object(scenario, "lab_wait", return_value=None):
+            lab.debug.reset_mock()
+            self.assertFalse(scenario.protect_native_guest_after_takeover(lab, scenario.Checks(), len(prefix)))
+            lab.debug.assert_not_called()
+        with mock.patch.object(scenario, "lab_wait", side_effect=[True, None]):
+            lab.debug.reset_mock()
+            self.assertFalse(scenario.protect_native_guest_after_takeover(lab, scenario.Checks(), len(prefix)))
+            lab.debug.assert_not_called()
+
+    def test_native_save_block_requires_fresh_current_pawn_and_blocked_saving(self):
+        prefix = "debug: status active=1 playerHealth=100 currentPawn=true savingBlocked=true\n"
+        for suffix, expected in (("debug: status active=1 playerHealth=100 currentPawn=true savingBlocked=true\n", True),
+                                 ("debug: status active=1 playerHealth=100 currentPawn=false savingBlocked=true\n", False),
+                                 ("debug: status active=1 playerHealth=100 currentPawn=true savingBlocked=false\n", False),
+                                 ("", False)):
+            with self.subTest(suffix=suffix):
+                lab = mock.Mock()
+                lab.log_text.side_effect = [prefix, prefix + suffix]
+                lab.debug.return_value = (True, "ok")
+                self.assertEqual(scenario.check_native_save_block(lab, scenario.Checks(), "guest"), expected)
+
+    def test_cleanup_disconnects_only_the_joined_world_driver_and_verifies_both_ends(self):
+        world = ("WORLD World /Game/Maps/ORWorld/ORWorld.ORWorld NetDriver={} DemoNetDriver=null "
+                 "NetworkManager=GameNetworkManager /Game/P.Manager")
+        driver = "SteamNetDriver /Engine/Transient.SteamNetDriver_0"
+        connected = (world.format(driver) + "\n"
+                     f"NETDRIVER {driver} ServerConnection=SteamNetConnection /Engine/Conn ClientConnections=0")
+        detached = world.format("null") + "\n" + connected.split("\n")[1]
+        host = world.format(driver) + "\n" + f"NETDRIVER {driver} ServerConnection=null ClientConnections=0"
+        lab, checks = mock.Mock(), scenario.Checks()
+        lab.debug.return_value = (True, "ok")
+        with (mock.patch.object(scenario, "native_probe", side_effect=[connected, detached, host]),
+              mock.patch.object(scenario.time, "sleep") as sleep):
+            self.assertTrue(scenario.disconnect_native_during_cleanup(lab, checks, join_observed=False))
+        lab.debug.assert_called_once_with("guest", "net-disconnect", timeout=40)
+        sleep.assert_called_once_with(30)
+        self.assertEqual(checks.verdict(), "PASS")
+
+        lab.debug.reset_mock()
+        wrong_world = connected.replace("NetDriver=" + driver, "NetDriver=SteamNetDriver /Engine/Other")
+        with mock.patch.object(scenario, "native_probe", return_value=wrong_world):
+            self.assertFalse(scenario.disconnect_native_during_cleanup(lab, scenario.Checks(), join_observed=True))
+        lab.debug.assert_not_called()
+
+    def test_cleanup_does_not_treat_an_unobserved_join_as_disconnected(self):
+        world = ("WORLD World /Game/Maps/ORWorld/ORWorld.ORWorld NetDriver=null DemoNetDriver=null "
+                 "NetworkManager=GameNetworkManager /Game/P.Manager")
+        lab, checks = mock.Mock(), scenario.Checks()
+        with mock.patch.object(scenario, "native_probe", return_value=world):
+            self.assertFalse(scenario.disconnect_native_during_cleanup(lab, checks, join_observed=False))
+        lab.debug.assert_not_called()
+        self.assertEqual(checks.verdict(), "FAIL")
+
+    def test_failed_or_unacknowledged_connect_keeps_unsafe_clones_running(self):
+        for failure in ("error reply", "command timeout", "join timeout"):
+            with self.subTest(failure=failure):
+                lab, checks = mock.Mock(), scenario.Checks()
+                lab.quit_blocked = {}
+                lab.log_text.return_value = ""
+                lab.sh.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+
+                def debug(_name, command, **_kwargs):
+                    if command == "net-connect":
+                        if failure == "error reply":
+                            return False, "no acknowledgement"
+                        if failure == "command timeout":
+                            raise TimeoutError("no acknowledgement")
+                    return True, "ok"
+
+                lab.debug.side_effect = debug
+                with (mock.patch.object(scenario, "distinct_steam_users", return_value=(True, "")),
+                      mock.patch.object(scenario, "steam_identity", return_value="11111111111111111"),
+                      mock.patch.object(scenario, "wait_log", return_value=None),
+                      mock.patch.object(scenario, "disconnect_native_during_cleanup", return_value=False) as cleanup,
+                      mock.patch.object(scenario, "end_native_debug") as end_debug):
+                    if failure == "command timeout":
+                        with self.assertRaisesRegex(TimeoutError, "no acknowledgement"):
+                            scenario.scenario_native_join(lab, checks)
+                    else:
+                        scenario.scenario_native_join(lab, checks)
+                cleanup.assert_called_once_with(lab, checks, join_observed=False)
+                end_debug.assert_not_called()
+                self.assertEqual(set(lab.quit_blocked), {"host", "guest"})
+
+    def test_failed_or_unreadable_cleanup_retains_both_running_clones(self):
+        for cleanup in (False, RuntimeError("probe failed")):
+            with self.subTest(cleanup=cleanup):
+                lab, checks = mock.Mock(), scenario.Checks()
+                lab.quit_blocked = {}
+                lab.log_text.return_value = ""
+                lab.debug.return_value = (True, "ok")
+                lab.sh.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+                with (mock.patch.object(scenario, "distinct_steam_users", return_value=(True, "")),
+                      mock.patch.object(scenario, "steam_identity", return_value="11111111111111111"),
+                      mock.patch.object(scenario, "wait_log", return_value="joined"),
+                      mock.patch.object(scenario, "native_probe", return_value="probe"),
+                      mock.patch.object(scenario, "native_client_connections", return_value=1),
+                      mock.patch.object(scenario, "native_server_connection", return_value="connection"),
+                      mock.patch.object(scenario, "native_proxies", return_value=1),
+                      mock.patch.object(scenario, "lab_wait", return_value={"pawn": True}),
+                      mock.patch.object(scenario, "protect_native_guest_after_takeover", return_value=False),
+                      mock.patch.object(scenario, "native_revert", return_value=(True, "ok")),
+                      mock.patch.object(scenario, "disconnect_native_during_cleanup",
+                                        side_effect=cleanup if isinstance(cleanup, Exception) else None,
+                                        return_value=cleanup),
+                      mock.patch.object(scenario, "end_native_debug") as end_debug,
+                      mock.patch.object(scenario.time, "sleep")):
+                    if isinstance(cleanup, Exception):
+                        with self.assertRaisesRegex(RuntimeError, "probe failed"):
+                            scenario.scenario_native_join(lab, checks)
+                    else:
+                        scenario.scenario_native_join(lab, checks)
+                self.assertEqual(set(lab.quit_blocked), {"host", "guest"})
+                end_debug.assert_not_called()
+
+    def test_native_join_stops_when_the_rearmed_guest_is_not_save_blocked(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        lab.quit_blocked = {}
+        lab.log_text.return_value = ""
+        lab.debug.return_value = (True, "ok")
+        lab.sh.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+        save_check = mock.Mock(side_effect=[True, False])
+        walk = mock.Mock()
+        with (mock.patch.multiple(
+                scenario, distinct_steam_users=mock.Mock(return_value=(True, "")),
+                steam_identity=mock.Mock(return_value="11111111111111111"),
+                wait_log=mock.Mock(return_value="joined"), native_probe=mock.Mock(return_value="probe"),
+                native_client_connections=mock.Mock(return_value=1),
+                native_server_connection=mock.Mock(return_value="connection"), native_proxies=mock.Mock(return_value=1),
+                lab_wait=mock.Mock(return_value={"pawn": True}),
+                protect_native_guest_after_takeover=mock.Mock(return_value=True), check_native_save_block=save_check,
+                check_native_walk=walk, native_revert=mock.Mock(return_value=(True, "ok")),
+                disconnect_native_during_cleanup=mock.Mock(return_value=True), end_native_debug=mock.Mock()),
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.scenario_native_join(lab, checks)
+        self.assertEqual([call.args[2] for call in save_check.call_args_list], ["host", "guest"])
+        walk.assert_not_called()
+        self.assertEqual(lab.quit_blocked, {})
+
+    def test_stop_all_does_not_quit_or_stop_an_unsafe_native_session(self):
+        lab = scenario.Lab.__new__(scenario.Lab)
+        lab.instances = ["host", "guest"]
+        lab.quit_blocked = {"host": "disconnect unverified", "guest": "disconnect unverified"}
+        lab.quit_via_menu, lab.sh = mock.Mock(), mock.Mock()
+        checks = scenario.Checks()
+        self.assertEqual(lab.stop_all(checks), {"host": False, "guest": False})
+        lab.quit_via_menu.assert_not_called()
+        lab.sh.assert_not_called()
+        self.assertEqual(checks.verdict(), "FAIL")
 
 
 class NativeListenerTests(unittest.TestCase):
@@ -584,6 +1024,27 @@ class SaveTreeTests(unittest.TestCase):
         lab.observe_saves = mock.Mock(return_value=["slot.sav"])
         self.assertFalse(lab.check_saves(scenario.Checks(), "guest", "save check"))
         self.assertIn("guest", lab.guarded)
+
+    def test_native_save_check_can_retain_original_baseline(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with mock.patch.object(scenario, "LAB", root):
+                lab = scenario.Lab(root / "archive", root / "mod.asi")
+                saves = lab.saves("guest")
+                saves.mkdir(parents=True)
+                (saves / "slot.sav").write_bytes(b"original")
+                (saves / "profile.sav").write_bytes(b"old")
+                lab.guard_saves("guest", allow=scenario.NATIVE_PROFILE)
+                baseline = dict(lab.guarded["guest"])
+                (saves / "profile.sav").write_bytes(b"new")
+                self.assertTrue(lab.check_saves(scenario.Checks(), "guest", "during session",
+                                                allow=scenario.NATIVE_PROFILE, retain=True))
+                self.assertEqual(lab.guarded["guest"], baseline)
+                self.assertEqual(lab.guarded_allow["guest"], scenario.NATIVE_PROFILE)
+                (saves / "slot.sav").write_bytes(b"changed")
+                self.assertFalse(lab.check_saves(scenario.Checks(), "guest", "after mutation",
+                                                 allow=scenario.NATIVE_PROFILE, retain=True))
+                lab.commands.close()
 
 
 class LabPreflightTests(unittest.TestCase):
@@ -1140,7 +1601,8 @@ cmd_enter guest "$ENTER_TIMEOUT"
 
 class LabCleanupTests(unittest.TestCase):
     def run_scenario(self, guest_stopped, guest_verified=None, crashed_instance=None, exit_code=None,
-                     crash_thread="wine64-preload", fault_instance=None, missing_log_instance=None):
+                     crash_thread="wine64-preload", fault_instance=None, missing_log_instance=None,
+                     changes_on_exit=()):
         if guest_verified is None:
             guest_verified = guest_stopped
         with tempfile.TemporaryDirectory() as temp:
@@ -1156,7 +1618,12 @@ class LabCleanupTests(unittest.TestCase):
                 lab.instances = ["host", "guest"]
                 lab.saves("guest").mkdir(parents=True)
                 (lab.saves("guest") / "slot.sav").write_bytes(b"guest")
-                lab.guard_saves("guest")
+                if changes_on_exit:
+                    (lab.saves("guest") / "profile.sav").write_bytes(b"old")
+                    lab.guard_saves("guest", allow=scenario.NATIVE_PROFILE)
+                    lab.check_saves(checks, "guest", "during session", allow=scenario.NATIVE_PROFILE, retain=True)
+                else:
+                    lab.guard_saves("guest")
                 for name in lab.instances:
                     if name != missing_log_instance:
                         lab.win64(name).mkdir(parents=True)
@@ -1166,6 +1633,9 @@ class LabCleanupTests(unittest.TestCase):
                 checks.check("scenario behavior", True)
 
             def fake_quit(lab, name):
+                if name == "guest" and guest_verified:
+                    for filename in changes_on_exit:
+                        (lab.saves("guest") / filename).write_bytes(b"changed during exit")
                 return (True, "menu exit") if name == "host" or guest_verified else (False, "exit unverified")
 
             def fake_sh(lab, *args, **kwargs):
@@ -1225,6 +1695,14 @@ class LabCleanupTests(unittest.TestCase):
         self.assertNotIn(("destroy", "guest"), calls)
         self.assertNotIn(("destroy", "host"), calls)
         self.assertTrue(baselines["base"])
+
+    def test_native_baseline_is_checked_after_exit_with_only_profile_changes_allowed(self):
+        for changes, expected in ((("profile.sav",), "PASS"), (("profile.sav", "slot.sav"), "FAIL")):
+            with self.subTest(changes=changes):
+                _, result, baselines, _ = self.run_scenario(True, changes_on_exit=changes)
+                states = {item["name"]: item["state"] for item in result["checks"]}
+                self.assertEqual(states["guest's own saves unchanged after exit"], expected)
+                self.assertIn("guest", baselines["guarded"])
 
     def test_reported_crash_fails_and_preserves_even_a_stopped_clone(self):
         code, result, _, calls = self.run_scenario(True, crashed_instance="host")

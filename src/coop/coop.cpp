@@ -2273,14 +2273,23 @@ bool DebugBegin(double now) {
     return true;
 }
 
-void DebugStatus() {
+void DebugStatus(double now) {
     float health = 0;
     if (IsLive(g_pawn) && !GetProp(g_pawn, "Health", health)) {
         DebugError("The player's native health could not be inspected");
         return;
     }
-    Log("debug: status active=%d playerHealth=%.3f owned=%llu mission='%s' missionFlags=0x%03x", g_debug.pawn != nullptr,
-        health, static_cast<unsigned long long>(g_debug.enemies.size()), g_mission.code.c_str(), g_mission.flags);
+    std::string savingBlocked = "?";
+    if (IsLive(g_debug.gameMode)) {
+        Call blocked(g_debug.gameMode, "IsSavingBlockedByBlueprint");
+        if (blocked.has("ReturnValue") && blocked.invoke())
+            savingBlocked = blocked.get<bool>("ReturnValue") ? "true" : "false";
+    }
+    Log("debug: status active=%d playerHealth=%.3f owned=%llu mission='%s' missionFlags=0x%03x "
+        "currentPawn=%s savingBlocked=%s settled=%s", g_debug.pawn != nullptr, health,
+        static_cast<unsigned long long>(g_debug.enemies.size()), g_mission.code.c_str(), g_mission.flags,
+        g_debug.pawn && g_debug.pawn == g_pawn ? "true" : "false", savingBlocked.c_str(),
+        IsLive(g_pawn) && now >= g_localSettledAt ? "true" : "false");
     auto origin = IsLive(g_pawn) ? WorldOrigin(g_pawn) : FVector{};
     for (const auto& enemy : g_debug.enemies) {
         auto pawn = enemy.pawn.get(), controller = enemy.controller.get();
@@ -2348,7 +2357,7 @@ bool DebugSpawn(size_t count, double now) {
         if (!IsLive(controller)) return DebugError("Test pawn has no AI controller; send cleanup before retrying");
     }
     g_debug.reportAt = now + 3;
-    DebugStatus();
+    DebugStatus(now);
     return true;
 }
 
@@ -2556,7 +2565,7 @@ void UpdateDebugTools(double now) {
     }
     if (g_debug.reportAt && now >= g_debug.reportAt) {
         g_debug.reportAt = 0;
-        DebugStatus();
+        DebugStatus(now);
     }
     auto path = g_basePath + L"-debug.ini";
     uint32_t request = GetPrivateProfileIntW(L"Debug", L"Request", 0, path.c_str());
@@ -2571,7 +2580,7 @@ void UpdateDebugTools(double now) {
     else if (command == DebugCommand::inspect) {
         if (IsLive(g_pawn)) success = DiscoverDebug(g_pawn);
         else success = DebugError("Debug inspection requires a gameplay pawn");
-    } else if (command == DebugCommand::status) DebugStatus();
+    } else if (command == DebugCommand::status) DebugStatus(now);
     else if (command == DebugCommand::continueTitle) {
         success = ui::ContinueTitle();
         if (!success) DebugError("continue-title requires a visible title splash or a title menu with Continue first");
@@ -8007,6 +8016,8 @@ void HookedProcessEvent(UObject* obj, UObject* fn, void* parms) {
         research::TraceEvent(obj, fn, parms);
     if (g_ready && research::MissionWatching() && GetCurrentThreadId() == g_gameThread && !g_inTick)
         research::MissionWatchEvent(obj, fn, parms);
+    if (g_ready && g_cfg.debugTools && !g_inTick)
+        research::NetPossessDamage(obj, fn, parms);
     if (g_ready && research::AnimMirroring() && GetCurrentThreadId() == g_gameThread && !g_inTick &&
         research::AnimMirrorEvent(obj, fn, parms))
         return;
