@@ -601,8 +601,8 @@ joining player's game does not run the mission, are requested from
 `BendStreamingManager`, and the replica is rebuilt once they have loaded. An
 asset counts as loaded only once the engine has serialized and post-loaded it
 (neither `RF_NeedLoad` nor `RF_NeedPostLoad` is set): an async-loading mesh is
-findable earlier, before `PostLoad` creates its render resources, and the GPU
-skin cache faults on its missing vertex buffer. Replica meshes, materials,
+findable earlier, before `PostLoad` creates its render resources. The suspected
+GPU skin-cache fault involves a missing vertex buffer. Replica meshes, materials,
 stand-ins, gear and vehicle classes all wait for that. The host also
 sends each companion mesh's slot materials (`DMMT`): the asset behind every
 runtime instance, plus its scalar overrides. The joining player loads those

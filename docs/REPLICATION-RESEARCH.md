@@ -8108,5 +8108,52 @@ separate-PC behavior.
   with every component record `asset-loaded=yes`: a released rather than
   uninitialized buffer, or test with `r.SkinCaching 0` on the guest.
 - **Archive:** `~/TheysGone-lab/archive/catchup-20261204T182659/`; both
-  clones are retained in place under `~/TheysGone-lab/host` and `guest`, and
-  the final preflight was IDLE.
+  clones were retained in place after the run, then moved intact to
+  `~/TheysGone-lab/archive/catchup-20261204T182659-clones/` before the next
+  scenario reused their names.
+
+### PostLoad guard midjoin and catch-up follow-up (2026-12-04, one PC, two games, LAN)
+
+- **Build and hypothesis:** commit `a3ca447`, ASI SHA-256
+  `014431b5440e9dabd5a26100fce25b7002f1cb78b4038df178912fa51685b0f0`.
+  With `Research.CompanionResourceTrace=1`, title mid-join and story
+  catch-up should show whether the candidate `RF_NeedLoad`/
+  `RF_NeedPostLoad` window occurs in normal asset streaming, and whether it
+  coincides with the guest fault.
+- **Runner recovery:** the first `midjoin` attempt,
+  `midjoin-20261204T184201`, failed before starting either game because the
+  prior catch-up's retained clones still occupied the live `host`/`guest`
+  paths. No game launched. After confirming the lab was idle, those clones
+  were moved intact into the preceding run's `-clones` archive; the failed
+  run's archive contains its result and command log.
+- **Runs:** `midjoin-20261204T184249`, gameplay **PASS**, shutdown KNOWN;
+  `catchup-20261204T185257`, gameplay **PASS**, shutdown UNVERIFIED. The
+  mid-join guest loaded the host's save during PBC2 and stayed connected
+  through the host's PBC2-to-PBC3 transition. Catch-up joined the host's
+  save, followed an open-job save update and stayed connected through the
+  same mission transition. `make test build`, the Python 3.12 lab tests and
+  `git diff --check` passed before these runs; CI and Release passed for
+  `a3ca447`.
+- **Observed:** mid-join captured 25 companion trace records, 9 component
+  assignments; catch-up captured 32 records, 13 component assignments.
+  Every component had `asset-loaded=yes`; neither run logged `stage=loading`
+  or a guest `fault: exception`. In both runs the head asset was requested,
+  then assigned to a head-only replica while the other three parts were
+  unavailable; the complete replica appeared about three seconds later.
+  This reproduces the partial-replica timing, but not a head mesh still in
+  `NeedLoad`/`NeedPostLoad`. It supports neither a GPU-readiness conclusion
+  nor the claim that the guard prevents the fault.
+- **Shutdown and saves:** mid-join recorded the known host SIGSEGV on
+  `IPC:CSteamEngin`; the guest's clean shutdown was unverified. Catch-up
+  had no OS crash records but clean exits were unverified because no exit
+  supervisor was used. Save-safety checks passed. Both runs' clones were
+  retained intact after idle preflight.
+- **Next:** stop repeating these scenarios without a new hypothesis. Map
+  per-LOD vertex-buffer creation/release beneath the skin-cache call and
+  establish the guest's runtime `r.SkinCaching` value. If the original
+  fault recurs while each assigned asset is fully loaded, use
+  `r.SkinCaching 0` only as a diagnostic control. Do not treat these passing
+  one-PC runs as proof of the guard or of two-PC behavior.
+- **Archives:** `~/TheysGone-lab/archive/midjoin-20261204T184249/` and
+  `~/TheysGone-lab/archive/catchup-20261204T185257/`; retained clones are
+  under the matching `-clones/` directories.

@@ -108,16 +108,21 @@ resource view on a skin vertex buffer whose RHI resource does not exist, and
 shows an async-loading mesh is findable before `PostLoad` creates those
 resources. In the original fault run the head-only replica was built while
 its loads were in flight. Replicas, materials, stand-ins, gear and vehicle
-classes now wait until `RF_NeedLoad`/`RF_NeedPostLoad` clear; one guarded
-catch-up passed, but the mid-load window did not occur, so the fix is not
-yet demonstrated. Next, keep the trace on for catch-up and mid-join runs and
-look for a `stage=loading` record without a fault; if the fault recurs with
-`asset-loaded=yes`, test `r.SkinCaching 0` on the guest
+classes now wait until `RF_NeedLoad`/`RF_NeedPostLoad` clear. Follow-up
+mid-join and catch-up runs both passed without `stage=loading` or a guest
+fault; both still built a head-only replica while the other mesh parts were
+missing, then rebuilt it after they loaded. These runs show that the head
+itself was fully post-loaded, not that its GPU buffer was ready, and do not
+demonstrate the guard prevents the fault. Next, map the per-LOD vertex-buffer
+initialization/release and establish whether `r.SkinCaching` is enabled on
+the guest. If the fault recurs with `asset-loaded=yes`, test `r.SkinCaching 0`
+as a diagnostic
 ([fault](REPLICATION-RESEARCH.md#guest-fault-after-story-catch-up-2026-12-01-one-pc-two-games),
 [complete-mesh control](REPLICATION-RESEARCH.md#complete-companion-mesh-control-2026-12-01-one-pc-two-games),
 [resource trace](REPLICATION-RESEARCH.md#companion-resource-trace-and-catch-up-verification-2026-12-04-one-pc-two-games-lan),
 [active vtable](REPLICATION-RESEARCH.md#companion-active-vtable-and-native-callbacks-2026-12-04-one-pc-two-games-lan),
-[PostLoad guard](REPLICATION-RESEARCH.md#companion-fault-path-and-postload-guard-2026-12-04-one-pc-two-games-lan)).
+[PostLoad guard](REPLICATION-RESEARCH.md#companion-fault-path-and-postload-guard-2026-12-04-one-pc-two-games-lan),
+[follow-up runs](REPLICATION-RESEARCH.md#postload-guard-midjoin-and-catch-up-follow-up-2026-12-04-one-pc-two-games-lan)).
 
 1. **Make lab verdicts meaningful again.** Report the gameplay verdict
    separately from a shutdown result, and mark a shutdown crash that matches
