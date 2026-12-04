@@ -193,8 +193,11 @@ changing normal replica behavior
    post-exit save qualifications apply
    ([evidence](REPLICATION-RESEARCH.md#ambient-generator-loading-attribution-2026-12-04-one-pc-two-games-steam)).
    *Next:* observe the generator's completion state and the guest's loading
-   source before changing generator behavior. Separately distinguish blocked
-   input from an obstructed movement path.
+   source before changing generator behavior. A follow-up trace was started,
+   but connectivity was lost before its result or cleanup was observed; check
+   the scenario and retained clones before another run
+   ([evidence](REPLICATION-RESEARCH.md#interrupted-ambient-completion-trace-2026-12-04-one-pc-two-games-steam)).
+   Separately distinguish blocked input from an obstructed movement path.
    Investigate targeting, damage and appearance only after the setup shows
    an active AI and protection is verified.
    Follow the [port gates](REPLICATION-HANDOFF.md#follow-up-gates-toward-campaign-co-op);

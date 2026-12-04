@@ -64,6 +64,9 @@ investigations are in the [research log](REPLICATION-RESEARCH.md).
   live Steam connection. Its later completion state and the guest's loading
   source were not observed; both games again needed normal window-close
   requests and post-exit hashes matched, with the same shutdown limitations.
+  A follow-up trace started, but its result and cleanup were not observed
+  after connectivity was lost. Inspect the scenario and any retained clones,
+  and verify post-exit save hashes and idle preflight before another run.
   See the research log. Stop repeating the same spawn request; observe
   generator completion and the guest's loading source, and separately test
   an unobstructed input path. Do not suppress the widget without establishing

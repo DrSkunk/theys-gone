@@ -1317,45 +1317,65 @@ def native_diag(lab: Lab, name: str) -> list[dict]:
     return native_diag_pawns(lab.log_text(name)[before:]) if ok else []
 
 
-def start_native_trace(lab: Lab, checks: Checks, label: str) -> bool:
-    (lab.win64("host") / "TheysGone-trace.txt").unlink(missing_ok=True)
-    ok, detail = lab.debug("host", "trace-on")
-    return checks.check(f"host {label} trace starts", ok, detail)
+def start_native_trace(lab: Lab, checks: Checks, label: str, *, name: str = "host") -> bool:
+    (lab.win64(name) / "TheysGone-trace.txt").unlink(missing_ok=True)
+    ok, detail = lab.debug(name, "trace-on")
+    return checks.check(f"{name} {label} trace starts", ok, detail)
 
 
-def finish_native_trace(lab: Lab, checks: Checks, label: str) -> bool:
-    ok, detail = lab.debug("host", "trace-off", timeout=120)
+def finish_native_trace(lab: Lab, checks: Checks, label: str, *, name: str = "host") -> bool:
+    ok, detail = lab.debug(name, "trace-off", timeout=120)
     if not ok:
-        return checks.check(f"host {label} trace recorded", False, detail)
-    path = lab.win64("host") / "TheysGone-trace.txt"
+        return checks.check(f"{name} {label} trace recorded", False, detail)
+    path = lab.win64(name) / "TheysGone-trace.txt"
     try:
         with path.open(encoding="utf-8", errors="replace") as stream:
             header = stream.readline().strip()
     except OSError as error:
-        return checks.check(f"host {label} trace recorded", False, str(error))
+        return checks.check(f"{name} {label} trace recorded", False, str(error))
     count = re.match(r"# [\d.]+ s, (\d+) unique class\.function pairs", header)
     if not count or int(count.group(1)) == 0:
-        return checks.check(f"host {label} trace recorded", False, header or "trace is empty")
-    shutil.copy2(path, lab.out / f"host-trace-native-{label}.txt")
-    return checks.check(f"host {label} trace recorded", True, header)
+        return checks.check(f"{name} {label} trace recorded", False, header or "trace is empty")
+    shutil.copy2(path, lab.out / f"{name}-trace-native-{label}.txt")
+    return checks.check(f"{name} {label} trace recorded", True, header)
 
 
-def check_native_loading_ambient_context(lab: Lab, checks: Checks) -> None:
-    text = lab.log_text("host")
+def check_native_loading_ambient_context(lab: Lab, checks: Checks, *, name: str = "host") -> None:
+    text = lab.log_text(name)
     start = text.rfind("research: ProcessEvent trace started")
     if start < 0:
-        checks.skip("host loading widget generator identified", "join trace start not found")
+        checks.skip(f"{name} loading widget generator identified", "join trace start not found")
         return
     for line in text[start:].splitlines():
         if "loading event UI_LoadingScreenWidget_C.Construct " not in line:
             continue
         match = re.search(r" ambient-tick=\[([^\]]+)\] controller=\[([^\]]+)\] connection=\[([^\]]+)\]; caller:", line)
         if match and all(value not in ("?", "null", "<stale>") for value in match.group(1, 2)):
-            checks.check("host loading widget generator identified", True,
+            checks.check(f"{name} loading widget generator identified", True,
                          f"generator={match[1]}; controller={match[2]}; connection={match[3]}")
             return
-    checks.skip("host loading widget generator identified",
+    checks.skip(f"{name} loading widget generator identified",
                 "no loading widget with a live ambient generator and controller was captured")
+
+
+def check_native_loading_state_samples(lab: Lab, checks: Checks, name: str) -> None:
+    text = lab.log_text(name)
+    start = text.rfind("research: ProcessEvent trace started")
+    pattern = (r"ambient loading state \+(\d+\.\d{3})s generator=\[([^\]]+)\] "
+               r"stateRaw=(-?\d+) startedRaw=(\d+) sample=(?:tick|trace-off)")
+    samples = list(re.finditer(pattern, text[start:])) if start >= 0 else []
+    if samples:
+        first = samples[0]
+        later = [sample for sample in samples[1:]
+                 if sample[2] == first[2] and float(sample[1]) > float(first[1])]
+        if later:
+            last = later[-1]
+            checks.check(f"{name} loading generator state sampled over time", True,
+                         f"{last[2]}; stateRaw={first[3]}->{last[3]}; "
+                         f"startedRaw={first[4]}->{last[4]}; {float(last[1]) - float(first[1]):.1f} s")
+            return
+    checks.skip(f"{name} loading generator state sampled over time",
+                "fewer than two timed samples of the same live generator")
 
 
 def native_positions(lab: Lab) -> tuple[dict | None, dict | None]:
@@ -1433,7 +1453,13 @@ def scenario_native_join(lab: Lab, checks: Checks, *, combat: bool = False, pres
             if not baseline_trace or not start_native_trace(lab, checks, "join"):
                 return
         join_trace = True
+        guest_trace = True
+        guest_trace_started = False
         try:
+            if trace_join:
+                guest_trace_started = start_native_trace(lab, checks, "join", name="guest")
+                if not guest_trace_started:
+                    return
             native_connect_requested = True
             ok, text = lab.debug("guest", "net-connect", timeout=60)
             if not checks.check("guest starts a native connect", ok, text):
@@ -1444,14 +1470,20 @@ def scenario_native_join(lab: Lab, checks: Checks, *, combat: bool = False, pres
             if not checks.check("guest merges the host's level", joined is not None, joined_line):
                 return
             native_join_observed = True
-            time.sleep(10)
+            time.sleep(30 if trace_join else 10)
         finally:
             if trace_join:
-                join_trace = finish_native_trace(lab, checks, "join")
-        if not join_trace:
+                try:
+                    if guest_trace_started:
+                        guest_trace = finish_native_trace(lab, checks, "join", name="guest")
+                finally:
+                    join_trace = finish_native_trace(lab, checks, "join")
+        if not join_trace or not guest_trace:
             return
         if trace_join:
-            check_native_loading_ambient_context(lab, checks)
+            for name in ("host", "guest"):
+                check_native_loading_ambient_context(lab, checks, name=name)
+                check_native_loading_state_samples(lab, checks, name)
         host_probe = native_probe(lab, checks, "host", "after join")
         guest_probe = native_probe(lab, checks, "guest", "after join")
         if host_probe is None or guest_probe is None:

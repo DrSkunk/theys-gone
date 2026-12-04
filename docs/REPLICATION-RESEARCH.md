@@ -30,7 +30,7 @@ Sections are not in chronological order. Index by date:
 | 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up; Horde POI actor and shutdown follow-up; Windows exit-code diagnostics and native teardown; Horde revalidation after Windows exit diagnostics; Supervised broad co-op revalidation |
 | 2026-12-01 | Split gameplay/shutdown verdicts; Startup-hang recovery; Broad co-op regression; Targeted human-NPC replica rebuild regression; Native listener readiness and teardown; Native host listener without streaming-RPC drops; Mid-mission LAN join regression; Guest fault after story catch-up; Companion-suppression control; Complete companion mesh control; Matched native-listener filter controls; Complete companion mesh catch-up rerun; Broad co-op feature check and cleanup timeout; Drop-in/out and own-save rejoin; Story save ownership and mission isolation; Joining during PBC2 |
 | 2026-12-03 | Distinct Steam users in the one-PC lab; Steam lobby co-op between two accounts on one PC; Steam drop-in/out, crash recovery and save transfer pacing |
-| 2026-12-04 | Crash baseline and native Steam join; Guarded native combat attempts; Native presentation stage control; Native host input and focus control; Native loading join trace; Ordered native loading caller trace; Ambient generator loading attribution |
+| 2026-12-04 | Crash baseline and native Steam join; Guarded native combat attempts; Native presentation stage control; Native host input and focus control; Native loading join trace; Ordered native loading caller trace; Ambient generator loading attribution; Interrupted ambient completion trace |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -7690,3 +7690,23 @@ separate-PC behavior.
   zero exits, which does not establish a clean guest shutdown. The stopped
   clones and final evidence were archived intact under the deployment lock;
   lab preflight was idle.
+
+### Interrupted ambient completion trace (2026-12-04, one PC, two games, Steam)
+
+- **Question and method:** follow the loading generator's raw initialization
+  state over time and capture the guest's loading-event callers in the
+  protected `native-loading-trace` scenario. The extended trace is
+  observational and does not change generator behavior.
+- **Build:** `824b055` plus uncommitted follow-up diagnostics, game build
+  19221447, ASI SHA-256
+  `62a0353c8413e8bb1a488d7b930b98547a20ca01a94a8c6ff5885b5f1438a4b6`.
+- **Observed:** the lab was idle before launch and the scenario service became
+  active. Its monitor reported that the host entered its own gameplay and
+  captured two solo screenshots; screenshot visibility remained SKIP. The
+  development machine then lost connectivity before receiving the guest join,
+  trace, verdict or cleanup results. This does not establish whether those
+  steps occurred on the lab PC.
+- **Unknown:** the remote scenario's current state, save hashes, shutdown
+  evidence and retained clones are unverified. After connectivity returns,
+  inspect the scenario service and its archive, then verify both game exits,
+  guarded and base-copy save hashes and lab preflight before another run.

@@ -769,6 +769,28 @@ class NativeJoinProbeTests(unittest.TestCase):
             self.assertFalse(scenario.finish_native_trace(lab, checks, "empty"))
             self.assertFalse((out / "host-trace-native-empty.txt").exists())
 
+    def test_guest_trace_uses_only_the_guests_trace_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            host, guest, out = (root / name for name in ("host", "guest", "out"))
+            for path in (host, guest, out):
+                path.mkdir()
+            (host / "TheysGone-trace.txt").write_text("host trace", encoding="utf-8")
+            guest_trace = guest / "TheysGone-trace.txt"
+            guest_trace.write_text("stale", encoding="utf-8")
+            lab, checks = mock.Mock(out=out), scenario.Checks()
+            lab.win64.side_effect = lambda name: {"host": host, "guest": guest}[name]
+            lab.debug.return_value = (True, "ok")
+            self.assertTrue(scenario.start_native_trace(lab, checks, "join", name="guest"))
+            self.assertFalse(guest_trace.exists())
+            self.assertEqual((host / "TheysGone-trace.txt").read_text(), "host trace")
+            trace = "# 10.1 s, 2 unique class.function pairs (per object)\n2 SomeClass.SomeFunction\n"
+            guest_trace.write_text(trace, encoding="utf-8")
+            self.assertTrue(scenario.finish_native_trace(lab, checks, "join", name="guest"))
+            self.assertEqual((out / "guest-trace-native-join.txt").read_text(), trace)
+            self.assertEqual(lab.debug.call_args_list, [mock.call("guest", "trace-on"),
+                                                        mock.call("guest", "trace-off", timeout=120)])
+
     def test_native_loading_context_requires_a_live_generator_in_the_latest_trace(self):
         lab, checks = mock.Mock(), scenario.Checks()
         event = ("research: trace +1.000s loading event UI_LoadingScreenWidget_C.Construct on widget"
@@ -787,6 +809,25 @@ class NativeJoinProbeTests(unittest.TestCase):
         scenario.check_native_loading_ambient_context(lab, checks)
         self.assertEqual(checks.items[-1].state, "SKIP")
 
+    def test_native_loading_state_samples_require_fresh_timed_matching_generator(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        start = "research: ProcessEvent trace started\n"
+        sample = ("research: ambient loading state +4.500s generator=[Generator one] "
+                  "stateRaw=2 startedRaw=1 sample=tick\n")
+        later = ("research: ambient loading state +9.500s generator=[Generator one] "
+                 "stateRaw=3 startedRaw=1 sample=trace-off\n")
+        lab.log_text.return_value = start + sample + later + start + sample
+        scenario.check_native_loading_state_samples(lab, checks, "guest")
+        self.assertEqual(checks.items[-1].state, "SKIP")
+        lab.log_text.return_value += later.replace("Generator one", "Generator two")
+        scenario.check_native_loading_state_samples(lab, checks, "guest")
+        self.assertEqual(checks.items[-1].state, "SKIP")
+        lab.log_text.return_value += later
+        scenario.check_native_loading_state_samples(lab, checks, "guest")
+        self.assertEqual(checks.items[-1].state, "PASS")
+        self.assertEqual(checks.items[-1].name, "guest loading generator state sampled over time")
+        self.assertIn("stateRaw=2->3", checks.items[-1].detail)
+
     def test_native_loading_trace_stops_on_failed_connect_and_disconnects_safely(self):
         lab, checks = mock.Mock(), scenario.Checks()
         lab.quit_blocked = {}
@@ -802,10 +843,55 @@ class NativeJoinProbeTests(unittest.TestCase):
               mock.patch.object(scenario, "disconnect_native_during_cleanup", return_value=True) as disconnect,
               mock.patch.object(scenario.time, "sleep")):
             scenario.SCENARIOS["native-loading-trace"](lab, checks)
-        self.assertEqual(start.call_args_list, [mock.call(lab, checks, "listener"), mock.call(lab, checks, "join")])
-        self.assertEqual(finish.call_args_list, [mock.call(lab, checks, "listener"), mock.call(lab, checks, "join")])
+        self.assertEqual(start.call_args_list, [mock.call(lab, checks, "listener"), mock.call(lab, checks, "join"),
+                                                mock.call(lab, checks, "join", name="guest")])
+        self.assertEqual(finish.call_args_list, [mock.call(lab, checks, "listener"),
+                                                 mock.call(lab, checks, "join", name="guest"),
+                                                 mock.call(lab, checks, "join")])
         disconnect.assert_called_once_with(lab, checks, join_observed=False)
         self.assertNotIn("net-possess", [call.args[1] for call in lab.debug.call_args_list])
+        self.assertEqual(lab.quit_blocked, {})
+
+    def test_native_loading_trace_restores_host_if_guest_trace_cannot_start(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        lab.quit_blocked = {}
+        lab.log_text.return_value = ""
+        lab.sh.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+        lab.debug.return_value = (True, "ok")
+        with (mock.patch.multiple(
+                scenario, distinct_steam_users=mock.Mock(return_value=(True, "")),
+                steam_identity=mock.Mock(return_value="11111111111111111"),
+                native_presentation_stage=mock.Mock(), end_native_debug=mock.Mock()),
+              mock.patch.object(scenario, "start_native_trace", side_effect=[True, True, False]),
+              mock.patch.object(scenario, "finish_native_trace", return_value=True) as finish,
+              mock.patch.object(scenario, "disconnect_native_during_cleanup") as disconnect,
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.SCENARIOS["native-loading-trace"](lab, checks)
+        self.assertEqual(finish.call_args_list, [mock.call(lab, checks, "listener"), mock.call(lab, checks, "join")])
+        self.assertNotIn("net-connect", [call.args[1] for call in lab.debug.call_args_list])
+        disconnect.assert_not_called()
+        self.assertEqual(lab.quit_blocked, {})
+
+    def test_native_loading_trace_restores_host_if_guest_trace_cannot_stop(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        lab.quit_blocked = {}
+        lab.log_text.return_value = ""
+        lab.sh.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+        lab.debug.return_value = (True, "ok")
+        with (mock.patch.multiple(
+                scenario, distinct_steam_users=mock.Mock(return_value=(True, "")),
+                steam_identity=mock.Mock(return_value="11111111111111111"),
+                native_presentation_stage=mock.Mock(), end_native_debug=mock.Mock()),
+              mock.patch.object(scenario, "wait_log", return_value="research: LoadMap intercept done"),
+              mock.patch.object(scenario, "start_native_trace", return_value=True),
+              mock.patch.object(scenario, "finish_native_trace", side_effect=[True, False, True]) as finish,
+              mock.patch.object(scenario, "disconnect_native_during_cleanup", return_value=True) as disconnect,
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.SCENARIOS["native-loading-trace"](lab, checks)
+        self.assertEqual(finish.call_args_list, [mock.call(lab, checks, "listener"),
+                                                 mock.call(lab, checks, "join", name="guest"),
+                                                 mock.call(lab, checks, "join")])
+        disconnect.assert_called_once_with(lab, checks, join_observed=True)
         self.assertEqual(lab.quit_blocked, {})
 
     def test_native_loading_trace_checks_joined_input_without_takeover(self):

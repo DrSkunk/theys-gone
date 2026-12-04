@@ -2520,12 +2520,51 @@ using AmbientTickFn = void (*)(UObject*, float);
 AmbientTickFn g_ambientTickOriginal = nullptr;
 void** g_ambientTickVtable = nullptr;
 thread_local UObject* g_activeAmbientTick = nullptr;
+UObject* g_loadingAmbient = nullptr;
+int32_t g_ambientLastState = 0;
+uint8_t g_ambientLastStarted = 0;
+double g_ambientLastSample = 0;
+bool g_ambientHasSample = false;
+bool g_ambientReadFailure = false;
+
+void TraceAmbientState(UObject* generator, bool finalSample) {
+    if (!generator) return;
+    if (!IsLive(generator)) {
+        if (finalSample) Log("research: ambient loading state unavailable: generator is no longer live");
+        return;
+    }
+    auto base = reinterpret_cast<const uint8_t*>(generator);
+    auto state = base + 0xb38;
+    auto started = base + 0xe3d;
+    if (!ReadableMemory(state, sizeof(int32_t)) || !ReadableMemory(started, sizeof(uint8_t))) {
+        if (!g_ambientReadFailure) Log("research: ambient loading state unavailable: unreadable generator fields");
+        g_ambientReadFailure = true;
+        return;
+    }
+    g_ambientReadFailure = false;
+    int32_t stateRaw = 0;
+    uint8_t startedRaw = 0;
+    std::memcpy(&stateRaw, state, sizeof stateRaw);
+    std::memcpy(&startedRaw, started, sizeof startedRaw);
+    double now = Seconds();
+    if (!finalSample && g_ambientHasSample && stateRaw == g_ambientLastState &&
+        startedRaw == g_ambientLastStarted && now - g_ambientLastSample < 5)
+        return;
+    Log("research: ambient loading state +%.3fs generator=[%s] stateRaw=%d startedRaw=%u sample=%s",
+        now - g_traceStart, FullName(generator).c_str(), stateRaw, static_cast<unsigned>(startedRaw),
+        finalSample ? "trace-off" : "tick");
+    g_ambientLastState = stateRaw;
+    g_ambientLastStarted = startedRaw;
+    g_ambientLastSample = now;
+    g_ambientHasSample = true;
+}
 
 void HookedAmbientTick(UObject* generator, float delta) {
     auto previous = g_activeAmbientTick;
     g_activeAmbientTick = generator;
     g_ambientTickOriginal(generator, delta);
     g_activeAmbientTick = previous;
+    if (g_tracing && generator == g_loadingAmbient) TraceAmbientState(generator, false);
 }
 
 bool InstallAmbientTrace() {
@@ -2590,6 +2629,9 @@ void TraceStart() {
     g_trace.clear();
     g_traceFunctions.clear();
     g_loadingTraceCount = 0;
+    g_loadingAmbient = nullptr;
+    g_ambientHasSample = false;
+    g_ambientReadFailure = false;
     g_traceStart = Seconds();
     g_tracing = true;
     InstallAmbientTrace();
@@ -2642,6 +2684,8 @@ void TraceLoadingEvent(UObject* obj, UObject* fn, void* parms, detail::LoadingTr
     if (g_activeAmbientTick) {
         std::string generator = Describe(g_activeAmbientTick), controller = "?", connection = "?";
         if (IsLive(g_activeAmbientTick)) {
+            if (kind == detail::LoadingTraceKind::construct && !g_loadingAmbient)
+                g_loadingAmbient = g_activeAmbientTick;
             auto field = reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(g_activeAmbientTick) + 0xcf0);
             if (ReadableMemory(field, sizeof *field)) {
                 auto pc = *field;
@@ -2700,6 +2744,7 @@ bool TraceStop(const std::wstring& path, std::string& summary) {
         summary = "no trace is running; send trace-on first";
         return false;
     }
+    TraceAmbientState(g_loadingAmbient, true);
     g_tracing = false;
     bool ambientRestored = RemoveAmbientTrace();
     FILE* file = _wfopen(path.c_str(), L"w");
