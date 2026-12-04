@@ -30,7 +30,7 @@ Sections are not in chronological order. Index by date:
 | 2026-11-30 | Failed resync; Recovery probe with missing OCR data; Save handles opened before joining; Failed hot-join recovery with OCR; Read-sharing locks on original saves; Failed and successful hot-join recovery with save locks; Retained load-failure follow-up; Divergent fake-host return failure; Save recovery after retained-game shutdown; Horde revalidation after save recovery; Drop-in/out and broad co-op revalidation; Story scenario startup failure; Horde POI steering follow-up; Horde POI actor and shutdown follow-up; Windows exit-code diagnostics and native teardown; Horde revalidation after Windows exit diagnostics; Supervised broad co-op revalidation |
 | 2026-12-01 | Split gameplay/shutdown verdicts; Startup-hang recovery; Broad co-op regression; Targeted human-NPC replica rebuild regression; Native listener readiness and teardown; Native host listener without streaming-RPC drops; Mid-mission LAN join regression; Guest fault after story catch-up; Companion-suppression control; Complete companion mesh control; Matched native-listener filter controls; Complete companion mesh catch-up rerun; Broad co-op feature check and cleanup timeout; Drop-in/out and own-save rejoin; Story save ownership and mission isolation; Joining during PBC2 |
 | 2026-12-03 | Distinct Steam users in the one-PC lab; Steam lobby co-op between two accounts on one PC; Steam drop-in/out, crash recovery and save transfer pacing |
-| 2026-12-04 | Crash baseline and native Steam join; Guarded native combat attempts; Native presentation stage control; Native host input and focus control; Native loading join trace; Ordered native loading caller trace; Ambient generator loading attribution; Interrupted ambient completion trace |
+| 2026-12-04 | Crash baseline and native Steam join; Guarded native combat attempts; Native presentation stage control; Native host input and focus control; Native loading join trace; Ordered native loading caller trace; Ambient generator loading attribution; Ambient loading completion trace; Native loading pause control; Native loading singleton association |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -7691,7 +7691,7 @@ separate-PC behavior.
   clones and final evidence were archived intact under the deployment lock;
   lab preflight was idle.
 
-### Interrupted ambient completion trace (2026-12-04, one PC, two games, Steam)
+### Ambient loading completion trace (2026-12-04, one PC, two games, Steam)
 
 - **Question and method:** follow the loading generator's raw initialization
   state over time and capture the guest's loading-event callers in the
@@ -7700,13 +7700,159 @@ separate-PC behavior.
 - **Build:** `824b055` plus uncommitted follow-up diagnostics, game build
   19221447, ASI SHA-256
   `62a0353c8413e8bb1a488d7b930b98547a20ca01a94a8c6ff5885b5f1438a4b6`.
-- **Observed:** the lab was idle before launch and the scenario service became
-  active. Its monitor reported that the host entered its own gameplay and
-  captured two solo screenshots; screenshot visibility remained SKIP. The
-  development machine then lost connectivity before receiving the guest join,
-  trace, verdict or cleanup results. This does not establish whether those
-  steps occurred on the lab PC.
-- **Unknown:** the remote scenario's current state, save hashes, shutdown
-  evidence and retained clones are unverified. After connectivity returns,
-  inspect the scenario service and its archive, then verify both game exits,
-  guarded and base-copy save hashes and lab preflight before another run.
+- **Result:** `native-loading-trace-20261204T122853` **FAIL** (gameplay FAIL,
+  shutdown UNVERIFIED). Connectivity was lost during startup; the completed
+  run and its retained clones were inspected after it returned. This is a
+  one-PC test, not evidence of two-PC gameplay.
+- **Observed:** the first host solo screenshot was black; the second, five
+  seconds later, and the listener screenshots showed gameplay. Both games'
+  joined screenshots showed loading tips. The host moved 15.2 m under W at
+  the listener and 0.0 m under S after joining; an obstruction or input focus
+  could also explain the latter. The host's and guest's loading widgets were
+  constructed inside the respective joining controller's ambient generator
+  Tick, with a live Steam connection. On both, the first post-Tick sample and
+  the final trace-off sample read `stateRaw=3` and `startedRaw=1`, separated
+  by 32.9 s on the host and 32.1 s on the guest. Each log contains one Tick
+  sample and one final sample, not continuous state observations; no later
+  Tick sample was logged.
+- **Derived:** in build 19221447, `exe+0x58e375` can set raw state 3 from
+  state 2 when its completion checks succeed. The retry-exhaustion branch at
+  `exe+0x59aeae` can also set state 3. A later state-3 dispatch reaches
+  `exe+0x59aee0`, whose path resets the state to 0 at `exe+0x59b7d8`. The two
+  endpoint samples do not prove which branch set state 3, that the completion
+  callback ran, or that the generator continued ticking between them.
+- **Unknown:** why loading persists and whether either world is paused.
+  Compare the controller-reported pause state before and after the join
+  before changing generator behavior or suppressing loading.
+- **Cleanup and later verification:** both connections closed and guarded
+  saves matched before debug protection was restored. Menu quits and a
+  graceful window-close request did not stop the games; after verifying the
+  isolated windows and loading screens, normal Alt-F4 requests did. All 37
+  host, 48 guest and 26 base-copy baseline files matched after exit. Both
+  Windows supervisors reported zero and no OS crash records were found;
+  clean native shutdown remains unverified. The stopped clones and separate
+  post-exit verification were archived intact under the deployment lock;
+  lab preflight was idle.
+
+### Native loading pause control (2026-12-04, one PC, two games, Steam)
+
+- **Question and method:** is either world reported paused after the native
+  join? The protected `native-loading-trace` compared fresh controller timing
+  probes at the listener and joined stages on both games. No takeover or
+  enemy spawning was attempted.
+- **Build:** `ecb6e02` plus uncommitted lab diagnostics, game build
+  19221447, ASI SHA-256
+  `62a0353c8413e8bb1a488d7b930b98547a20ca01a94a8c6ff5885b5f1438a4b6`.
+- **Result:** `native-loading-trace-20261204T125622` **FAIL** (gameplay FAIL,
+  shutdown UNVERIFIED). Both joined screenshots showed loading tips. The
+  original scenario incorrectly scored the two unpaused readings as FAIL;
+  that assertion is now reversed. The independently failing loading
+  screenshots still make the run FAIL.
+- **Observed:** at the listener and again after joining, each game reported
+  `paused=0`, `global=1.0000` and `camera-tick=0`. The host moved 15.1 m
+  under W before joining and 0.0 m under S afterwards; focus or obstruction
+  remains an alternative explanation. Each joining controller's generator
+  requested loading and had one post-Tick sample and a final sample of
+  `stateRaw=3`, `startedRaw=1`, separated by 32.7 s on the host and 32.2 s
+  on the guest. The pin to the local controller's generator was logged
+  between those samples on both games.
+- **Derived:** a persistent controller-reported pause or global slowdown at
+  the sampled moments does not explain the loading screens. The pin and lack
+  of later Tick samples are correlated, but the displaced pointer was not
+  identified in this trace and the samples do not establish cause. Compare
+  the traced generator directly with the world singleton and the local
+  controller's generator before changing their behavior.
+- **Cleanup and QA:** native connections closed and guarded saves matched
+  before protection was restored. The normal menu quits did not finish;
+  verified isolated windows were on loading screens, not `LOAD FAILED`
+  dialogs, and exited after normal Alt-F4 requests. All 37 host, 48 guest and
+  26 base-copy baseline files matched after exit. The host had the known
+  Steam-thread SIGSEGV; the guest had no OS crash record. Both supervisors
+  reported zero, which does not establish a clean native shutdown. The
+  stopped clones and post-exit evidence were archived under the deployment
+  lock and preflight was idle. This is one-PC evidence, not two-PC gameplay.
+
+### Native loading singleton association (2026-12-04, one PC, two games, Steam)
+
+- **Question and method:** does the generator requesting loading equal the
+  world singleton before the local-generator pin, and what is it afterwards?
+  The protected `native-loading-trace` compared their pointer values during
+  sampled Tick calls and at trace-off. It did not change generator behavior.
+- **Build:** `ecb6e02` plus uncommitted lab and trace diagnostics, game build
+  19221447, ASI SHA-256
+  `6ff62a97e5845053f91406223f5c1c6e30d58ad1246e59b26c08462f9cea2fbc`.
+- **Result:** `native-loading-trace-20261204T131607` **FAIL** (gameplay FAIL,
+  shutdown UNVERIFIED). Manual inspection of both joined screenshot pairs
+  showed loading tips, including the host images that OCR marked SKIP.
+- **Observed:** on each game, the two Tick samples came before the pin and
+  showed the loading generator equal to the world singleton and different
+  from the local controller's generator. The raw state changed from 2 to 3
+  between those samples. At trace-off, 30.8 s later on the host and 30.3 s
+  later on the guest, state remained 3, the world pointer differed from the
+  loading generator, and matched the local generator pointer. The pin was
+  logged in between; this build compared pointer values without separately
+  testing the final targets' liveness. Both games reported `paused=0` and
+  `global=1.0000` before and after joining. The host moved 15.2 m under W
+  before joining and 0.0 m under S afterwards; focus or obstruction remains
+  possible.
+- **Derived:** build 19221447 has two distinct calls to the same virtual
+  Tick slot `+0x460`: the captured loading stack contains the actor-dispatch
+  return `exe+0x262372d`, while a separate `UWorld::Tick` path calls through
+  the world singleton at `exe+0x294eaeb`. The latter path is selected by a
+  branch on an unidentified world byte at `+0x301`; its meaning and whether
+  it ran here are unknown. The pin coincides with the end of observed Tick
+  samples, but does not by itself prove why actor-dispatched ticks stopped
+  or loading persisted. The state-3 writer is also unproven.
+- **Next:** read the loading actor's tick-enabled status and Tick caller
+  stacks in both samples, without changing generator or widget behavior.
+- **Cleanup and QA:** native connections closed and protected saves matched.
+  Menu quits failed; verified isolated windows showed loading screens, not
+  `LOAD FAILED` dialogs, and exited after normal Alt-F4 requests. All 37
+  host, 48 guest and 26 base-copy baseline files matched after exit. The
+  guest had the known Steam-thread SIGSEGV; the host had no OS crash record.
+  Both supervisors reported zero, which does not establish a clean shutdown.
+  The stopped clones and post-exit evidence were archived under the
+  deployment lock and preflight was idle. This is one-PC evidence.
+
+### Native loading actor tick status (2026-12-04, one PC, two games, Steam)
+
+- **Question and method:** after the local-generator pin, is the loading
+  generator's actor tick disabled? The protected `native-loading-trace`
+  sampled `IsActorTickEnabled`, the raw generator state and world/local
+  singleton associations at its Tick hook and at trace-off. It did not alter
+  the generator or pin behavior.
+- **Build:** uncommitted diagnostic build, game build 19221447, ASI SHA-256
+  `26492d12689685685765b8c48c205766a70389e7dcdba642ecb85c040535bec2`.
+- **Result:** `native-loading-trace-20261204T134205` **FAIL** (gameplay FAIL,
+  shutdown UNVERIFIED). Both first joined screenshot pairs visibly showed
+  loading tips. This is one-PC evidence, not two-PC gameplay.
+- **Observed:** on both games, the single sampled Tick occurred at about
+  +4.9 s with `stateRaw=3`, `startedRaw=1`, `world-singleton=same`,
+  `local-generator=other`, and `actor-tick=true`; its stack included
+  `exe+0x262372d`. At trace-off about 30 s later, the fields remained 3 and
+  1, the world pointer differed from the loading generator and matched the
+  local generator, and `actor-tick=true`. No second Tick sample occurred.
+  Both games reported `paused=0`, `global=1.0000`, and a live native Steam
+  connection; the host moved 15.1 m under W before joining and 0.0 m under S
+  afterwards, where focus or obstruction remains possible. The guest saw a
+  Deacon proxy. Neither loading screen advanced.
+- **Derived:** the loading actor's tick-enabled flag remained true; this
+  rules out that flag being disabled at the sampled endpoint, not all
+  scheduler or dispatch causes. The singleton changed back to the local
+  generator while no later hook call for the loading generator was observed.
+  This association is consistent with the world singleton tick path being
+  redirected, but does not prove that path is the only expected dispatcher or
+  that the pin caused the stuck loading. Keep the singleton pin: it also
+  prevents the host world tick from using a departed controller's generator.
+- **Cleanup and QA:** the scenario's own menu cleanup failed and marked
+  shutdown UNVERIFIED. Both verified isolated windows showed loading tips,
+  not `LOAD FAILED`; normal Alt-F4 then stopped both games. All 37 host,
+  48 guest and 26 base-copy files matched their baselines after exit. The
+  host had the known Steam-thread SIGSEGV; the guest had no OS crash record.
+  Both Windows supervisors reported zero, which does not establish clean
+  shutdown. Stopped clones and evidence were archived under the deployment
+  lock and idle preflight was confirmed.
+- **Next:** instrument all ambient-generator Tick targets while keeping the
+  pin enabled. Compare calls to the loading generator and local generator
+  before and after the singleton changes; do not infer a fix from a true
+  actor-tick flag or remove the teardown safety pin.

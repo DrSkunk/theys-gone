@@ -827,6 +827,58 @@ class NativeJoinProbeTests(unittest.TestCase):
         self.assertEqual(checks.items[-1].state, "PASS")
         self.assertEqual(checks.items[-1].name, "guest loading generator state sampled over time")
         self.assertIn("stateRaw=2->3", checks.items[-1].detail)
+        self.assertIn("2 samples (1 tick)", checks.items[-1].detail)
+
+    def test_native_loading_tick_context_requires_matching_fresh_trace_and_restored_hook(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        start = "research: ProcessEvent trace started\n"
+        tick = ("research: ambient loading state +4.500s generator=[Generator one] "
+                "stateRaw=3 startedRaw=1 sample=tick world-singleton=same local-generator=other world-local=other "
+                "actor-tick=true caller: exe+0x262372d\n")
+        final = ("research: ambient loading state +36.500s generator=[Generator one] "
+                 "stateRaw=3 startedRaw=1 sample=trace-off world-singleton=other local-generator=other "
+                 "world-local=same actor-tick=false caller:\n")
+        removed = "research: ambient trace removed\n"
+        for trace in (start + tick + final + removed + start,
+                      start + tick + final.replace("Generator one", "Generator two") + removed,
+                      start + tick + final):
+            with self.subTest(trace=trace):
+                lab.log_text.return_value = trace
+                scenario.check_native_loading_tick_context(lab, checks, "host")
+                self.assertEqual([item.state for item in checks.items[-2:]], ["SKIP", "SKIP"])
+        lab.log_text.return_value = start + tick + final + removed
+        scenario.check_native_loading_tick_context(lab, checks, "host")
+        self.assertEqual([item.state for item in checks.items[-2:]], ["PASS", "PASS"])
+        self.assertIn("world=same->other; local=other->other; world-local=other->same; 1 tick samples",
+                      checks.items[-2].detail)
+        self.assertIn("actor-tick=true->false", checks.items[-1].detail)
+
+        lab.log_text.return_value = (start + tick + final.replace("world-singleton=other", "world-singleton=unavailable")
+                                     .replace("actor-tick=false", "actor-tick=?") + removed)
+        scenario.check_native_loading_tick_context(lab, checks, "host")
+        self.assertEqual([item.state for item in checks.items[-2:]], ["SKIP", "SKIP"])
+
+        lab.log_text.return_value = start + tick + final.replace(" actor-tick=false", "") + removed
+        scenario.check_native_loading_tick_context(lab, checks, "host")
+        self.assertEqual([item.state for item in checks.items[-2:]], ["PASS", "SKIP"])
+
+    def test_native_pause_probe_requires_one_fresh_successful_sample(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        line = "menu time: wheel=0 request=-1 scale=1.0000 global=1.0000 paused=1 camera-tick=0 focus-request=-1\n"
+        lab.log_text.side_effect = [line, line]
+        lab.debug.return_value = (True, "ok")
+        self.assertIsNone(scenario.native_pause_sample(lab, checks, "host", "joined"))
+        self.assertEqual(checks.items[-1].state, "SKIP")
+
+        lab.log_text.side_effect = ["old\n", "old\n" + line]
+        self.assertTrue(scenario.native_pause_sample(lab, checks, "host", "joined"))
+        self.assertEqual(checks.items[-1].state, "PASS")
+        self.assertIn("paused=1", checks.items[-1].detail)
+
+        lab.log_text.side_effect = ["", line]
+        lab.debug.return_value = (False, "probe failed")
+        self.assertIsNone(scenario.native_pause_sample(lab, checks, "host", "joined"))
+        self.assertEqual((checks.items[-1].state, checks.items[-1].detail), ("SKIP", "probe failed"))
 
     def test_native_loading_trace_stops_on_failed_connect_and_disconnects_safely(self):
         lab, checks = mock.Mock(), scenario.Checks()
@@ -909,13 +961,47 @@ class NativeJoinProbeTests(unittest.TestCase):
                 native_presentation_stage=mock.Mock(), end_native_debug=mock.Mock()),
               mock.patch.object(scenario, "start_native_trace", return_value=True),
               mock.patch.object(scenario, "finish_native_trace", return_value=True),
+              mock.patch.object(scenario, "native_pause_sample", side_effect=[False, False, True, False]) as pause,
               mock.patch.object(scenario, "native_presentation_host_input") as host_input,
               mock.patch.object(scenario, "disconnect_native_during_cleanup", return_value=True) as disconnect,
               mock.patch.object(scenario.time, "sleep")):
             scenario.SCENARIOS["native-loading-trace"](lab, checks)
+        self.assertEqual(pause.call_args_list, [mock.call(lab, checks, "host", "listener"),
+                                                mock.call(lab, checks, "guest", "listener"),
+                                                mock.call(lab, checks, "host", "joined"),
+                                                mock.call(lab, checks, "guest", "joined")])
+        states = {item.name: item.state for item in checks.items}
+        self.assertEqual(states["host remains unpaused after native join"], "FAIL")
+        self.assertEqual(states["guest remains unpaused after native join"], "PASS")
         host_input.assert_called_once_with(lab, checks, "joined", key="s")
         disconnect.assert_called_once_with(lab, checks, join_observed=True)
         self.assertNotIn("net-possess", [call.args[1] for call in lab.debug.call_args_list])
+
+    def test_native_loading_pause_comparison_skips_invalid_baselines_or_missing_samples(self):
+        for readings in ([True, None, False, False], [False, False, None, None]):
+            with self.subTest(readings=readings):
+                lab, checks = mock.Mock(), scenario.Checks()
+                lab.quit_blocked = {}
+                lab.log_text.return_value = ""
+                lab.sh.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+                lab.debug.return_value = (True, "ok")
+                with (mock.patch.multiple(
+                        scenario, distinct_steam_users=mock.Mock(return_value=(True, "")),
+                        steam_identity=mock.Mock(return_value="11111111111111111"),
+                        wait_log=mock.Mock(return_value="research: LoadMap intercept done"),
+                        native_probe=mock.Mock(return_value="probe"), native_client_connections=mock.Mock(return_value=1),
+                        native_server_connection=mock.Mock(return_value="connection"),
+                        native_proxies=mock.Mock(return_value=1), native_presentation_stage=mock.Mock(),
+                        native_presentation_host_input=mock.Mock(), end_native_debug=mock.Mock()),
+                      mock.patch.object(scenario, "start_native_trace", return_value=True),
+                      mock.patch.object(scenario, "finish_native_trace", return_value=True),
+                      mock.patch.object(scenario, "native_pause_sample", side_effect=readings),
+                      mock.patch.object(scenario, "disconnect_native_during_cleanup", return_value=True),
+                      mock.patch.object(scenario.time, "sleep")):
+                    scenario.SCENARIOS["native-loading-trace"](lab, checks)
+                states = {item.name: item.state for item in checks.items}
+                self.assertEqual(states["host remains unpaused after native join"], "SKIP")
+                self.assertEqual(states["guest remains unpaused after native join"], "SKIP")
 
     def test_combat_rejects_spawn_acknowledgement_for_the_wrong_count(self):
         lab, checks = mock.Mock(), scenario.Checks()
@@ -2182,6 +2268,58 @@ class LabDeploymentTests(unittest.TestCase):
         for name in ("", "../pair", "pair;false", "pair\nfalse"):
             with self.subTest(name=name), self.assertRaises(argparse.ArgumentTypeError):
                 labctl.scenario_name(name)
+
+
+class LabStatusTests(unittest.TestCase):
+    def test_status_propagates_ssh_failure(self):
+        with mock.patch.object(labctl, "remote", return_value=subprocess.CompletedProcess([], 255)):
+            with self.assertRaises(SystemExit) as error:
+                labctl.cmd_status(SimpleNamespace())
+        self.assertEqual(error.exception.code, 255)
+
+    def run_status(self, *, service_status: int, output_exists: bool, state: str = "active") -> tuple[int, str, str]:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            home, bin_dir = root / "home with spaces", root / "bin"
+            (home / "TheysGone-lab").mkdir(parents=True)
+            bin_dir.mkdir()
+            systemctl = bin_dir / "systemctl"
+            systemctl.write_text('#!/bin/sh\nif [ "$LAB_SERVICE_STATUS" = 0 ]; then printf "%s\\n" "$LAB_STATE"; '
+                                 'else echo "service unavailable" >&2; exit "$LAB_SERVICE_STATUS"; fi\n',
+                                 encoding="utf-8")
+            systemctl.chmod(0o755)
+            if output_exists:
+                (home / "TheysGone-lab" / "scenario-test.out").write_text("PASS sample\n", encoding="utf-8")
+            env = {**os.environ, "HOME": str(home), "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                   "LAB_SERVICE_STATUS": str(service_status), "LAB_STATE": state}
+            result = None
+
+            def local_remote(command, *, check=True):
+                nonlocal result
+                result = subprocess.run(["bash", "-c", command], capture_output=True, check=check, env=env)
+                return result
+
+            with mock.patch.object(labctl, "remote", local_remote):
+                with self.assertRaises(SystemExit) as error:
+                    labctl.cmd_status(SimpleNamespace())
+            return error.exception.code, result.stdout.decode(), result.stderr.decode()
+
+    def test_status_reports_state_and_output(self):
+        for state in ("active", "inactive"):
+            with self.subTest(state=state):
+                code, stdout, stderr = self.run_status(service_status=0, output_exists=True, state=state)
+                self.assertEqual((code, stdout, stderr), (0, f"{state}\nPASS sample\n", ""))
+
+    def test_status_fails_when_state_or_output_is_unavailable(self):
+        code, _, stderr = self.run_status(service_status=2, output_exists=True)
+        self.assertEqual(code, 2)
+        self.assertIn("service unavailable", stderr)
+        code, _, stderr = self.run_status(service_status=0, output_exists=False)
+        self.assertNotEqual(code, 0)
+        self.assertIn("no scenario output found", stderr)
+        code, _, stderr = self.run_status(service_status=0, output_exists=True, state="")
+        self.assertNotEqual(code, 0)
+        self.assertIn("cannot determine scenario state", stderr)
 
 
 class LabWaitTests(unittest.TestCase):

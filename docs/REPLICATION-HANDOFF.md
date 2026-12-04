@@ -64,12 +64,29 @@ investigations are in the [research log](REPLICATION-RESEARCH.md).
   live Steam connection. Its later completion state and the guest's loading
   source were not observed; both games again needed normal window-close
   requests and post-exit hashes matched, with the same shutdown limitations.
-  A follow-up trace started, but its result and cleanup were not observed
-  after connectivity was lost. Inspect the scenario and any retained clones,
-  and verify post-exit save hashes and idle preflight before another run.
-  See the research log. Stop repeating the same spawn request; observe
-  generator completion and the guest's loading source, and separately test
-  an unobstructed input path. Do not suppress the widget without establishing
+  A recovered follow-up found the same generator/controller association on
+  the guest and raw state 3 at first post-Tick and final samples on both
+  games. Each had only one Tick sample; state 3 has multiple possible
+  writers, so neither continuous ticking nor completion is established.
+  Both games exited after normal Alt-F4 requests; post-exit save hashes
+  matched and the stopped clones were archived. The supervisors reported zero
+  and no OS crash was recorded, but clean native shutdown remains unverified.
+  The pause control then measured `paused=0` and `global=1.0000` on both
+  games before and after joining despite the loading screens. On each, the
+  loading generator matched the world singleton during its two observed
+  ticks; after the pin, the world pointer matched the local generator. The
+  loading stack used actor dispatch, distinct from a separate `UWorld::Tick`
+  singleton call path, so the pin's causal role is unproven. After normal
+  Alt-F4 requests all post-exit save hashes matched; the guest had the known
+  Steam-thread SIGSEGV, while the host had no OS crash record. Both clean
+  shutdowns remain unverified. See the research log.
+  The next run found `IsActorTickEnabled=true` at both samples about 30 s
+  apart, but still only one Tick callback; after the pin, the world pointer
+  matched the local generator. This is consistent with redirected singleton
+  dispatch, not proof of cause. Keep the pin because it protects teardown.
+  Stop repeating the same spawn request; trace calls to both the loading and
+  local generators while leaving the pin enabled, and separately test an
+  unobstructed input path. Do not suppress the widget without establishing
   why loading persists. The observed
   teardown needed four fixes in `research.cpp`:
   - `net-disconnect` keeps the guest's world for the `?closed` travel and

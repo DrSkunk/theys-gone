@@ -2550,9 +2550,37 @@ void TraceAmbientState(UObject* generator, bool finalSample) {
     if (!finalSample && g_ambientHasSample && stateRaw == g_ambientLastState &&
         startedRaw == g_ambientLastStarted && now - g_ambientLastSample < 5)
         return;
-    Log("research: ambient loading state +%.3fs generator=[%s] stateRaw=%d startedRaw=%u sample=%s",
+    auto read = [](UObject** slot, UObject*& value) {
+        if (!slot || !ReadableMemory(slot, sizeof *slot)) return false;
+        value = *slot;
+        return true;
+    };
+    auto compare = [](bool readable, UObject* left, UObject* right) -> const char* {
+        if (!readable) return "unavailable";
+        if (!left || !right) return "null";
+        if (!IsLive(left) || !IsLive(right)) return "unavailable";
+        return left == right ? "same" : "other";
+    };
+    auto worldSlot = CheckedCode(kControllerSingletonWriterRva, kControllerSingletonWriter,
+                                 sizeof kControllerSingletonWriter)
+                         ? reinterpret_cast<UObject**>(g.imageBase + kControllerSingletonRva) : nullptr;
+    auto pc = LocalController();
+    auto bendController = FindClass("BendPlayerController");
+    auto localSlot = IsLive(pc) && bendController && IsA(pc, bendController)
+                         ? reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(pc) + kControllerSingletonOffset)
+                         : nullptr;
+    UObject* world = nullptr;
+    UObject* local = nullptr;
+    bool worldReadable = read(worldSlot, world);
+    bool localReadable = read(localSlot, local);
+    auto actorTick = CallBool(generator, "IsActorTickEnabled");
+    auto caller = finalSample ? std::string() : ExeStack();
+    Log("research: ambient loading state +%.3fs generator=[%s] stateRaw=%d startedRaw=%u sample=%s "
+        "world-singleton=%s local-generator=%s world-local=%s actor-tick=%s caller:%s",
         now - g_traceStart, FullName(generator).c_str(), stateRaw, static_cast<unsigned>(startedRaw),
-        finalSample ? "trace-off" : "tick");
+        finalSample ? "trace-off" : "tick", compare(worldReadable, world, generator),
+        compare(localReadable, local, generator), compare(worldReadable && localReadable, world, local),
+        actorTick.c_str(), caller.c_str());
     g_ambientLastState = stateRaw;
     g_ambientLastStarted = startedRaw;
     g_ambientLastSample = now;

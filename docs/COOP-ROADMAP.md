@@ -192,11 +192,24 @@ changing normal replica behavior
    loading or identify the guest's loading source; the same shutdown and
    post-exit save qualifications apply
    ([evidence](REPLICATION-RESEARCH.md#ambient-generator-loading-attribution-2026-12-04-one-pc-two-games-steam)).
-   *Next:* observe the generator's completion state and the guest's loading
-   source before changing generator behavior. A follow-up trace was started,
-   but connectivity was lost before its result or cleanup was observed; check
-   the scenario and retained clones before another run
-   ([evidence](REPLICATION-RESEARCH.md#interrupted-ambient-completion-trace-2026-12-04-one-pc-two-games-steam)).
+   A recovered follow-up attributed the guest's loading request to its
+   joining controller's generator too. Both generators had raw state 3 at
+   the first post-Tick and final samples, but those endpoints do not prove
+   continuous ticking or which state-3 path ran
+   ([evidence](REPLICATION-RESEARCH.md#ambient-loading-completion-trace-2026-12-04-one-pc-two-games-steam)).
+   The next control found `paused=0` and `global=1.0000` on both games before
+   and after joining. Both still showed loading screens. The generator pin
+   was logged between the single post-Tick and final samples
+   ([evidence](REPLICATION-RESEARCH.md#native-loading-pause-control-2026-12-04-one-pc-two-games-steam)).
+   The next trace found the loading generator's actor-tick flag still true
+   about 30 s after joining, but no second Tick callback. The world pointer
+   then matched the local generator. This is consistent with redirected
+   singleton dispatch, not proof of cause; the pin remains necessary for safe
+   teardown
+   ([evidence](REPLICATION-RESEARCH.md#native-loading-actor-tick-status-2026-12-04-one-pc-two-games-steam)).
+   *Next:* trace Tick calls to both generators while keeping the pin enabled;
+   distinguish world-singleton dispatch from actor dispatch before changing
+   generator behavior.
    Separately distinguish blocked input from an obstructed movement path.
    Investigate targeting, damage and appearance only after the setup shows
    an active AI and protection is verified.

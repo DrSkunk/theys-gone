@@ -1362,7 +1362,7 @@ def check_native_loading_state_samples(lab: Lab, checks: Checks, name: str) -> N
     text = lab.log_text(name)
     start = text.rfind("research: ProcessEvent trace started")
     pattern = (r"ambient loading state \+(\d+\.\d{3})s generator=\[([^\]]+)\] "
-               r"stateRaw=(-?\d+) startedRaw=(\d+) sample=(?:tick|trace-off)")
+               r"stateRaw=(-?\d+) startedRaw=(\d+) sample=(tick|trace-off)")
     samples = list(re.finditer(pattern, text[start:])) if start >= 0 else []
     if samples:
         first = samples[0]
@@ -1370,12 +1370,65 @@ def check_native_loading_state_samples(lab: Lab, checks: Checks, name: str) -> N
                  if sample[2] == first[2] and float(sample[1]) > float(first[1])]
         if later:
             last = later[-1]
+            matching = [first, *later]
+            ticks = sum(sample[5] == "tick" for sample in matching)
             checks.check(f"{name} loading generator state sampled over time", True,
                          f"{last[2]}; stateRaw={first[3]}->{last[3]}; "
-                         f"startedRaw={first[4]}->{last[4]}; {float(last[1]) - float(first[1]):.1f} s")
+                         f"startedRaw={first[4]}->{last[4]}; {float(last[1]) - float(first[1]):.1f} s; "
+                         f"{len(matching)} samples ({ticks} tick)")
             return
     checks.skip(f"{name} loading generator state sampled over time",
                 "fewer than two timed samples of the same live generator")
+
+
+def check_native_loading_tick_context(lab: Lab, checks: Checks, name: str) -> None:
+    text = lab.log_text(name)
+    start = text.rfind("research: ProcessEvent trace started")
+    trace = text[start:] if start >= 0 else ""
+    pattern = (r"ambient loading state \+(\d+\.\d{3})s generator=\[([^\]]+)\] "
+               r"stateRaw=-?\d+ startedRaw=\d+ sample=(tick|trace-off) "
+               r"world-singleton=(same|other|null|unavailable) local-generator=(same|other|null|unavailable) "
+               r"world-local=(same|other|null|unavailable)(?: actor-tick=(true|false|\?))?")
+    samples = list(re.finditer(pattern, trace))
+    ticks = [sample for sample in samples if sample[3] == "tick"]
+    if ticks:
+        first = ticks[0]
+        finals = [sample for sample in samples if sample[3] == "trace-off" and sample[2] == first[2]
+                  and float(sample[1]) > float(first[1])]
+        if len(finals) == 1 and trace.find("research: ambient trace removed", finals[0].end()) >= 0:
+            last = finals[0]
+            count = sum(sample[2] == first[2] and float(sample[1]) <= float(last[1]) for sample in ticks)
+            singleton = f"{name} loading generator singleton association recorded"
+            if "unavailable" in (*first.group(4, 5, 6), *last.group(4, 5, 6)):
+                checks.skip(singleton, "a singleton or local generator pointer was unavailable")
+            else:
+                checks.check(singleton, True,
+                             f"{first[2]}; world={first[4]}->{last[4]}; local={first[5]}->{last[5]}; "
+                             f"world-local={first[6]}->{last[6]}; {count} tick samples")
+            actor_tick = f"{name} loading generator actor tick status recorded"
+            if first[7] in (None, "?") or last[7] in (None, "?"):
+                checks.skip(actor_tick, "actor tick status was unavailable")
+            else:
+                checks.check(actor_tick, True, f"actor-tick={first[7]}->{last[7]}; {count} tick samples")
+            return
+    for label in ("singleton association", "actor tick status"):
+        checks.skip(f"{name} loading generator {label} recorded",
+                    "matching tick and final samples or a restored trace hook are unavailable")
+
+
+def native_pause_sample(lab: Lab, checks: Checks, name: str, stage: str) -> bool | None:
+    mark = len(lab.log_text(name))
+    ok, detail = lab.debug(name, "time-probe", timeout=40)
+    text = lab.log_text(name)[mark:]
+    samples = re.findall(r"menu time: [^\n]*global=(-?\d+(?:\.\d+)?) paused=([01]) camera-tick=([01])(?:\s|$)",
+                         text)
+    label = f"native {stage}: {name} pause status recorded"
+    if not ok or len(samples) != 1:
+        checks.skip(label, detail if not ok else "no unique fresh timing sample")
+        return None
+    dilation, paused, camera = samples[0]
+    checks.check(label, True, f"paused={paused} global={dilation} camera-tick={camera}")
+    return paused == "1"
 
 
 def native_positions(lab: Lab) -> tuple[dict | None, dict | None]:
@@ -1444,6 +1497,8 @@ def scenario_native_join(lab: Lab, checks: Checks, *, combat: bool = False, pres
         if presentation:
             native_presentation_stage(lab, checks, "listener")
         if trace_join:
+            baseline_pause = {name: native_pause_sample(lab, checks, name, "listener")
+                              for name in ("host", "guest")}
             if not start_native_trace(lab, checks, "listener"):
                 return
             try:
@@ -1484,6 +1539,15 @@ def scenario_native_join(lab: Lab, checks: Checks, *, combat: bool = False, pres
             for name in ("host", "guest"):
                 check_native_loading_ambient_context(lab, checks, name=name)
                 check_native_loading_state_samples(lab, checks, name)
+                check_native_loading_tick_context(lab, checks, name)
+                joined_pause = native_pause_sample(lab, checks, name, "joined")
+                label = f"{name} remains unpaused after native join"
+                if baseline_pause[name] is None or joined_pause is None:
+                    checks.skip(label, "listener or joined pause status is unavailable")
+                elif baseline_pause[name]:
+                    checks.skip(label, "world was already paused at the listener baseline")
+                else:
+                    checks.check(label, not joined_pause, f"listener=0 joined={int(joined_pause)}")
         host_probe = native_probe(lab, checks, "host", "after join")
         guest_probe = native_probe(lab, checks, "guest", "after join")
         if host_probe is None or guest_probe is None:

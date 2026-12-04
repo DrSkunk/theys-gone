@@ -112,8 +112,14 @@ def scenario_name(value: str) -> str:
 
 
 def cmd_status(_args) -> None:
-    remote(f"systemctl --user is-active {UNIT} || true; tail -n 30 $(ls -t ~/TheysGone-lab/scenario-*.out | head -1)",
-           check=False)
+    script = (f"set -eu; state=$(systemctl --user show {UNIT} --property=ActiveState --value); "
+              "case \"$state\" in active|activating|deactivating|reloading|refreshing|inactive|failed) ;; "
+              "*) echo \"cannot determine scenario state: $state\" >&2; exit 1 ;; esac; "
+              "printf '%s\\n' \"$state\"; "
+              "out=$(ls -t \"$HOME\"/TheysGone-lab/scenario-*.out 2>/dev/null | head -1); "
+              "[ -n \"$out\" ] || { echo 'no scenario output found' >&2; exit 1; }; "
+              "tail -n 30 -- \"$out\"")
+    sys.exit(remote(script, check=False).returncode)
 
 
 def cmd_wait(args) -> None:
