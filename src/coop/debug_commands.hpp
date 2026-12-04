@@ -8,6 +8,7 @@ namespace coop {
 enum class DebugCommand {
     unknown, inspect, begin, end, status, continueTitle, uiProbe, godOn, godOff, spawnSingle, spawnPack,
     cleanup, probePlayer, probeEnemy, enemyHealthAllOn, killOwnedEnemy, moveOwnedEnemy, timeShift, weatherNext, dumpReflection, dumpObjects,
+    skinCacheState,
     traceOn, traceOff, rideTest, reloadSave, storyProbe, storyDiverge, hitEnemy, netProbe, netListen, netConnect, netDisconnect, netPossess, netTakeover,
     netDiag, netAuto, netNudge, netInput, netWalk, missionWatchOn, missionWatchOff, missionState, missionAct,
     streamFocus, streamProbe, moveBy, minimapProbe, lookCompanion, levelProbe, materialProbe, vehicleProbe, spawnActor, timeProbe,
@@ -81,6 +82,7 @@ inline DebugCommand ParseDebugCommand(std::string_view text) {
     if (text == "weather-next") return DebugCommand::weatherNext;
     if (text == "dump-reflection") return DebugCommand::dumpReflection;
     if (text == "dump-objects") return DebugCommand::dumpObjects;
+    if (text == "skin-cache-state") return DebugCommand::skinCacheState;
     if (text == "trace-on") return DebugCommand::traceOn;
     if (text == "trace-off") return DebugCommand::traceOff;
     if (text == "ride-test") return DebugCommand::rideTest;

@@ -12,7 +12,7 @@ COMMANDS = (
     "inspect", "begin", "end", "status", "continue-title", "ui-probe", "god-on", "god-off", "spawn-single",
     "spawn-pack", "cleanup", "probe-player", "probe-enemy", "enemy-health-all-on", "kill-owned-enemy", "move-owned-enemy",
     "time-shift",
-    "weather-next", "dump-reflection", "dump-objects", "trace-on", "trace-off",
+    "weather-next", "dump-reflection", "dump-objects", "skin-cache-state", "trace-on", "trace-off",
     "ride-test",
     "reload-save",
     "story-probe",

@@ -1776,6 +1776,7 @@ int main() {
     assert(coop::ParseDebugCommand("ui-probe") == DebugCommand::uiProbe);
     assert(coop::ParseDebugCommand("dump-reflection") == DebugCommand::dumpReflection);
     assert(coop::ParseDebugCommand("dump-objects") == DebugCommand::dumpObjects);
+    assert(coop::ParseDebugCommand("skin-cache-state") == DebugCommand::skinCacheState);
     assert(coop::ParseDebugCommand("trace-on") == DebugCommand::traceOn);
     assert(coop::ParseDebugCommand("trace-off") == DebugCommand::traceOff);
     assert(coop::ParseDebugCommand("ride-test") == DebugCommand::rideTest);

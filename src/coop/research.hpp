@@ -139,6 +139,7 @@ bool NetDisconnect(std::string& summary);
 void TraceStart();
 bool TraceStop(const std::wstring& path, std::string& summary);
 bool Tracing();
+bool SkinCacheState(std::string& summary);
 // Called from the ProcessEvent hook on the game thread.
 void TraceEvent(ue::UObject* obj, ue::UObject* fn, void* parms);
 

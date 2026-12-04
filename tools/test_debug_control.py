@@ -19,6 +19,8 @@ class DebugControlTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 debug_control.send(self.directory, command)
         with self.assertRaises(ValueError):
+            debug_control.send(self.directory, "skin-cache-state;trace-off")
+        with self.assertRaises(ValueError):
             debug_control.send(self.directory / "missing", "begin")
         for timeout in (0, -1, 121, float("nan")):
             with self.assertRaises(ValueError):
@@ -30,7 +32,8 @@ class DebugControlTests(unittest.TestCase):
                                ("ui-probe", "ok"), ("ui-probe", "error"),
                                ("time-probe", "ok"), ("time-probe", "error"),
                                ("enemy-health-all-on", "ok"), ("enemy-health-all-on", "error"),
-                               ("kill-owned-enemy", "ok"), ("kill-owned-enemy", "error")):
+                               ("kill-owned-enemy", "ok"), ("kill-owned-enemy", "error"),
+                               ("skin-cache-state", "ok"), ("skin-cache-state", "error")):
             def respond(_):
                 request = debug_control.read_ini(self.directory / "TheysGone-debug.ini")
                 number = request.getint("Debug", "Request")

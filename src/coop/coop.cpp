@@ -2827,7 +2827,7 @@ void UpdateDebugTools(double now) {
         Log("ride prompt: test prompt %s", g_rideTest ? "on" : "off");
     } else if (command == DebugCommand::dumpReflection || command == DebugCommand::dumpObjects ||
              command == DebugCommand::traceOn || command == DebugCommand::traceOff ||
-             command == DebugCommand::netProbe) {
+             command == DebugCommand::netProbe || command == DebugCommand::skinCacheState) {
         std::string summary = "trace running";
         if (command == DebugCommand::dumpReflection)
             success = research::DumpReflection(g_basePath + L"-reflection.txt", summary);
@@ -2835,6 +2835,8 @@ void UpdateDebugTools(double now) {
             success = research::DumpObjects(g_basePath + L"-objects.txt", summary);
         else if (command == DebugCommand::netProbe)
             success = research::ProbeNetwork(g_basePath + L"-net.txt", IsLive(g_pawn) ? g_pawn : nullptr, summary);
+        else if (command == DebugCommand::skinCacheState)
+            success = research::SkinCacheState(summary);
         else if (command == DebugCommand::traceOn) research::TraceStart();
         else success = research::TraceStop(g_basePath + L"-trace.txt", summary);
         Log("research: %s: %s", text.c_str(), summary.c_str());

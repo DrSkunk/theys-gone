@@ -64,6 +64,8 @@ def companion_resource_trace_enabled() -> bool:
 def check_companion_resource_trace(lab, checks) -> None:
     if not companion_resource_trace_enabled():
         return
+    ok, detail = lab.debug("guest", "skin-cache-state")
+    checks.check("guest runtime r.SkinCaching observed", ok, detail)
     lines = [line for line in lab.log_text("guest").splitlines() if "research: companion-resource " in line]
     checks.check("guest companion asset ownership trace",
                  any("stage=resolve" in line and "asset-owner=" in line and "async-global=" in line for line in lines),

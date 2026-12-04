@@ -600,6 +600,30 @@ bool NetConsole(const std::wstring& command, std::string& summary) {
 
 } // namespace
 
+bool SkinCacheState(std::string& summary) {
+    constexpr uintptr_t kSkinCachingValueRva = 0x4a73068;
+    if (!g.imageBase) {
+        summary = "game image base is unavailable";
+        return false;
+    }
+
+    auto valueAddress = reinterpret_cast<const int32_t*>(g.imageBase + kSkinCachingValueRva);
+    if (!ReadableMemory(valueAddress, sizeof(*valueAddress))) {
+        summary = "r.SkinCaching storage is unreadable";
+        return false;
+    }
+
+    int32_t value = 0;
+    std::memcpy(&value, valueAddress, sizeof(value));
+    summary = "r.SkinCaching=" + std::to_string(value);
+    if (value != 0 && value != 1) {
+        summary += " (unexpected value)";
+        return false;
+    }
+    summary += value == 0 ? " (off)" : " (on)";
+    return true;
+}
+
 // UWorld::Listen(FURL&) on build 19221447: NetDriver check, CreateNamedNetDriver / FindNamedNetDriver /
 // SetWorld, virtual InitListen, MaxInternetClientRate clamp, "lanplay". CreateNamedNetDriver follows
 // Engine.NetDriverDefinitions (GOG driver, IpNetDriver fallback); PatchNetDriverDefinitions points that at

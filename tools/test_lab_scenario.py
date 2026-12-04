@@ -64,6 +64,7 @@ class VerdictTests(unittest.TestCase):
 class CompanionResourceTraceTests(unittest.TestCase):
     def test_trace_checks_require_ownership_and_component_records_when_enabled(self):
         lab = mock.Mock()
+        lab.debug.return_value = (True, "logged r.SkinCaching=0")
         lab.log_text.return_value = (
             "research: companion-resource entity=1 stage=resolve asset-owner=asset async-global=idle gpu-ready=unknown\n"
             "research: companion-resource entity=1 stage=component component-owner=component "
@@ -73,10 +74,12 @@ class CompanionResourceTraceTests(unittest.TestCase):
         checks = scenario.Checks()
         with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
             scenario.check_companion_resource_trace(lab, checks)
-        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS", "PASS", "PASS", "PASS"])
+        lab.debug.assert_called_once_with("guest", "skin-cache-state")
+        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS", "PASS", "PASS", "PASS", "PASS"])
 
     def test_trace_check_fails_if_resource_readiness_is_mislabeled(self):
         lab = mock.Mock()
+        lab.debug.return_value = (True, "logged r.SkinCaching=0")
         lab.log_text.return_value = (
             "research: companion-resource entity=1 stage=resolve asset-owner=asset "
             "async-global=idle gpu-ready=ready\n"
@@ -87,10 +90,11 @@ class CompanionResourceTraceTests(unittest.TestCase):
         checks = scenario.Checks()
         with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
             scenario.check_companion_resource_trace(lab, checks)
-        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS", "PASS", "FAIL", "PASS"])
+        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS", "PASS", "PASS", "FAIL", "PASS"])
 
     def test_trace_check_fails_when_set_mesh_target_is_missing(self):
         lab = mock.Mock()
+        lab.debug.return_value = (True, "logged r.SkinCaching=0")
         lab.log_text.return_value = (
             "research: companion-resource entity=1 stage=resolve asset-owner=asset "
             "async-global=idle gpu-ready=unknown\n"
@@ -100,13 +104,14 @@ class CompanionResourceTraceTests(unittest.TestCase):
         checks = scenario.Checks()
         with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
             scenario.check_companion_resource_trace(lab, checks)
-        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "FAIL", "PASS", "PASS", "PASS"])
+        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS", "FAIL", "PASS", "PASS", "PASS"])
 
     def test_trace_check_fails_when_component_vtable_is_missing_or_unusable(self):
         for vtable in ("", "component-vtable-rva=unavailable", "component-vtable-rva=outside-exe",
                        "component-vtable-rva=0x"):
             with self.subTest(vtable=vtable):
                 lab = mock.Mock()
+                lab.debug.return_value = (True, "logged r.SkinCaching=0")
                 lab.log_text.return_value = (
                     "research: companion-resource stage=resolve asset-owner=asset async-global=idle gpu-ready=unknown\n"
                     "research: companion-resource stage=component component-owner=component "
@@ -116,18 +121,20 @@ class CompanionResourceTraceTests(unittest.TestCase):
                 checks = scenario.Checks()
                 with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
                     scenario.check_companion_resource_trace(lab, checks)
-                self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS", "FAIL", "PASS", "PASS"])
+                self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS", "PASS", "FAIL", "PASS", "PASS"])
 
     def test_trace_check_fails_when_no_companion_records_were_captured(self):
         lab = mock.Mock()
+        lab.debug.return_value = (True, "logged r.SkinCaching=0")
         lab.log_text.return_value = ""
         checks = scenario.Checks()
         with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
             scenario.check_companion_resource_trace(lab, checks)
-        self.assertEqual([item.state for item in checks.items], ["FAIL", "FAIL", "FAIL", "FAIL", "FAIL", "FAIL"])
+        self.assertEqual([item.state for item in checks.items], ["PASS", "FAIL", "FAIL", "FAIL", "FAIL", "FAIL", "FAIL"])
 
     def test_trace_check_fails_when_a_mesh_was_assigned_before_post_load(self):
         lab = mock.Mock()
+        lab.debug.return_value = (True, "logged r.SkinCaching=0")
         lab.log_text.return_value = (
             "research: companion-resource entity=1 stage=loading asset-loaded=no asset-owner=asset "
             "async-global=active gpu-ready=unknown\n"
@@ -140,11 +147,26 @@ class CompanionResourceTraceTests(unittest.TestCase):
             scenario.check_companion_resource_trace(lab, checks)
         self.assertEqual(checks.items[-1].state, "FAIL")
 
+    def test_trace_check_fails_if_skin_cache_state_cannot_be_read(self):
+        lab = mock.Mock()
+        lab.debug.return_value = (False, "r.SkinCaching storage is unreadable")
+        lab.log_text.return_value = (
+            "research: companion-resource entity=1 stage=resolve asset-owner=asset async-global=idle gpu-ready=unknown\n"
+            "research: companion-resource entity=1 stage=component component-owner=component "
+            "asset-loaded=yes assigned-asset=yes component-vtable-rva=0x4000000 set-mesh-virtual-rva=0x27f88f0 "
+            "async-global=idle gpu-ready=unknown\n"
+        )
+        checks = scenario.Checks()
+        with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
+            scenario.check_companion_resource_trace(lab, checks)
+        self.assertEqual(checks.items[0].state, "FAIL")
+
     def test_trace_check_is_inactive_without_opt_in(self):
         lab = mock.Mock()
         checks = scenario.Checks()
         with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=0"]):
             scenario.check_companion_resource_trace(lab, checks)
+        lab.debug.assert_not_called()
         lab.log_text.assert_not_called()
         self.assertEqual(checks.items, [])
 

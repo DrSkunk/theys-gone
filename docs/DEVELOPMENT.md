@@ -318,6 +318,7 @@ poetry run python tools/debug_control.py --game-dir "/path/to/BendGame/Binaries/
 | `ride-test` | Toggle a **Ride with** prompt 3 m ahead, to test the native interact prompt alone |
 | `dump-reflection` | Write every loaded class, property and function to `TheysGone-reflection.txt` |
 | `dump-objects` | Write a census of live objects to `TheysGone-objects.txt` |
+| `skin-cache-state` | Research, read-only: log the build 19221447 `r.SkinCaching` value from its verified CVar storage |
 | `level-probe` | Read-only: with `--arg "<text>"`, write the streaming levels whose package name contains the text, with their load and visibility state, to `TheysGone-levels.txt` |
 | `material-probe` | Log the materials of the host's companion meshes and of the guest's companion replicas |
 | `vehicle-probe` | Log every live vehicle: class, distance, driver, and its mesh components with their attachment |
@@ -358,7 +359,7 @@ poetry run python tools/debug_control.py --game-dir "/path/to/BendGame/Binaries/
 | `interact` | With `--arg <name part>`, find the nearest live interaction (a `BendBasicInteract`, such as `BP_Interact_Sleep_NERO_C`) whose name contains it and log its distance and state. If it is more than 2.5 m away, teleport beside it and ask you to run the command again; otherwise trigger it through `OnInputSucceeded`, as if you held the prompt |
 | `move-by` | Free roam: teleport the local pawn by `--arg "<east m> <north m>"` (each within 20 km) and hold it until a capsule sweep finds ground (30 s limit). Debug only; a large jump can land in unloaded terrain, so move in steps of a few hundred metres. Leaving the play area (about 1100 m east of the base save's start) makes the game reload its checkpoint |
 
-`hit-enemy`, `story-*`, `reload-save`, `ride-test`, `dump-*`, `net-*`, `trace-*`,
+`hit-enemy`, `story-*`, `reload-save`, `ride-test`, `dump-*`, `skin-cache-state`, `net-*`, `trace-*`,
 `stream-*`, `move-by`, `fast-travel`, `interact`, `minimap-probe`, `time-probe`, `anim-mirror-*` and `mission-*` work without `begin`. The research commands only read and log, except
 `mission-act` and the experimental `net-*` commands, which drive the engine's own
 networking, and `anim-mirror-on`/`-bare`, which spawn one display-only clone; see [REPLICATION-RESEARCH.md](REPLICATION-RESEARCH.md).
