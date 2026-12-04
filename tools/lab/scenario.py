@@ -75,6 +75,10 @@ def check_companion_resource_trace(lab, checks) -> None:
     checks.check("guest SetSkeletalMesh implementation target captured",
                  any("stage=component" in line and "set-mesh-virtual-rva=0x" in line for line in lines),
                  f"{len(lines)} trace records")
+    checks.check("guest companion component vtable captured",
+                 any("stage=component" in line and re.search(r"\bcomponent-vtable-rva=0x[0-9a-f]+\b", line)
+                     for line in lines),
+                 f"{len(lines)} trace records")
     checks.check("guest companion GPU readiness is not inferred",
                  bool(lines) and all("gpu-ready=unknown" in line for line in lines),
                  "per-mesh GPU readiness is unavailable through the verified reflection API")
@@ -658,7 +662,9 @@ class Lab:
         while time.monotonic() < deadline:
             if not self.shot(name, "quit-confirmation"):
                 return False, "could not capture the native quit confirmation"
-            if has_quit_confirmation(screenshot_text(image)):
+            # The existing center crop also makes the native dialog's small warning text readable.
+            if (has_quit_confirmation(screenshot_text(image))
+                    or has_quit_confirmation(screenshot_text(image, splash=True))):
                 break
             time.sleep(2)
         else:

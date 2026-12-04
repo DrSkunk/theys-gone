@@ -25,7 +25,7 @@ QA levels are defined in [DEVELOPMENT.md](DEVELOPMENT.md#qa-levels-and-evidence)
 | Guest save safety (sandbox, recovery) | Automated: `saveguard`, `save-recovery`, `save-recovery-autolan`, `guard-*` | Not rerun since the recovery rework | Works on one PC; pause-menu return on a borrowed save is unvalidated |
 | Avatars, animation, items, appearance, flashlight | Automated (`coop`) | Two-PC tested (no flashlight) | Works |
 | Time, weather, shared sleep | Automated (`coop`, `sleep`) | Time/weather two-PC tested; sleep untested | Works |
-| Story signature, catch-up, joining mid-mission | Latest `story` and `midjoin` gameplay checks passed; catch-up reached the new save, but the PBC3 mesh control was not exercised at the intended point | One debug-driven job catch-up | **Intermittent failure**; original guest fault remains unexplained; mission participation and long campaign runs untested |
+| Story signature, catch-up, joining mid-mission | Latest traced `catchup` passed save adoption and scripted PBC2-to-PBC3 checks; companion setter/vtable captured; shutdown KNOWN, guest teardown unverified | One debug-driven job catch-up | **Intermittent failure**; original guest fault remains unexplained; mission participation and long campaign runs untested |
 | Debug-spawned enemies (stand-ins, hits, kills) | Automated (`coop`, `standin`) | Up to 21 stand-ins over Steam (2026-11-08) | Works |
 | Natural enemies (swarms) | Partial: 5 horde-class pawn replicas per `horde` run | 2026-11-06: none streamed, guest hurt by unseen enemies; fix untested on two PCs | **Unproven** |
 | Natural hordes (crowd members) | 13 `horde` runs: host 120, guest 0 | Untested | **Broken** |
@@ -99,16 +99,20 @@ violation just after a partial companion replica appeared, then the guest
 stopped responding. The preceding `midjoin` survived a similar partial
 replica. Session-only controls suppressing companions and waiting for all
 advertised meshes each passed once, but do not establish the cause or a
-production fix. The 2026-12-04 research-only trace captured Skizzo asset and
-component ownership, but no per-mesh GPU readiness. The corrected guarded
-catch-up passed gameplay and observed the partial replica become complete;
-the guest fault did not recur. This neither resolves the D3D11 fault nor
-establishes that the companion caused it. Next, identify a verified
-build-specific way to inspect render-resource readiness or capture it at a
-reproduced fault. Do not change normal replica behavior until then
+production fix. The 2026-12-04 research-only trace now captures Skizzo asset
+ownership and the active component vtable/setter. The latest guarded catch-up
+passed gameplay in 599 seconds and observed the partial replica become complete;
+the guest fault did not recur. Native inspection found the setter's mesh-state
+creation callback and its mesh-data pointer at `SkeletalMesh+0x78`, but no
+verified per-mesh GPU readiness measurement. This neither resolves the D3D11
+fault nor establishes that the companion caused it. Next, identify native
+per-LOD buffer initialization/release beneath that captured callback, then
+observe the resource owner/readiness or capture it at a reproduced fault.
+Do not change normal replica behavior until then
 ([fault](REPLICATION-RESEARCH.md#guest-fault-after-story-catch-up-2026-12-01-one-pc-two-games),
 [complete-mesh control](REPLICATION-RESEARCH.md#complete-companion-mesh-control-2026-12-01-one-pc-two-games),
-[resource trace](REPLICATION-RESEARCH.md#companion-resource-trace-and-catch-up-verification-2026-12-04-one-pc-two-games-lan)).
+[resource trace](REPLICATION-RESEARCH.md#companion-resource-trace-and-catch-up-verification-2026-12-04-one-pc-two-games-lan),
+[active vtable](REPLICATION-RESEARCH.md#companion-active-vtable-and-native-callbacks-2026-12-04-one-pc-two-games-lan)).
 
 1. **Make lab verdicts meaningful again.** Report the gameplay verdict
    separately from a shutdown result, and mark a shutdown crash that matches

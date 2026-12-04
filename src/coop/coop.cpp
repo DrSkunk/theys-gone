@@ -4956,17 +4956,21 @@ const char* CompanionGlobalAsyncLoadState() {
     return active.get<bool>("ReturnValue") ? "active" : "idle";
 }
 
-std::string CompanionSetMeshVirtualRva(UObject* component) {
-    constexpr size_t kSetMeshVirtualOffset = 0x928; // SetSkeletalMesh native thunk call site, build 19221447.
-    if (!IsLive(component) || !component->vtable ||
-        !ReadableMemory(component->vtable, kSetMeshVirtualOffset + sizeof(void*)))
-        return "unavailable";
-    uintptr_t target = reinterpret_cast<uintptr_t>(component->vtable[kSetMeshVirtualOffset / sizeof(void*)]);
+std::string CompanionExecutableRva(uintptr_t target) {
     if (target <= ue::g.imageBase || target - ue::g.imageBase >= kExpectedImageSize) return "outside-exe";
     char rva[24];
     std::snprintf(rva, sizeof rva, "0x%llx",
                   static_cast<unsigned long long>(target - ue::g.imageBase));
     return rva;
+}
+
+std::string CompanionSetMeshVirtualRva(UObject* component) {
+    constexpr size_t kSetMeshVirtualOffset = 0x928; // SetSkeletalMesh native thunk call site, build 19221447.
+    if (!IsLive(component) || !component->vtable ||
+        !ReadableMemory(component->vtable, kSetMeshVirtualOffset + sizeof(void*)))
+        return "unavailable";
+    return CompanionExecutableRva(
+        reinterpret_cast<uintptr_t>(component->vtable[kSetMeshVirtualOffset / sizeof(void*)]));
 }
 
 void TraceCompanionResource(uint32_t entity, size_t meshIndex, const char* stage, const std::string& path,
@@ -4975,11 +4979,13 @@ void TraceCompanionResource(uint32_t entity, size_t meshIndex, const char* stage
     auto assetOwner = CompanionObjectChain(asset);
     auto componentOwner = CompanionObjectChain(component);
     auto setMeshVirtualRva = CompanionSetMeshVirtualRva(component);
+    auto vtableRva = IsLive(component) && component->vtable
+        ? CompanionExecutableRva(reinterpret_cast<uintptr_t>(component->vtable)) : "unavailable";
     Log("research: companion-resource entity=%u mesh=%llu stage=%s path=%s asset-live=%d asset-owner=%s "
-        "component-live=%d component-owner=%s assigned-asset=%s set-mesh-virtual-rva=%s "
+        "component-live=%d component-owner=%s assigned-asset=%s component-vtable-rva=%s set-mesh-virtual-rva=%s "
         "async-global=%s gpu-ready=unknown",
         entity, static_cast<unsigned long long>(meshIndex), stage, path.c_str(), IsLive(asset), assetOwner.c_str(),
-        IsLive(component), componentOwner.c_str(), assigned == asset && IsLive(asset) ? "yes" : "no",
+        IsLive(component), componentOwner.c_str(), assigned == asset && IsLive(asset) ? "yes" : "no", vtableRva.c_str(),
         setMeshVirtualRva.c_str(), CompanionGlobalAsyncLoadState());
 }
 

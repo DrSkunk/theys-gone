@@ -7916,3 +7916,131 @@ separate-PC behavior.
   The two earlier scorer-timing runs are archived under
   `catchup-20261204T144143/` and `catchup-20261204T145329/`, with their
   stopped clones retained in matching `-clones/` directories.
+
+### Companion setter target and quit-warning OCR (2026-12-04, one PC, two games, LAN)
+
+- **Build and setup:** commit `adac327`, ASI SHA-256
+  `e2f11dd15f24f4e8b8b535ded2c9275d67fbbe626ec065118cca69ff711e29ad`;
+  the isolated executable matched the SHA-256 in
+  `config/steam-19221447.json`. Both disposable clones used
+  `Research.CompanionResourceTrace=1` and the Windows exit supervisor.
+  The previous stopped catch-up clones were moved intact into their archive;
+  a subsequent Bash deployment-lock check verified their placement and IDLE
+  before this run. The initial move's lock command had failed under the
+  remote account's default fish shell; it was not a locked move.
+- **Run:** `catchup-20261204T164710`, **FAIL**, 612 seconds; the recorded
+  gameplay and shutdown verdicts are both FAIL. Every scripted join,
+  host-save catch-up, PBC2-to-PBC3, avatar and companion diagnostic check
+  passed, but cleanup did not verify the host's quit confirmation and left
+  its game running. The guest stopped with an OS-recorded SIGSEGV whose
+  thread name was unavailable; this cannot be classified as the known
+  Steam-thread baseline.
+- **Observed:** 32 companion records captured
+  `set-mesh-virtual-rva=0x27f88f0` on live `PoseableMeshComponent`s with the
+  advertised meshes assigned. Skizzo first appeared with 486 bones and no
+  additional parts, then with three parts 4.027 seconds later. The fresh
+  reflection dump contained 7,454 classes. No guest `fault: exception` was
+  recorded during gameplay; this does not resolve the original
+  `DaysGone.exe+0x1d58ec8` fault.
+- **Native inspection:** `tools/re/dis.py` and `objdump` on the verified
+  isolated executable confirm that the reflected setter thunk at
+  `0x2e857c0` calls virtual byte offset `0x928` at `0x2e8582e`. The captured
+  target spans `0x27f88f0` to `0x27f8a4d`, compares and writes component
+  field `0x688`, matching the reflected `SkinnedMeshComponent.SkeletalMesh`
+  property at decimal offset 1672. It dispatches slots `0x298`, `0x2b0`,
+  `0x9b0` and `0x9d0`; the directly called helper at `0x27fd230` clears a
+  component array. These observations do not measure per-mesh GPU
+  readiness. A follow-up trace now records the active component vtable RVA
+  so the indirect callbacks can be identified without selecting a guessed
+  static table. Normal replica behavior is unchanged.
+- **Reproduced lab failure and fix:** full-frame OCR of the archived host
+  confirmation read `unsaved pragress`, so the strict unsaved-progress
+  warning check correctly refused to confirm. The existing enlarged center
+  crop recognized `unsaved progress` in the same image. Cleanup now retries
+  that crop after a full-frame miss, still requiring both the quit heading
+  and the warning; it does not accept misspelled warnings or a title-menu
+  Quit row alone. Focused tests cover the fallback and refusal without a
+  warning.
+- **Independent cleanup:** the retained host screenshot showed the native
+  quit heading and warning. Return was sent at that confirmation, the game
+  exited, its helpers stopped, and preflight reported IDLE. Its supervisor
+  reported zero and the OS recorded the known `IPC:CSteamEngin` SIGSEGV;
+  the guest's zero supervisor report does not explain its unclassified OS
+  crash. All 48 guarded guest files and 26 isolated-base files matched
+  their baselines after both games stopped. The original FAIL results were
+  preserved; `post-cleanup-verification.json` and `host-post-cleanup.log`
+  record the independent checks.
+- **Archive:** `~/TheysGone-lab/archive/catchup-20261204T164710/`; both
+  stopped clones are retained intact in the matching
+  `catchup-20261204T164710-clones/` directory. This is one-PC custom LAN
+  evidence, not two-PC gameplay or a production crash fix.
+
+### Companion active vtable and native callbacks (2026-12-04, one PC, two games, LAN)
+
+- **Build and hypothesis:** working-tree diagnostic and lab OCR changes
+  based on `adac327`, ASI SHA-256
+  `e38619da2bc0dce2ca043d5380cb4d9465e8b9bde8884181315439f1b88a5cbc`.
+  Both isolated clones used `Research.CompanionResourceTrace=1` and the
+  Windows exit supervisor. Capturing the active vtable should identify the
+  setter's real indirect callbacks, unlike choosing a static table merely
+  because it contains the same setter address. No gameplay behavior was
+  changed.
+- **Run:** `catchup-20261204T170524`, **PASS**, 599 seconds; gameplay PASS,
+  shutdown KNOWN. Joining, host-save adoption, catching up after a completed
+  job, staying in open-world progress through the scripted PBC2-to-PBC3
+  transition, avatars and all companion diagnostic checks passed.
+- **Observed:** 32 companion trace lines included 13 live, assigned
+  `PoseableMeshComponent` records. Every component record had
+  `component-vtable-rva=0x432fba0` and
+  `set-mesh-virtual-rva=0x27f88f0`. The first Skizzo replica had 486 bones
+  and no additional parts; three parts appeared 4.034 seconds later.
+  The fresh reflection dump contained 7,454 classes. No guest gameplay
+  `fault: exception` was recorded; every trace still said
+  `gpu-ready=unknown`.
+- **Verified native dispatch:** reading the captured table from the
+  supported executable's `.rdata` confirmed its setter entry agrees with
+  the live target. The setter's indirect slots resolve as follows:
+
+  | Virtual byte offset | Target RVA |
+  |---|---|
+  | `0x298` | `0x27e9f10` |
+  | `0x2b0` | `0x27eb070` |
+  | `0x9b0` | `0x27fd120` |
+  | `0x9d0` | `0x27cf470` |
+
+  The creation-path callback at `0x27e9f10` loads a native mesh-data pointer
+  from `SkeletalMesh+0x78`, passes it to helper `0x2b0c2b0` and one of
+  constructors `0x2b63210`/`0x2b7a040`, and stores the resulting native
+  object at component offset `0x840`. The `0x27eb070` callback releases
+  and clears that component field. These are build-specific disassembly
+  observations, not evidence that the asset's RHI buffers are initialized.
+  The construction guard at `0x27defc0` uses component/parent-state
+  helpers; it has not established per-mesh GPU readiness.
+- **Not a readiness guard:** RTTI lookup did not identify the poseable
+  component or either constructed native object's class. Separate
+  `RenderResource.cpp` destructor assertions, including `0x1e101a0`,
+  test a byte at offset `0x28` before reporting an unreleased
+  `FRenderResource`. That byte has not been mapped to this mesh's specific
+  buffers or verified through their initialization/release transitions.
+  Neither a native pointer's presence nor this unrelated lifecycle check
+  is a justified replacement for `gpu-ready=unknown`.
+- **Cleanup and exact OCR validation:** both games received Return at
+  their native quit confirmations, stopped, and logged process detach.
+  On the final archived host confirmation, full-frame OCR again read
+  `unsaved pragress` and failed the strict check; the enlarged crop read
+  the correct warning and passed. This exercises the fallback in a live
+  run without loosening confirmation requirements. The host had the known
+  `IPC:CSteamEngin` SIGSEGV and a zero supervisor report. The guest also
+  reported zero but had no OS crash record, so its clean native teardown
+  remains SKIP/unverified, not CLEAN. All 48 guarded guest files and 26
+  isolated-base files matched their baselines. Both stopped clones were
+  archived intact under the deployment lock, and final preflight was IDLE.
+- **Validation and next:** `make test build` passed, including 254 Python
+  tests and the C++ tests. The next focused work is to identify per-LOD
+  buffer initialization/release beneath the captured native callback and
+  observe its resource ownership/state during loading or the original
+  fault. Do not infer a crash fix, GPU readiness or two-PC compatibility
+  from this passing one-PC custom-LAN run.
+- **Archive:** `~/TheysGone-lab/archive/catchup-20261204T170524/`; both
+  stopped clones are retained intact in the matching
+  `catchup-20261204T170524-clones/` directory.

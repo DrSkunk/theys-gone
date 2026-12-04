@@ -67,12 +67,13 @@ class CompanionResourceTraceTests(unittest.TestCase):
         lab.log_text.return_value = (
             "research: companion-resource entity=1 stage=resolve asset-owner=asset async-global=idle gpu-ready=unknown\n"
             "research: companion-resource entity=1 stage=component component-owner=component "
-            "assigned-asset=yes set-mesh-virtual-rva=0x2e7efa0 async-global=idle gpu-ready=unknown\n"
+            "assigned-asset=yes component-vtable-rva=0x4000000 set-mesh-virtual-rva=0x27f88f0 "
+            "async-global=idle gpu-ready=unknown\n"
         )
         checks = scenario.Checks()
         with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
             scenario.check_companion_resource_trace(lab, checks)
-        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS", "PASS"])
+        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS", "PASS", "PASS"])
 
     def test_trace_check_fails_if_resource_readiness_is_mislabeled(self):
         lab = mock.Mock()
@@ -80,12 +81,13 @@ class CompanionResourceTraceTests(unittest.TestCase):
             "research: companion-resource entity=1 stage=resolve asset-owner=asset "
             "async-global=idle gpu-ready=ready\n"
             "research: companion-resource entity=1 stage=component component-owner=component "
-            "assigned-asset=yes set-mesh-virtual-rva=0x2e7efa0 async-global=idle gpu-ready=ready\n"
+            "assigned-asset=yes component-vtable-rva=0x4000000 set-mesh-virtual-rva=0x27f88f0 "
+            "async-global=idle gpu-ready=ready\n"
         )
         checks = scenario.Checks()
         with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
             scenario.check_companion_resource_trace(lab, checks)
-        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS", "FAIL"])
+        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS", "PASS", "FAIL"])
 
     def test_trace_check_fails_when_set_mesh_target_is_missing(self):
         lab = mock.Mock()
@@ -93,12 +95,28 @@ class CompanionResourceTraceTests(unittest.TestCase):
             "research: companion-resource entity=1 stage=resolve asset-owner=asset "
             "async-global=idle gpu-ready=unknown\n"
             "research: companion-resource entity=1 stage=component component-owner=component "
-            "assigned-asset=yes async-global=idle gpu-ready=unknown\n"
+            "assigned-asset=yes component-vtable-rva=0x4000000 async-global=idle gpu-ready=unknown\n"
         )
         checks = scenario.Checks()
         with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
             scenario.check_companion_resource_trace(lab, checks)
-        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "FAIL", "PASS"])
+        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "FAIL", "PASS", "PASS"])
+
+    def test_trace_check_fails_when_component_vtable_is_missing_or_unusable(self):
+        for vtable in ("", "component-vtable-rva=unavailable", "component-vtable-rva=outside-exe",
+                       "component-vtable-rva=0x"):
+            with self.subTest(vtable=vtable):
+                lab = mock.Mock()
+                lab.log_text.return_value = (
+                    "research: companion-resource stage=resolve asset-owner=asset async-global=idle gpu-ready=unknown\n"
+                    "research: companion-resource stage=component component-owner=component "
+                    f"assigned-asset=yes {vtable} set-mesh-virtual-rva=0x27f88f0 "
+                    "async-global=idle gpu-ready=unknown\n"
+                )
+                checks = scenario.Checks()
+                with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
+                    scenario.check_companion_resource_trace(lab, checks)
+                self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS", "FAIL", "PASS"])
 
     def test_trace_check_fails_when_no_companion_records_were_captured(self):
         lab = mock.Mock()
@@ -106,7 +124,7 @@ class CompanionResourceTraceTests(unittest.TestCase):
         checks = scenario.Checks()
         with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
             scenario.check_companion_resource_trace(lab, checks)
-        self.assertEqual([item.state for item in checks.items], ["FAIL", "FAIL", "FAIL", "FAIL"])
+        self.assertEqual([item.state for item in checks.items], ["FAIL", "FAIL", "FAIL", "FAIL", "FAIL"])
 
     def test_trace_check_is_inactive_without_opt_in(self):
         lab = mock.Mock()
@@ -1814,6 +1832,31 @@ class TitleSafetyTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("confirmation", detail)
         lab.sh.assert_called_once_with("hold", "guest", "Return", "0.6")
+
+    def test_quit_uses_cropped_warning_when_full_frame_ocr_misreads_progress(self):
+        lab = scenario.Lab.__new__(scenario.Lab)
+        lab.out = Path("/unused")
+        state = {"kind": "none", "pawn": False, "titleMenu": True, "save": {}}
+        lab.snapshot = mock.Mock(return_value=state)
+        lab.reveal_title = mock.Mock(return_value=(state, ""))
+        lab.title_row_position = mock.Mock(return_value=(6, 6))
+        lab.sh = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout="", stderr=""))
+        lab.shot = mock.Mock(return_value=True)
+        lab.log_text = mock.Mock(return_value="process: exiting")
+        with (mock.patch.object(scenario.shutil, "which", return_value="/usr/bin/tesseract"),
+              mock.patch.object(scenario, "screenshot_text", side_effect=[
+                  "QUIT TO DESKTOP\nYou will lose any unsaved pragress.",
+                  "QUIT TO DESKTOP\nYou will lose any unsaved progress.",
+              ]) as ocr):
+            ok, detail = lab.quit_via_menu("host")
+        self.assertTrue(ok, detail)
+        image = lab.out / "host-quit-confirmation.png"
+        self.assertEqual(ocr.call_args_list, [mock.call(image), mock.call(image, splash=True)])
+        self.assertEqual(lab.sh.call_args_list, [
+            mock.call("hold", "host", "Return", "0.6"),
+            mock.call("hold", "host", "Return", "0.6"),
+            mock.call("stop", "host", check=False, timeout=30),
+        ])
 
     def test_quit_waits_for_an_inflight_save_load_before_returning_to_title(self):
         lab = scenario.Lab.__new__(scenario.Lab)

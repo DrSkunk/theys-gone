@@ -134,7 +134,10 @@ single-game fake-host scenarios are identified below. Each run archives logs,
 snapshots, screenshots, save hash baselines and `results.json`. Cleanup leaves
 the session, returns to the title, verifies the Quit to Desktop row and
 confirmation, and quits through the game menu. Save hashes are checked after
-the games exit. If exit or cleanup cannot be verified, the run cannot pass and
+the games exit. Quit confirmation requires both the dialog heading and its
+unsaved-progress warning; if full-frame OCR misses the small warning, cleanup
+retries the existing enlarged center crop without relaxing those checks.
+If exit or cleanup cannot be verified, the run cannot pass and
 the affected clone is retained for inspection. A quit check's PASS establishes
 that Return was sent at the visible quit confirmation, the processes stopped
 and the plugin logged process detach; it does not rule out a crash during
@@ -191,8 +194,10 @@ tools/lab/labctl.py fetch               # retrieve the archive even after a fail
 For the story-companion catch-up fault investigation, run
 `tools/lab/labctl.py run catchup --config Research.CompanionResourceTrace=1`.
 This opt-in logs guarded UObject ownership/liveness, the assigned mesh, and
-the global async-loading state, and records the build-specific `SetSkeletalMesh`
-virtual target for offline disassembly. It writes a fresh guest reflection
+the global async-loading state, and records the component's active vtable
+and build-specific `SetSkeletalMesh` virtual target for offline disassembly.
+The vtable identifies the native callbacks dispatched by that setter; neither
+address measures render-resource readiness. It writes a fresh guest reflection
 dump to the run archive as `guest-reflection.txt`. `gpu-ready=unknown` is
 intentional: the verified reflection API does not expose per-mesh GPU
 readiness. Access violations also include x64 register context. These
