@@ -8044,3 +8044,69 @@ separate-PC behavior.
 - **Archive:** `~/TheysGone-lab/archive/catchup-20261204T170524/`; both
   stopped clones are retained intact in the matching
   `catchup-20261204T170524-clones/` directory.
+
+### Companion fault path and PostLoad guard (2026-12-04, one PC, two games, LAN)
+
+- **Offline analysis (derived, supported executable):** the Cachy lab's
+  `DaysGone.exe` matches `config/steam-19221447.json`
+  (`17c2fca0…30b3`). The original fault at `+0x1d58ec8` is in the D3D11
+  `CreateShaderResourceView` path for a vertex buffer (references
+  `D3D11UAV.cpp`), dereferencing a null `FVertexBufferRHI` (`r8`). Both
+  stack candidates fit one call chain: `+0x28d65c5` returns from a
+  `GDynamicRHI` call at slot `0x388` (`CreateShaderResourceView_RenderThread`,
+  stride 4, format `0xd`), whose default wrapper `0x1e006e0` moves the
+  buffer into `r8` and calls slot `0x138`, the faulting function. The caller
+  `0x28d61f0` returns at once unless the global at RVA `0x4a73068` is set;
+  that global backs `r.SkinCaching` (registered at `0x11dee5`, flags
+  `0x20`, render-thread safe and not read-only). The function allocates a
+  24 MB RW buffer and takes the buffer from argument 4 (the GPU-skin vertex
+  factory) as `[[factory+0x30]+0x30]`. So the fault is the GPU skin cache
+  creating an SRV on a skin vertex buffer whose RHI resource does not exist.
+- **Loader flags (derived):** `FLinkerLoad::CreateExport`
+  (`0x1a773d0`, `LinkerLoad.cpp`) ORs `0x83400` into new exports
+  (NeedLoad `0x400`, NeedPostLoad `0x1000`, NeedPostLoadSubobjects `0x2000`,
+  WasLoaded `0x80000`); `Preload` (`0x1a85440`) sets `0x200000` right after
+  the virtual `Serialize`, before `PostLoad`. An async-loading mesh is
+  therefore findable by name while it has LOD data but `PostLoad`, which
+  initializes its render resources, has not run. Every one of 78 earlier
+  traced Skizzo mesh resolves had flags `0x28000b` (neither bit).
+- **Original fault timeline (observed, `catchup-20261201T143959`):** the head
+  was requested `(loading)` at 39.864, the other three parts at
+  40.94–40.97, and a head-only replica was built at 40.975 while those loads
+  were in flight; the guest faulted 4 ms later. Its flags were not traced.
+  The head being post-load-incomplete at that moment is the leading
+  explanation, **not observed**.
+- **Change:** `ue::FindLoadedObject`/`IsFullyLoaded` treat an object with
+  `RF_NeedLoad` or `RF_NeedPostLoad` as not yet loaded. Companion and enemy
+  replica meshes (including the rebuild check), replica materials, stand-in
+  classes, bodies and animations, gear meshes, vehicle classes and the debug
+  pawn look now wait until loading finishes. The companion trace adds
+  `asset-loaded` and a `stage=loading` record; the lab adds the check
+  "guest companion meshes assigned only after PostLoad".
+- **Hypothesis:** with the guard, guest `catchup` still passes, every
+  component record shows `asset-loaded=yes`, and no guest fault is
+  recorded; a head caught mid-load produces `stage=loading` and a wait.
+- **Run:** working tree based on `98e50ab`, ASI SHA-256
+  `6be10a5c9e4dcfe4bfd5475481aacdc73657cd243185e6374b830d107eaecd04`,
+  `Research.CompanionResourceTrace=1`, no exit supervisor.
+  `catchup-20261204T182659`, **PASS**; gameplay PASS, shutdown KNOWN.
+  Join, host-save adoption, catch-up after the job, PBC2 into PBC3 and all
+  companion trace checks passed, including 13/13 component records with
+  `asset-loaded=yes`.
+- **Observed:** 0 guest `fault: exception`; 0 `stage=loading` records and no
+  wait message. The head was requested at 18:34:19.248 and found loaded
+  three seconds later; a head-only replica appeared at 22.302 and was
+  rebuilt with three parts at 25.333. The window the guard closes did not
+  occur, so this run shows no regression but **does not demonstrate the
+  fix**. The guest's clean exit is SKIP (no exit token, as no supervisor
+  ran); the host had the known `IPC:CSteamEngin` SIGSEGV. Guest and base
+  saves were unchanged.
+- **QA level:** fault path and flag bits derived from the supported binary;
+  guard unit-checked through lab scoring and one passing one-PC LAN run.
+  Unknown: whether the guard prevents the fault (it has not recurred in
+  about seven traced runs), and any two-PC behavior. Fallback if it recurs
+  with every component record `asset-loaded=yes`: a released rather than
+  uninitialized buffer, or test with `r.SkinCaching 0` on the guest.
+- **Archive:** `~/TheysGone-lab/archive/catchup-20261204T182659/`; both
+  clones are retained in place under `~/TheysGone-lab/host` and `guest`, and
+  the final preflight was IDLE.

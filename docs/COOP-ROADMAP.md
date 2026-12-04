@@ -102,17 +102,22 @@ advertised meshes each passed once, but do not establish the cause or a
 production fix. The 2026-12-04 research-only trace now captures Skizzo asset
 ownership and the active component vtable/setter. The latest guarded catch-up
 passed gameplay in 599 seconds and observed the partial replica become complete;
-the guest fault did not recur. Native inspection found the setter's mesh-state
-creation callback and its mesh-data pointer at `SkeletalMesh+0x78`, but no
-verified per-mesh GPU readiness measurement. This neither resolves the D3D11
-fault nor establishes that the companion caused it. Next, identify native
-per-LOD buffer initialization/release beneath that captured callback, then
-observe the resource owner/readiness or capture it at a reproduced fault.
-Do not change normal replica behavior until then
+the guest fault did not recur. Offline analysis of the supported binary
+places the fault in the GPU skin cache (`r.SkinCaching`) creating a shader
+resource view on a skin vertex buffer whose RHI resource does not exist, and
+shows an async-loading mesh is findable before `PostLoad` creates those
+resources. In the original fault run the head-only replica was built while
+its loads were in flight. Replicas, materials, stand-ins, gear and vehicle
+classes now wait until `RF_NeedLoad`/`RF_NeedPostLoad` clear; one guarded
+catch-up passed, but the mid-load window did not occur, so the fix is not
+yet demonstrated. Next, keep the trace on for catch-up and mid-join runs and
+look for a `stage=loading` record without a fault; if the fault recurs with
+`asset-loaded=yes`, test `r.SkinCaching 0` on the guest
 ([fault](REPLICATION-RESEARCH.md#guest-fault-after-story-catch-up-2026-12-01-one-pc-two-games),
 [complete-mesh control](REPLICATION-RESEARCH.md#complete-companion-mesh-control-2026-12-01-one-pc-two-games),
 [resource trace](REPLICATION-RESEARCH.md#companion-resource-trace-and-catch-up-verification-2026-12-04-one-pc-two-games-lan),
-[active vtable](REPLICATION-RESEARCH.md#companion-active-vtable-and-native-callbacks-2026-12-04-one-pc-two-games-lan)).
+[active vtable](REPLICATION-RESEARCH.md#companion-active-vtable-and-native-callbacks-2026-12-04-one-pc-two-games-lan),
+[PostLoad guard](REPLICATION-RESEARCH.md#companion-fault-path-and-postload-guard-2026-12-04-one-pc-two-games-lan)).
 
 1. **Make lab verdicts meaningful again.** Report the gameplay verdict
    separately from a shutdown result, and mark a shutdown crash that matches

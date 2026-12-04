@@ -82,6 +82,10 @@ def check_companion_resource_trace(lab, checks) -> None:
     checks.check("guest companion GPU readiness is not inferred",
                  bool(lines) and all("gpu-ready=unknown" in line for line in lines),
                  "per-mesh GPU readiness is unavailable through the verified reflection API")
+    components = [line for line in lines if "stage=component" in line]
+    checks.check("guest companion meshes assigned only after PostLoad",
+                 bool(components) and all("asset-loaded=yes" in line for line in components),
+                 f"{sum('asset-loaded=yes' in line for line in components)}/{len(components)} component records")
 
 
 def capture_companion_reflection_dump(lab, checks) -> None:

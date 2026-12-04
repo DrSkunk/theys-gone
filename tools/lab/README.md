@@ -200,9 +200,13 @@ The vtable identifies the native callbacks dispatched by that setter; neither
 address measures render-resource readiness. It writes a fresh guest reflection
 dump to the run archive as `guest-reflection.txt`. `gpu-ready=unknown` is
 intentional: the verified reflection API does not expose per-mesh GPU
-readiness. Access violations also include x64 register context. These
-diagnostics do not change replica behavior, and global async-loading state is
-not per-mesh readiness.
+readiness. `asset-loaded` reports whether the mesh has finished the async
+loader (`RF_NeedLoad`/`RF_NeedPostLoad` clear); replicas wait for it, and a
+mesh caught mid-load is logged as `stage=loading`. The check
+"guest companion meshes assigned only after PostLoad" fails if any component
+record shows otherwise. Access violations also include x64 register context.
+These diagnostics do not change replica behavior, and global async-loading
+state is not per-mesh readiness.
 
 The verdict scores gameplay and save safety. `results.json` and the final
 line also report `shutdown` separately: `CLEAN`, `UNVERIFIED` (no proof of a

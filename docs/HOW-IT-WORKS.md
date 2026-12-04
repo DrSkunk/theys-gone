@@ -598,7 +598,12 @@ The same stream carries the host's story companions (pawns with a
 joining player shows them but never hits them, and the host keeps them out of
 aggro and ownership handoff. Missing meshes, such as a companion's when the
 joining player's game does not run the mission, are requested from
-`BendStreamingManager`, and the replica is rebuilt once they have loaded. The host also
+`BendStreamingManager`, and the replica is rebuilt once they have loaded. An
+asset counts as loaded only once the engine has serialized and post-loaded it
+(neither `RF_NeedLoad` nor `RF_NeedPostLoad` is set): an async-loading mesh is
+findable earlier, before `PostLoad` creates its render resources, and the GPU
+skin cache faults on its missing vertex buffer. Replica meshes, materials,
+stand-ins, gear and vehicle classes all wait for that. The host also
 sends each companion mesh's slot materials (`DMMT`): the asset behind every
 runtime instance, plus its scalar overrides. The joining player loads those
 assets the same way and sets them, on a dynamic instance where overrides

@@ -2346,7 +2346,7 @@ bool DebugSpawn(size_t count, double now) {
         auto body = Prop(pawn, "Mesh");
         if (IsLive(body) && !Prop(body, "SkeletalMesh")) {
             static UObject* meshClass = FindClass("SkeletalMesh");
-            auto look = FindObject("/Game/Characters/Freaker/Swarmer/parts_combo/swarmer_horde_c.swarmer_horde_c", meshClass);
+            auto look = FindLoadedObject("/Game/Characters/Freaker/Swarmer/parts_combo/swarmer_horde_c.swarmer_horde_c", meshClass);
             bool dressed = look && Call(body, "SetSkeletalMesh").set("NewMesh", look).invoke();
             Log("debug: test pawn look %s", dressed ? "set to the pooled horde swarmer mesh" : "unavailable; it stays invisible");
         }
@@ -3700,7 +3700,7 @@ struct EnemyReplica {
     PoseBuffer poses;
     std::vector<std::string> paths;
     double lastInfo = -10, lastSpawnAttempt = -10;
-    bool missingLogged = false, alive = false;
+    bool missingLogged = false, loadingLogged = false, alive = false;
     bool friendly = false; // the host's story companion: never a hit target
     bool incomplete = false; // built while some mesh parts were still loading
     struct Slot {
@@ -3968,7 +3968,7 @@ bool SpawnGear(UObject* context, const FVector& at) {
     static UObject* skeletalClass = FindClass("SkeletalMesh");
     static UObject* staticClass = FindClass("StaticMesh");
     bool skeletal = g_gear.desc.kind == kGearSkeletal;
-    UObject* asset = FindObject(g_gear.desc.path, skeletal ? skeletalClass : staticClass);
+    UObject* asset = FindLoadedObject(g_gear.desc.path, skeletal ? skeletalClass : staticClass);
     if (!IsLive(asset)) {
         if (!g_gear.missingLogged) Log("gear: %s is not loaded here; not shown", g_gear.desc.path);
         g_gear.missingLogged = true;
@@ -4211,7 +4211,7 @@ void ProbeVehicles(UObject* pawn) {
 bool DebugSpawnActor(UObject* pawn, const std::string& name, std::string& summary) {
     if (name.empty()) return summary = "needs --arg <class path or name>", false;
     static UObject* classClass = FindClass("Class");
-    UObject* cls = name.find('/') == std::string::npos ? FindClass(name.c_str()) : FindObject(name.c_str(), classClass);
+    UObject* cls = name.find('/') == std::string::npos ? FindClass(name.c_str()) : FindLoadedObject(name.c_str(), classClass);
     if (!IsLive(cls)) {
         if (name.find('/') != std::string::npos) RequestAssetLoad(name);
         return summary = name + " is not loaded; load requested, repeat the command", false;
@@ -4339,7 +4339,7 @@ void DestroyVehicleReplicas() {
 // A display-only copy of the host's vehicle: the same blueprint, without physics or collision.
 UObject* SpawnVehicleReplica(UObject* context, VehicleReplica& r, uint32_t entity, const FTransform& xf) {
     static UObject* classClass = FindClass("Class");
-    UObject* cls = FindObject(r.cls.c_str(), classClass);
+    UObject* cls = FindLoadedObject(r.cls.c_str(), classClass);
     if (!IsLive(cls)) {
         RequestAssetLoad(r.cls);
         if (!r.missingLogged) Log("vehicles: replica %u waits for %s to load", entity, r.cls.c_str());
@@ -4783,7 +4783,7 @@ void ReceiveEnemyInfo(const char* data, int len, double now) {
     if (paths != replica->paths) {
         DestroyReplica(*replica);
         replica->paths = std::move(paths);
-        replica->missingLogged = false;
+        replica->missingLogged = replica->loadingLogged = false;
         replica->lastSpawnAttempt = -10;
     }
     replica->friendly = (info.flags & kEnemyInfoFriendly) != 0;
@@ -4888,7 +4888,7 @@ void ApplyReplicaMaterials(EnemyReplica& r) {
         for (size_t slot = 0; slot < found->second.size(); ++slot) {
             const auto& [path, scalars] = found->second[slot];
             if (path.empty()) continue;
-            auto material = FindObject(path.c_str(), materialClass);
+            auto material = FindLoadedObject(path.c_str(), materialClass);
             if (!material) {
                 RequestAssetLoad(path);
                 pending = true;
@@ -4981,10 +4981,11 @@ void TraceCompanionResource(uint32_t entity, size_t meshIndex, const char* stage
     auto setMeshVirtualRva = CompanionSetMeshVirtualRva(component);
     auto vtableRva = IsLive(component) && component->vtable
         ? CompanionExecutableRva(reinterpret_cast<uintptr_t>(component->vtable)) : "unavailable";
-    Log("research: companion-resource entity=%u mesh=%llu stage=%s path=%s asset-live=%d asset-owner=%s "
-        "component-live=%d component-owner=%s assigned-asset=%s component-vtable-rva=%s set-mesh-virtual-rva=%s "
-        "async-global=%s gpu-ready=unknown",
-        entity, static_cast<unsigned long long>(meshIndex), stage, path.c_str(), IsLive(asset), assetOwner.c_str(),
+    Log("research: companion-resource entity=%u mesh=%llu stage=%s path=%s asset-live=%d asset-loaded=%s "
+        "asset-owner=%s component-live=%d component-owner=%s assigned-asset=%s component-vtable-rva=%s "
+        "set-mesh-virtual-rva=%s async-global=%s gpu-ready=unknown",
+        entity, static_cast<unsigned long long>(meshIndex), stage, path.c_str(), IsLive(asset),
+        !IsLive(asset) ? "unavailable" : IsFullyLoaded(asset) ? "yes" : "no", assetOwner.c_str(),
         IsLive(component), componentOwner.c_str(), assigned == asset && IsLive(asset) ? "yes" : "no", vtableRva.c_str(),
         setMeshVirtualRva.c_str(), CompanionGlobalAsyncLoadState());
 }
@@ -4996,6 +4997,15 @@ bool SpawnReplica(UObject* context, EnemyReplica& r, uint32_t entity, const FVec
     for (size_t meshIndex = 0; meshIndex < r.paths.size(); ++meshIndex) {
         const auto& path = r.paths[meshIndex];
         auto asset = FindObject(path.c_str(), meshClass);
+        // A mesh still in the async loader has no vertex-buffer RHI yet; the GPU skin cache faults on it.
+        if (asset && !IsFullyLoaded(asset)) {
+            if (r.friendly && g_cfg.companionResourceTrace)
+                TraceCompanionResource(entity, meshIndex, "loading", path, asset, nullptr);
+            if (!r.loadingLogged) Log("enemies: replica %u waits for %s to finish loading", entity, path.c_str());
+            r.loadingLogged = true;
+            if (assets.empty()) return false;
+            continue;
+        }
         if (!asset) {
             if (r.friendly && g_cfg.companionResourceTrace)
                 TraceCompanionResource(entity, meshIndex, "resolve", path, nullptr, nullptr);
@@ -5080,7 +5090,7 @@ void UpdateEnemyReplicas(UObject* pawn, double now) {
             static UObject* meshClass = FindClass("SkeletalMesh");
             r.lastSpawnAttempt = now;
             bool loaded = std::all_of(r.paths.begin(), r.paths.end(),
-                                      [](const std::string& path) { return FindObject(path.c_str(), meshClass) != nullptr; });
+                                      [](const std::string& path) { return FindLoadedObject(path.c_str(), meshClass) != nullptr; });
             if (loaded) {
                 DestroyReplica(r);
                 r.lastSpawnAttempt = now - 1; // rebuild now, before the loaded parts can be collected
@@ -5379,7 +5389,7 @@ void ReceiveEnemyEvent(const char* data, int len, double now) {
         return;
     }
     static UObject* sequenceClass = FindClass("AnimSequence");
-    auto sequence = FindObject(event.path, sequenceClass);
+    auto sequence = FindLoadedObject(event.path, sequenceClass);
     if (!sequence) {
         RequestAssetLoad(event.path);
         ++g_standInStats.missing;
@@ -5411,8 +5421,8 @@ bool UpdateStandIn(UObject* pawn, uint32_t entity, EnemyReplica& r, const FVecto
         UObject *cls = nullptr, *body = nullptr;
         {
             PeakTimer timer{g_standInStats.lookupPeakMs};
-            cls = FindObject(r.pawnClass.c_str());
-            body = FindObject(r.paths[0].c_str(), meshClass);
+            cls = FindLoadedObject(r.pawnClass.c_str());
+            body = FindLoadedObject(r.paths[0].c_str(), meshClass);
         }
         if (!cls || !body) {
             RequestAssetLoad(cls ? r.paths[0] : r.pawnClass);

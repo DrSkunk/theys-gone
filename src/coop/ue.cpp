@@ -292,6 +292,15 @@ UObject* FindObject(const char* name, const UObject* cls) {
     return nullptr;
 }
 
+bool IsFullyLoaded(const UObject* obj) {
+    return IsLive(obj) && (obj->flags & (RF_NeedLoad | RF_NeedPostLoad)) == 0;
+}
+
+UObject* FindLoadedObject(const char* name, const UObject* cls) {
+    auto object = FindObject(name, cls);
+    return IsFullyLoaded(object) ? object : nullptr;
+}
+
 UObject* FindClass(const char* name) {
     static std::unordered_map<std::string, CachedLookup> cache;
     auto& entry = cache[name];

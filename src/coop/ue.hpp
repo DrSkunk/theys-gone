@@ -62,6 +62,10 @@ constexpr int PropertyFlags = 0x38; // uint64 EPropertyFlags; CPF_Net is bit 5
 
 constexpr int32_t RF_ClassDefaultObject = 0x10;
 constexpr int32_t RF_ArchetypeObject = 0x20;
+// FLinkerLoad::CreateExport (build 19221447, RVA 0x1a77fda) marks a new export NeedLoad | NeedPostLoad |
+// NeedPostLoadSubobjects | WasLoaded (0x83400); Preload sets LoadCompleted (0x200000) after Serialize.
+constexpr int32_t RF_NeedLoad = 0x400;
+constexpr int32_t RF_NeedPostLoad = 0x1000;
 constexpr int32_t ItemFlagUnreachable = 1 << 28;
 constexpr int32_t ItemFlagPendingKill = 1 << 29;
 
@@ -100,6 +104,10 @@ UObject* FindClass(const char* name);
 // The FName index of a name, split like SplitFNameNumber when the base exists; number gets the FName number.
 int32_t SplitNameNumber(const std::string& text, int32_t& number);
 UObject* FindObject(const char* name, const UObject* cls = nullptr);
+// An async-loading asset is findable before PostLoad, whose InitResources creates its render resources.
+bool IsFullyLoaded(const UObject* obj);
+// FindObject, but nullptr while the async loader has not serialized and post-loaded the object.
+UObject* FindLoadedObject(const char* name, const UObject* cls = nullptr);
 UObject* FindDefaultObject(const char* className);
 UObject* FindChild(const UObject* structObj, const char* name);
 UObject* FindFunction(const UObject* cls, const char* name);
