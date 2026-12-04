@@ -5,6 +5,7 @@ import os
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -15,9 +16,12 @@ from unittest import mock
 
 spec = importlib.util.spec_from_file_location("scenario", Path(__file__).parent / "lab" / "scenario.py")
 scenario = importlib.util.module_from_spec(spec)
+# Python 3.12 dataclasses resolve string annotations through sys.modules.
+sys.modules[spec.name] = scenario
 spec.loader.exec_module(scenario)
 labctl_spec = importlib.util.spec_from_file_location("labctl", Path(__file__).parent / "lab" / "labctl.py")
 labctl = importlib.util.module_from_spec(labctl_spec)
+sys.modules[labctl_spec.name] = labctl
 labctl_spec.loader.exec_module(labctl)
 
 
