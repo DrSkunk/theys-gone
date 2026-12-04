@@ -1340,6 +1340,24 @@ def finish_native_trace(lab: Lab, checks: Checks, label: str) -> bool:
     return checks.check(f"host {label} trace recorded", True, header)
 
 
+def check_native_loading_ambient_context(lab: Lab, checks: Checks) -> None:
+    text = lab.log_text("host")
+    start = text.rfind("research: ProcessEvent trace started")
+    if start < 0:
+        checks.skip("host loading widget generator identified", "join trace start not found")
+        return
+    for line in text[start:].splitlines():
+        if "loading event UI_LoadingScreenWidget_C.Construct " not in line:
+            continue
+        match = re.search(r" ambient-tick=\[([^\]]+)\] controller=\[([^\]]+)\] connection=\[([^\]]+)\]; caller:", line)
+        if match and all(value not in ("?", "null", "<stale>") for value in match.group(1, 2)):
+            checks.check("host loading widget generator identified", True,
+                         f"generator={match[1]}; controller={match[2]}; connection={match[3]}")
+            return
+    checks.skip("host loading widget generator identified",
+                "no loading widget with a live ambient generator and controller was captured")
+
+
 def native_positions(lab: Lab) -> tuple[dict | None, dict | None]:
     return native_remote_pawn(native_diag(lab, "host")), native_driven_pawn(native_diag(lab, "guest"))
 
@@ -1432,6 +1450,8 @@ def scenario_native_join(lab: Lab, checks: Checks, *, combat: bool = False, pres
                 join_trace = finish_native_trace(lab, checks, "join")
         if not join_trace:
             return
+        if trace_join:
+            check_native_loading_ambient_context(lab, checks)
         host_probe = native_probe(lab, checks, "host", "after join")
         guest_probe = native_probe(lab, checks, "guest", "after join")
         if host_probe is None or guest_probe is None:

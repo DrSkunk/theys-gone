@@ -187,9 +187,14 @@ changing normal replica behavior
    `ABendAmbientGenerator` loading-screen request. The trace did not identify
    the generator instance or explain why loading persisted
    ([evidence](REPLICATION-RESEARCH.md#ordered-native-loading-caller-trace-2026-12-04-one-pc-two-games-steam)).
-   *Next:* identify which ambient generator and controller make that
-   loading request before changing their behavior. Separately distinguish
-   blocked input from an obstructed movement path.
+   A follow-up attributed the host's request to the joining controller's
+   ambient generator and live Steam connection. It did not explain persistent
+   loading or identify the guest's loading source; the same shutdown and
+   post-exit save qualifications apply
+   ([evidence](REPLICATION-RESEARCH.md#ambient-generator-loading-attribution-2026-12-04-one-pc-two-games-steam)).
+   *Next:* observe the generator's completion state and the guest's loading
+   source before changing generator behavior. Separately distinguish blocked
+   input from an obstructed movement path.
    Investigate targeting, damage and appearance only after the setup shows
    an active AI and protection is verified.
    Follow the [port gates](REPLICATION-HANDOFF.md#follow-up-gates-toward-campaign-co-op);

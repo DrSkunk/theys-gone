@@ -59,10 +59,15 @@ investigations are in the [research log](REPLICATION-RESEARCH.md).
   not identify the generator instance or why loading persisted. Both games
   again needed normal window-close requests, their post-exit save hashes
   matched, the host had the known lab shutdown crash, and the guest's clean
-  exit was unverified. See the research log. Stop repeating the same spawn
-  request; identify the generator and its controller, and separately test
+  exit was unverified. A further trace identified the host loading request as
+  occurring inside the joining controller's ambient generator Tick, with a
+  live Steam connection. Its later completion state and the guest's loading
+  source were not observed; both games again needed normal window-close
+  requests and post-exit hashes matched, with the same shutdown limitations.
+  See the research log. Stop repeating the same spawn request; observe
+  generator completion and the guest's loading source, and separately test
   an unobstructed input path. Do not suppress the widget without establishing
-  the underlying cause. The observed
+  why loading persists. The observed
   teardown needed four fixes in `research.cpp`:
   - `net-disconnect` keeps the guest's world for the `?closed` travel and
     only calls `UEngine::ShutdownWorldNetDriver` (`exe+0x2c0d870`); stock

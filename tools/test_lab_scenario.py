@@ -769,6 +769,24 @@ class NativeJoinProbeTests(unittest.TestCase):
             self.assertFalse(scenario.finish_native_trace(lab, checks, "empty"))
             self.assertFalse((out / "host-trace-native-empty.txt").exists())
 
+    def test_native_loading_context_requires_a_live_generator_in_the_latest_trace(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        event = ("research: trace +1.000s loading event UI_LoadingScreenWidget_C.Construct on widget"
+                 " ambient-tick=[AmbientSpawnGenerator_C generator] controller=[PlayerController remote]"
+                 " connection=[SteamNetConnection connection]; caller: exe+0x59a5f0\n")
+        lab.log_text.return_value = ("research: ProcessEvent trace started\n" + event +
+                                     "research: ProcessEvent trace started\n")
+        scenario.check_native_loading_ambient_context(lab, checks)
+        self.assertEqual(checks.items[-1].state, "SKIP")
+        lab.log_text.return_value += event
+        scenario.check_native_loading_ambient_context(lab, checks)
+        self.assertEqual(checks.items[-1].state, "PASS")
+        self.assertIn("controller=PlayerController remote", checks.items[-1].detail)
+        lab.log_text.return_value = ("research: ProcessEvent trace started\n" +
+                                     event.replace("controller=[PlayerController remote]", "controller=[<stale>]"))
+        scenario.check_native_loading_ambient_context(lab, checks)
+        self.assertEqual(checks.items[-1].state, "SKIP")
+
     def test_native_loading_trace_stops_on_failed_connect_and_disconnects_safely(self):
         lab, checks = mock.Mock(), scenario.Checks()
         lab.quit_blocked = {}

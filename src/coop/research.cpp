@@ -2509,12 +2509,90 @@ bool NetDisconnect(std::string& summary) {
     return ok;
 }
 
+namespace {
+
+// ABendAmbientGenerator's registered constructor installs this Tick slot on build 19221447.
+constexpr int kAmbientTickSlot = 0x460 / 8;
+constexpr uintptr_t kAmbientTickRva = 0x59a1c0;
+constexpr uint8_t kAmbientTickPrologue[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x10,
+                                             0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55};
+using AmbientTickFn = void (*)(UObject*, float);
+AmbientTickFn g_ambientTickOriginal = nullptr;
+void** g_ambientTickVtable = nullptr;
+thread_local UObject* g_activeAmbientTick = nullptr;
+
+void HookedAmbientTick(UObject* generator, float delta) {
+    auto previous = g_activeAmbientTick;
+    g_activeAmbientTick = generator;
+    g_ambientTickOriginal(generator, delta);
+    g_activeAmbientTick = previous;
+}
+
+bool InstallAmbientTrace() {
+    if (g_ambientTickVtable) {
+        if (ReadableMemory(g_ambientTickVtable + kAmbientTickSlot, sizeof(void*)) &&
+            g_ambientTickVtable[kAmbientTickSlot] == reinterpret_cast<void*>(&HookedAmbientTick))
+            return true;
+        Log("research: ambient trace unavailable: previously hooked slot changed");
+        return false;
+    }
+    if (!CheckedCode(kAmbientTickRva, kAmbientTickPrologue, sizeof kAmbientTickPrologue)) {
+        Log("research: ambient trace unavailable: Tick prologue mismatch");
+        return false;
+    }
+    auto pc = LocalController();
+    auto field = pc ? reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(pc) + kControllerSingletonOffset) : nullptr;
+    if (!pc || !ReadableMemory(field, sizeof *field)) {
+        Log("research: ambient trace unavailable: no readable local generator");
+        return false;
+    }
+    auto generator = *field;
+    auto cls = FindClass("BendAmbientGenerator");
+    if (!IsLive(generator) || !cls || !IsA(generator, cls) || !generator->vtable ||
+        !ReadableMemory(generator->vtable + kAmbientTickSlot, sizeof(void*))) {
+        Log("research: ambient trace unavailable: local generator or vtable is invalid");
+        return false;
+    }
+    auto vtable = generator->vtable;
+    if (reinterpret_cast<uintptr_t>(vtable[kAmbientTickSlot]) != g.imageBase + kAmbientTickRva) {
+        Log("research: ambient trace unavailable: Tick slot mismatch");
+        return false;
+    }
+    g_ambientTickOriginal = reinterpret_cast<AmbientTickFn>(vtable[kAmbientTickSlot]);
+    if (!PatchSlot(vtable, kAmbientTickSlot, reinterpret_cast<void*>(&HookedAmbientTick))) {
+        Log("research: ambient trace unavailable: could not patch Tick slot");
+        return false;
+    }
+    g_ambientTickVtable = vtable;
+    Log("research: ambient trace installed on %s", FullName(generator).c_str());
+    return true;
+}
+
+bool RemoveAmbientTrace() {
+    if (!g_ambientTickVtable) return true;
+    if (!ReadableMemory(g_ambientTickVtable + kAmbientTickSlot, sizeof(void*)) ||
+        g_ambientTickVtable[kAmbientTickSlot] != reinterpret_cast<void*>(&HookedAmbientTick)) {
+        Log("research: ambient trace could not be removed: Tick slot changed");
+        return false;
+    }
+    if (!PatchSlot(g_ambientTickVtable, kAmbientTickSlot, reinterpret_cast<void*>(g_ambientTickOriginal))) {
+        Log("research: ambient trace could not be removed: Tick slot is not writable");
+        return false;
+    }
+    g_ambientTickVtable = nullptr;
+    Log("research: ambient trace removed");
+    return true;
+}
+
+} // namespace
+
 void TraceStart() {
     g_trace.clear();
     g_traceFunctions.clear();
     g_loadingTraceCount = 0;
     g_traceStart = Seconds();
     g_tracing = true;
+    InstallAmbientTrace();
     Log("research: ProcessEvent trace started (loading-event callers enabled, limit=32)");
 }
 
@@ -2560,6 +2638,19 @@ void TraceLoadingEvent(UObject* obj, UObject* fn, void* parms, detail::LoadingTr
         uint8_t visible = 0;
         bool visibleRead = ReadEventParam(fn, parms, "bIsVisible", visible);
         extra = " package=" + level + " visibleRaw=" + (visibleRead ? std::to_string(visible) : "<unreadable>");
+    }
+    if (g_activeAmbientTick) {
+        std::string generator = Describe(g_activeAmbientTick), controller = "?", connection = "?";
+        if (IsLive(g_activeAmbientTick)) {
+            auto field = reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(g_activeAmbientTick) + 0xcf0);
+            if (ReadableMemory(field, sizeof *field)) {
+                auto pc = *field;
+                controller = Describe(pc);
+                UObject* net = nullptr;
+                if (IsLive(pc) && ue::GetProp(pc, "NetConnection", net)) connection = Describe(net);
+            }
+        }
+        extra += " ambient-tick=[" + generator + "] controller=[" + controller + "] connection=[" + connection + "]";
     }
     ++g_loadingTraceCount;
     std::string stack = ExeStack();
@@ -2610,6 +2701,7 @@ bool TraceStop(const std::wstring& path, std::string& summary) {
         return false;
     }
     g_tracing = false;
+    bool ambientRestored = RemoveAmbientTrace();
     FILE* file = _wfopen(path.c_str(), L"w");
     if (!file) {
         summary = "could not open the trace file";
@@ -2632,8 +2724,9 @@ bool TraceStop(const std::wstring& path, std::string& summary) {
     }
     std::fclose(file);
     summary = std::to_string(rows.size()) + " unique calls traced";
+    if (!ambientRestored) summary += "; ambient Tick hook could not be restored";
     g_trace.clear();
-    return true;
+    return ambientRestored;
 }
 
 // ---- Mission lab ---------------------------------------------------------------------------------------
