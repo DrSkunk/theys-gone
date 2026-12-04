@@ -99,10 +99,16 @@ violation just after a partial companion replica appeared, then the guest
 stopped responding. The preceding `midjoin` survived a similar partial
 replica. Session-only controls suppressing companions and waiting for all
 advertised meshes each passed once, but do not establish the cause or a
-production fix. Capture the failing resource's ownership/readiness before
-changing normal replica behavior
+production fix. The 2026-12-04 research-only trace captured Skizzo asset and
+component ownership, but no per-mesh GPU readiness. The corrected guarded
+catch-up passed gameplay and observed the partial replica become complete;
+the guest fault did not recur. This neither resolves the D3D11 fault nor
+establishes that the companion caused it. Next, identify a verified
+build-specific way to inspect render-resource readiness or capture it at a
+reproduced fault. Do not change normal replica behavior until then
 ([fault](REPLICATION-RESEARCH.md#guest-fault-after-story-catch-up-2026-12-01-one-pc-two-games),
-[complete-mesh control](REPLICATION-RESEARCH.md#complete-companion-mesh-control-2026-12-01-one-pc-two-games)).
+[complete-mesh control](REPLICATION-RESEARCH.md#complete-companion-mesh-control-2026-12-01-one-pc-two-games),
+[resource trace](REPLICATION-RESEARCH.md#companion-resource-trace-and-catch-up-verification-2026-12-04-one-pc-two-games-lan)).
 
 1. **Make lab verdicts meaningful again.** Report the gameplay verdict
    separately from a shutdown result, and mark a shutdown crash that matches

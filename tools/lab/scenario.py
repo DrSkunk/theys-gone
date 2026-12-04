@@ -53,6 +53,30 @@ LATE_SAVE_MISSION = 56
 EXTRA_CONFIG = os.environ.get("THEYS_GONE_LAB_CONFIG", "").split()
 
 
+def companion_resource_trace_enabled() -> bool:
+    for entry in EXTRA_CONFIG:
+        key, separator, value = entry.partition("=")
+        if separator and key.casefold() == "research.companionresourcetrace" and value == "1":
+            return True
+    return False
+
+
+def check_companion_resource_trace(lab, checks) -> None:
+    if not companion_resource_trace_enabled():
+        return
+    lines = [line for line in lab.log_text("guest").splitlines() if "research: companion-resource " in line]
+    checks.check("guest companion asset ownership trace",
+                 any("stage=resolve" in line and "asset-owner=" in line and "async-global=" in line for line in lines),
+                 f"{len(lines)} trace records")
+    checks.check("guest companion component assignment trace",
+                 any("stage=component" in line and "component-owner=" in line and "assigned-asset=" in line
+                     for line in lines),
+                 f"{len(lines)} trace records")
+    checks.check("guest companion GPU readiness is not inferred",
+                 bool(lines) and all("gpu-ready=unknown" in line for line in lines),
+                 "per-mesh GPU readiness is unavailable through the verified reflection API")
+
+
 # Lab shutdown crash that reproduces without the co-op ASI (research log, 2026-11-30).
 KNOWN_SHUTDOWN_CRASH = (11, "IPC:CSteamEngin")
 
@@ -3232,6 +3256,7 @@ def scenario_catchup(lab: Lab, checks: Checks) -> None:
         return
     if not following:
         check_catch_up(lab, checks, f"after {code}", host.get("story", {}).get("hash", 0))
+        check_companion_resource_trace(lab, checks)
         return
     # The guest must not reload into the host's chained mission. During a story mission the host announces
     # the progress of its open-world save, which the guest already plays.
@@ -3243,6 +3268,7 @@ def scenario_catchup(lab: Lab, checks: Checks) -> None:
                  story.get("hash") == caught_up == story.get("hostSaved") and not story.get("pendingResync"),
                  f"connected {guest.get('connected')} mission {guest.get('mission')} story {story}")
     check_avatars(lab, checks, f"during {following}")
+    check_companion_resource_trace(lab, checks)
 
 
 def check_guest_beside_host_mission(lab: Lab, checks: Checks, label: str, mission_id: int) -> None:

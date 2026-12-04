@@ -24,6 +24,7 @@ struct Config {
     bool hostSave = true; // host shares its save; a guest plays it in a sandbox so its own saves stay untouched
     bool debugTools = false;
     bool pawnEnemies = false; // [Research] PawnEnemies: show enemies as pawn stand-ins when the peer does too
+    bool companionResourceTrace = false; // [Research] CompanionResourceTrace: observe story-companion mesh ownership
     bool debugInMissions = false; // [Research] DebugInMissions: debug sessions also during missions (lab saves only)
     bool debugFailSaveGuard = false; // test only (needs DebugTools): the guest sandbox refuses to start
     std::string animIdle = "dcn_idle_normal";

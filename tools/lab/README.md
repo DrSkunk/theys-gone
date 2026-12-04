@@ -188,6 +188,14 @@ tools/lab/labctl.py wait                # exits nonzero for FAIL or INCOMPLETE
 tools/lab/labctl.py fetch               # retrieve the archive even after a failure
 ```
 
+For the story-companion catch-up fault investigation, run
+`tools/lab/labctl.py run catchup --config Research.CompanionResourceTrace=1`.
+This opt-in logs guarded UObject ownership/liveness, the assigned mesh, and
+the global async-loading state. `gpu-ready=unknown` is intentional: the
+verified reflection API does not expose per-mesh GPU readiness. Access
+violations also include x64 register context. These diagnostics do not change
+replica behavior, and global async-loading state is not per-mesh readiness.
+
 The verdict scores gameplay and save safety. `results.json` and the final
 line also report `shutdown` separately: `CLEAN`, `UNVERIFIED` (no proof of a
 clean native exit), `KNOWN` (SIGSEGV on the `IPC:CSteamEngin` thread with no

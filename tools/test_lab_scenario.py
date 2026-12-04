@@ -57,6 +57,49 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(checks.verdict(), "FAIL")
 
 
+class CompanionResourceTraceTests(unittest.TestCase):
+    def test_trace_checks_require_ownership_and_component_records_when_enabled(self):
+        lab = mock.Mock()
+        lab.log_text.return_value = (
+            "research: companion-resource entity=1 stage=resolve asset-owner=asset async-global=idle gpu-ready=unknown\n"
+            "research: companion-resource entity=1 stage=component component-owner=component "
+            "assigned-asset=yes async-global=idle gpu-ready=unknown\n"
+        )
+        checks = scenario.Checks()
+        with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
+            scenario.check_companion_resource_trace(lab, checks)
+        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS"])
+
+    def test_trace_check_fails_if_resource_readiness_is_mislabeled(self):
+        lab = mock.Mock()
+        lab.log_text.return_value = (
+            "research: companion-resource entity=1 stage=resolve asset-owner=asset "
+            "async-global=idle gpu-ready=ready\n"
+            "research: companion-resource entity=1 stage=component component-owner=component "
+            "assigned-asset=yes async-global=idle gpu-ready=ready\n"
+        )
+        checks = scenario.Checks()
+        with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
+            scenario.check_companion_resource_trace(lab, checks)
+        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "FAIL"])
+
+    def test_trace_check_fails_when_no_companion_records_were_captured(self):
+        lab = mock.Mock()
+        lab.log_text.return_value = ""
+        checks = scenario.Checks()
+        with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=1"]):
+            scenario.check_companion_resource_trace(lab, checks)
+        self.assertEqual([item.state for item in checks.items], ["FAIL", "FAIL", "FAIL"])
+
+    def test_trace_check_is_inactive_without_opt_in(self):
+        lab = mock.Mock()
+        checks = scenario.Checks()
+        with mock.patch.object(scenario, "EXTRA_CONFIG", ["Research.CompanionResourceTrace=0"]):
+            scenario.check_companion_resource_trace(lab, checks)
+        lab.log_text.assert_not_called()
+        self.assertEqual(checks.items, [])
+
+
 class CrashRecordTests(unittest.TestCase):
     def test_reads_matching_crash_records_without_claiming_clean_exit(self):
         response = subprocess.CompletedProcess(

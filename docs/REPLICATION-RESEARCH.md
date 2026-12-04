@@ -7856,3 +7856,50 @@ separate-PC behavior.
   pin enabled. Compare calls to the loading generator and local generator
   before and after the singleton changes; do not infer a fix from a true
   actor-tick flag or remove the teardown safety pin.
+
+### Companion resource trace and catch-up verification (2026-12-04, one PC, two games, LAN)
+
+- **Question and method:** capture the ownership/liveness of Skizzo's
+  streamed `SkeletalMesh` UObjects and their assigned poseable components
+  around replica creation, without changing normal replica behavior. The
+  opt-in `[Research] CompanionResourceTrace=1` also samples the verified
+  global `BendGameplayStatics.IsAsyncLoadingActive` query. This query is not
+  per-asset readiness. No verified reflection API or build-specific layout
+  exposes the mesh's GPU render resource, so every trace records
+  `gpu-ready=unknown`. Access-violation logs now include x64 register context.
+- **Runs:** `catchup-20261204T144143` and `catchup-20261204T145329`
+  exercised the guarded host-save catch-up and PBC2-to-PBC3 transition.
+  Both had all ordinary gameplay checks pass but were scored FAIL because
+  the new diagnostic check ran before the delayed companion records appeared.
+  Their archived logs later contained the expected resource traces. The
+  check was moved to the end of the scripted catch-up path. The corrected
+  run, `catchup-20261204T150441`, passed gameplay in 577 seconds; the runner
+  validated 32 trace lines covering ownership and component assignment.
+- **Observed:** in the corrected run the guest first requested the missing
+  Skizzo head while global async loading was active. When the head became a
+  live UObject, its outer chain reached its asset package; the created
+  poseable component was live, owned by a world actor, and reported the same
+  SkeletalMesh assignment. At that point the replica had 486 bones and no
+  additional parts; the other three advertised mesh UObjects were not yet
+  present. About 3.2 seconds later all four mesh UObjects were live and
+  assigned, the replica had three additional parts, and global async loading
+  was idle. These are UObject/assignment observations only, not GPU
+  readiness measurements.
+- **Fault and cleanup:** none of the three guest logs contained a
+  `fault: exception` entry. This does not prove the earlier intermittent
+  fault is fixed or that the replica caused it. The final run's gameplay and
+  guest/base save-baseline checks passed. Shutdown was `KNOWN` for the
+  host's lab-baseline `IPC:CSteamEngin` SIGSEGV and `UNVERIFIED` for the
+  guest; both stopped clones were retained intact, and preflight confirmed
+  the lab idle.
+- **Derived and unknown:** the trace establishes the asset package and
+  component/world ownership at replica construction, and shows the partial
+  replica becoming complete in a later rebuild. Global async-loading state
+  did not identify per-mesh GPU readiness. The D3D11 fault's resource owner,
+  readiness, and causal relationship to Skizzo remain unknown. No production
+  replica behavior was changed.
+- **Archive:** `~/TheysGone-lab/archive/catchup-20261204T150441/`; retained
+  clones are in `~/TheysGone-lab/archive/catchup-20261204T150441-clones/`.
+  The two earlier scorer-timing runs are archived under
+  `catchup-20261204T144143/` and `catchup-20261204T145329/`, with their
+  stopped clones retained in matching `-clones/` directories.

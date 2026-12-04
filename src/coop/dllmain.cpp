@@ -43,6 +43,19 @@ LONG CALLBACK LogFatalException(EXCEPTION_POINTERS* info) {
                       static_cast<unsigned long long>(info->ExceptionRecord->ExceptionInformation[1]));
         detail = text;
     }
+    char registers[320] = "";
+    if (code == EXCEPTION_ACCESS_VIOLATION) {
+        const auto& context = *info->ContextRecord;
+        std::snprintf(registers, sizeof registers,
+                      "; regs rip=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx "
+                      "r10=0x%llx r11=0x%llx r12=0x%llx r13=0x%llx r14=0x%llx r15=0x%llx",
+                      static_cast<unsigned long long>(context.Rip), static_cast<unsigned long long>(context.Rax),
+                      static_cast<unsigned long long>(context.Rcx), static_cast<unsigned long long>(context.Rdx),
+                      static_cast<unsigned long long>(context.R8), static_cast<unsigned long long>(context.R9),
+                      static_cast<unsigned long long>(context.R10), static_cast<unsigned long long>(context.R11),
+                      static_cast<unsigned long long>(context.R12), static_cast<unsigned long long>(context.R13),
+                      static_cast<unsigned long long>(context.R14), static_cast<unsigned long long>(context.R15));
+    }
     // Return addresses near the top of the stack that point into a module give a rough call chain.
     std::string chain;
     auto stack = reinterpret_cast<const uintptr_t*>(info->ContextRecord->Rsp);
@@ -59,8 +72,8 @@ LONG CALLBACK LogFatalException(EXCEPTION_POINTERS* info) {
             }
         }
     }
-    coop::Log("fault: exception 0x%08lx at %s%s thread %lu; stack%s", code, ModuleOffset(at).c_str(), detail.c_str(),
-              GetCurrentThreadId(), chain.c_str());
+    coop::Log("fault: exception 0x%08lx at %s%s thread %lu%s; stack%s", code, ModuleOffset(at).c_str(), detail.c_str(),
+              GetCurrentThreadId(), registers, chain.c_str());
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

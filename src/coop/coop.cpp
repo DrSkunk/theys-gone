@@ -4922,12 +4922,62 @@ void ApplyReplicaMaterials(EnemyReplica& r) {
     r.materialsPending = pending;
 }
 
+std::string CompanionObjectChain(UObject* object) {
+    if (!object) return "null";
+    std::string chain;
+    UObject* current = object;
+    int depth = 0;
+    for (; current && depth < 16; ++depth) {
+        if (!IsLive(current)) {
+            char entry[48];
+            std::snprintf(entry, sizeof entry, "%snot-live@%p", chain.empty() ? "" : ">",
+                          static_cast<void*>(current));
+            chain += entry;
+            break;
+        }
+        char entry[192];
+        std::string cls = IsLive(current->cls) ? Name(current->cls) : "?";
+        std::string name = Name(current);
+        std::snprintf(entry, sizeof entry, "%s%s:%s#%d@%p[flags=0x%x]",
+                      chain.empty() ? "" : ">", cls.c_str(), name.c_str(), current->internalIndex,
+                      static_cast<void*>(current), static_cast<unsigned int>(current->flags));
+        chain += entry;
+        current = current->outer;
+    }
+    if (current && depth == 16) chain += ">truncated";
+    return chain;
+}
+
+const char* CompanionGlobalAsyncLoadState() {
+    static UObject* statics = FindDefaultObject("BendGameplayStatics");
+    if (!IsLive(statics)) return "unavailable";
+    Call active(statics, "IsAsyncLoadingActive");
+    if (!active.invoke()) return "unavailable";
+    return active.get<bool>("ReturnValue") ? "active" : "idle";
+}
+
+void TraceCompanionResource(uint32_t entity, size_t meshIndex, const char* stage, const std::string& path,
+                            UObject* asset, UObject* component) {
+    UObject* assigned = IsLive(component) ? Prop(component, "SkeletalMesh") : nullptr;
+    auto assetOwner = CompanionObjectChain(asset);
+    auto componentOwner = CompanionObjectChain(component);
+    Log("research: companion-resource entity=%u mesh=%llu stage=%s path=%s asset-live=%d asset-owner=%s "
+        "component-live=%d component-owner=%s assigned-asset=%s async-global=%s gpu-ready=unknown",
+        entity, static_cast<unsigned long long>(meshIndex), stage, path.c_str(), IsLive(asset), assetOwner.c_str(),
+        IsLive(component), componentOwner.c_str(), assigned == asset && IsLive(asset) ? "yes" : "no",
+        CompanionGlobalAsyncLoadState());
+}
+
 bool SpawnReplica(UObject* context, EnemyReplica& r, uint32_t entity, const FVector& at) {
     static UObject* meshClass = FindClass("SkeletalMesh");
     std::vector<UObject*> assets;
-    for (const auto& path : r.paths) {
+    std::vector<size_t> assetPathIndices;
+    for (size_t meshIndex = 0; meshIndex < r.paths.size(); ++meshIndex) {
+        const auto& path = r.paths[meshIndex];
         auto asset = FindObject(path.c_str(), meshClass);
         if (!asset) {
+            if (r.friendly && g_cfg.companionResourceTrace)
+                TraceCompanionResource(entity, meshIndex, "resolve", path, nullptr, nullptr);
             RequestAssetLoad(path);
             if (!r.missingLogged) Log("enemies: replica %u skipped; %s is not loaded on this machine", entity, path.c_str());
             r.missingLogged = true;
@@ -4935,11 +4985,18 @@ bool SpawnReplica(UObject* context, EnemyReplica& r, uint32_t entity, const FVec
             continue;
         }
         assets.push_back(asset);
+        assetPathIndices.push_back(meshIndex);
+        if (r.friendly && g_cfg.companionResourceTrace)
+            TraceCompanionResource(entity, meshIndex, "resolve", path, asset, nullptr);
     }
     r.actor = SpawnMeshActor(context, at);
     if (!r.actor) return false;
     r.pose = CreatePoseableComponent(r.actor);
-    bool ok = r.pose && Call(r.pose, "SetSkeletalMesh").set("NewMesh", assets[0]).invoke() && r.writer.Attach(r.pose);
+    bool meshSet = r.pose && Call(r.pose, "SetSkeletalMesh").set("NewMesh", assets[0]).invoke();
+    if (r.friendly && g_cfg.companionResourceTrace)
+        TraceCompanionResource(entity, assetPathIndices[0], "component", r.paths[assetPathIndices[0]], assets[0],
+                               r.pose);
+    bool ok = meshSet && r.writer.Attach(r.pose);
     if (!ok) {
         Log("enemies: replica %u could not create a poseable %s", entity, Name(assets[0]).c_str());
         DestroyReplica(r);
@@ -4947,8 +5004,11 @@ bool SpawnReplica(UObject* context, EnemyReplica& r, uint32_t entity, const FVec
     }
     for (size_t i = 1; i < assets.size(); ++i) {
         auto part = CreatePoseableComponent(r.actor);
-        if (part && Call(part, "SetSkeletalMesh").set("NewMesh", assets[i]).invoke() &&
-            Call(part, "SetMasterPoseComponent").set("NewMasterBoneComponent", r.pose).invoke())
+        bool partMeshSet = part && Call(part, "SetSkeletalMesh").set("NewMesh", assets[i]).invoke();
+        if (r.friendly && g_cfg.companionResourceTrace)
+            TraceCompanionResource(entity, assetPathIndices[i], "component", r.paths[assetPathIndices[i]],
+                                   assets[i], part);
+        if (partMeshSet && Call(part, "SetMasterPoseComponent").set("NewMasterBoneComponent", r.pose).invoke())
             r.parts.push_back(part);
     }
     r.incomplete = assets.size() < r.paths.size();
@@ -8109,6 +8169,7 @@ Config LoadConfig(const std::wstring& ini) {
     c.hostSave = GetPrivateProfileIntW(L"Coop", L"HostSave", 1, ini.c_str()) != 0;
     c.debugTools = GetPrivateProfileIntW(L"Coop", L"DebugTools", 0, ini.c_str()) != 0;
     c.pawnEnemies = GetPrivateProfileIntW(L"Research", L"PawnEnemies", 0, ini.c_str()) != 0;
+    c.companionResourceTrace = GetPrivateProfileIntW(L"Research", L"CompanionResourceTrace", 0, ini.c_str()) != 0;
     c.debugInMissions = GetPrivateProfileIntW(L"Research", L"DebugInMissions", 0, ini.c_str()) != 0;
     c.debugFailSaveGuard =
         c.debugTools && GetPrivateProfileIntW(L"Coop", L"DebugFailSaveGuard", 0, ini.c_str()) != 0;
