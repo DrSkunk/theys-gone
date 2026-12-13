@@ -94,6 +94,21 @@ Each item names where to start and what proves it done. Do not rerun a live
 scenario without a code change or a written hypothesis that a result could
 change the plan.
 
+**Direction (2026-12-13).** Native engine replication (item 3) is the
+long-term architecture. The mod-owned path stays the playable fallback until
+native replication passes every
+[port gate](REPLICATION-HANDOFF.md#follow-up-gates-toward-campaign-co-op).
+Work in this order:
+1. Stability: the immediate blocker below, then the unexplained host faults
+   (far-region replica rebuilds, horde display) and lab startup stalls.
+2. A two-PC Steam baseline of the current core loop (item 2). Native
+   replication must match or beat it.
+3. Native replication: run one decisive loading-screen test (item 3
+   *Next*), then the port gates.
+
+New gameplay features on the mod-owned path (hordes, riding, campaign) wait
+until the item 3 decision unless native replication fails.
+
 **Immediate blocker:** a LAN `catchup` run recorded a guest access
 violation just after a partial companion replica appeared, then the guest
 stopped responding. The preceding `midjoin` survived a similar partial
@@ -241,8 +256,14 @@ adding a readiness guard. If the fault recurs with `asset-loaded=yes`, test
    consistent with actor dispatch followed by singleton dispatch on the
    guest, but do not establish why loading persists
    ([evidence](REPLICATION-RESEARCH.md#native-loading-per-call-dispatch-trace-2026-12-07-one-pc-two-games-steam)).
-   *Next:* identify a teardown-safe way to test whether the loading
-   generator needs continued dispatch; keep the singleton pin enabled.
+   *Stop tracing.* The loading-screen thread has run more than two traces
+   without changing the plan. *Next:* test one hypothesis. If the joining
+   controller's `ABendAmbientGenerator` loading-screen request is completed
+   or suppressed on both games, with the singleton pin kept for teardown,
+   both games leave the loading screen and stay stable. Allow at most two
+   runs. If neither clears the loading screen, record the blocker in the
+   handoff and continue gameplay work on the mod-owned path. Then repeat
+   `native-join` on two PCs early.
    Separately distinguish blocked input from an obstructed movement path.
    Investigate targeting, damage and appearance only after the setup shows
    an active AI and protection is verified.
