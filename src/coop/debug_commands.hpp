@@ -11,8 +11,8 @@ enum class DebugCommand {
     skinCacheState,
     traceOn, traceOff, rideTest, reloadSave, storyProbe, storyDiverge, hitEnemy, netProbe, netListen, netConnect, netDisconnect, netPossess, netTakeover,
     netDiag, netAuto, netNudge, netInput, netWalk, missionWatchOn, missionWatchOff, missionState, missionAct,
-    streamFocus, streamProbe, moveBy, minimapProbe, lookCompanion, levelProbe, materialProbe, vehicleProbe, spawnActor, timeProbe,
-    animMirrorOn, animMirrorBare, animMirrorNodes, animMirrorPawn, animMirrorOff, assetRefs, crowdProbe, spawnTypes, spawnHorde, wakeHorde, closeTutorial, snapshot,
+    streamFocus, streamProbe, moveBy, minimapProbe, lookCompanion, levelProbe, materialProbe, vehicleProbe, vehicleEnter, spawnActor, timeProbe,
+    animMirrorOn, animMirrorBare, animMirrorNodes, animMirrorPawn, animMirrorOff, assetRefs, crowdProbe, spawnTypes, spawnHorde, wakeHorde, showTutorial, showSimpleTutorial, closeTutorial, snapshot,
     leaveSession, hostLan, joinLan, hostSteam, joinSteam, teleport, mainMenu, saveProbe, fastTravel, interact
 };
 
@@ -115,6 +115,7 @@ inline DebugCommand ParseDebugCommand(std::string_view text) {
     if (text == "level-probe") return DebugCommand::levelProbe;
     if (text == "material-probe") return DebugCommand::materialProbe;
     if (text == "vehicle-probe") return DebugCommand::vehicleProbe;
+    if (text == "vehicle-enter") return DebugCommand::vehicleEnter;
     if (text == "spawn-actor") return DebugCommand::spawnActor;
     if (text == "time-probe") return DebugCommand::timeProbe;
     if (text == "anim-mirror-on") return DebugCommand::animMirrorOn;
@@ -127,6 +128,8 @@ inline DebugCommand ParseDebugCommand(std::string_view text) {
     if (text == "spawn-types") return DebugCommand::spawnTypes;
     if (text == "spawn-horde") return DebugCommand::spawnHorde;
     if (text == "wake-horde") return DebugCommand::wakeHorde;
+    if (text == "show-tutorial") return DebugCommand::showTutorial;
+    if (text == "show-simple-tutorial") return DebugCommand::showSimpleTutorial;
     if (text == "close-tutorial") return DebugCommand::closeTutorial;
     if (text == "snapshot") return DebugCommand::snapshot;
     if (text == "leave-session") return DebugCommand::leaveSession;

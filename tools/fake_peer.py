@@ -17,7 +17,7 @@ import struct
 import time
 
 MAGIC = 0x4F434744
-VERSION = 15
+VERSION = 16
 HAS_PAWN = 1
 ALIVE = 1 << 6
 WORLD_STATE = 1 << 8
@@ -30,6 +30,7 @@ PAWN_ENEMIES = 1 << 15  # [Research] PawnEnemies on the sender
 LEAVING = 1  # StatePacket.extra: goodbye; the sender ends or leaves the session
 FLASHLIGHT = 2  # StatePacket.extra: the sender's flashlight is on
 SLEEPING = 4  # StatePacket.extra: a guest's bed fast-forwards its clock (world_time_of_day)
+CROWD_DISPLAY = 8  # Both: opt in to the research-only horde display experiment
 STORY_MAGIC = 0x54534D44
 STORY_VERSION = 4
 STORY_FORMAT = '<IHBBIIIIHHI'
@@ -363,7 +364,7 @@ def decode(data):
     damage, bx, by, bz, bp, byaw, br = values[20:27]
     jacket, trousers, cap_color, cap, attack_kind, health, actions, weapon_type, shot_sequence = values[27:36]
     world_time_of_day, world_relative_time, world_weather, world_transition_rate, story_mission, extra = values[36:]
-    if magic != MAGIC or version != VERSION or flags & ~0xFFFF or extra & ~(LEAVING | FLASHLIGHT | SLEEPING) or (
+    if magic != MAGIC or version != VERSION or flags & ~0xFFFF or extra & ~(LEAVING | FLASHLIGHT | SLEEPING | CROWD_DISPLAY) or (
             extra & LEAVING and (flags or extra != LEAVING)):
         return None
     if any(not math.isfinite(v) or abs(v) > 1e8 for v in (x, y, z, yaw, pitch, vx, vy, vz, damage,

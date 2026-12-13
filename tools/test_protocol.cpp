@@ -6,6 +6,7 @@
 #include "../src/coop/debug_commands.hpp"
 #include "../src/coop/pose.hpp"
 #include "../src/coop/enemy.hpp"
+#include "../src/coop/crowd.hpp"
 #include "../src/coop/vehicle.hpp"
 #include "../src/coop/gear.hpp"
 #include "../src/coop/story.hpp"
@@ -20,6 +21,7 @@
 #include "../src/coop/menu_time.hpp"
 #include "../src/coop/regroup.hpp"
 #include "../src/coop/sleep.hpp"
+#include "../src/coop/tutorial_sync.hpp"
 
 #include <cassert>
 #include <cstring>
@@ -443,6 +445,83 @@ void TestPose() {
         assert(BodyBoneSubset(body, parents, false) == expected);
         assert(BodyBoneSubset(body, parents, true).size() == body.size());
     }
+}
+
+void TestCrowdPackets() {
+    using namespace coop;
+    float origin[3]{120000.f, -250000.f, 500.f};
+    const std::string mesh = "/Game/Test/mesh.mesh", animation = "/Game/Test/run.run";
+    std::vector<CrowdMember> members;
+    for (uint16_t i = 0; i < 120; ++i)
+        members.push_back({static_cast<uint16_t>(0x8000 + i),
+                           {origin[0] + i * 31.f, origin[1] - i * 19.f, origin[2] + i * 3.f},
+                           static_cast<float>(i * 13)});
+    std::vector<std::vector<char>> packets;
+    assert(EncodeCrowd(7, 42, origin, mesh, animation, members, packets));
+    assert(packets.size() == 2);
+    assert(packets[0].size() == sizeof(CrowdHeader) + 80 * sizeof(CrowdWireMember));
+    assert(packets[1].size() == sizeof(CrowdHeader) + 40 * sizeof(CrowdWireMember));
+
+    CrowdAssembler assembly;
+    CrowdSnapshot received;
+    assert(!assembly.Push(packets[1].data(), static_cast<int>(packets[1].size()), 7, received));
+    assert(received.members.empty());
+    assert(assembly.Push(packets[0].data(), static_cast<int>(packets[0].size()), 7, received));
+    assert(received.mesh == mesh && received.animation == animation);
+    assert(received.members.size() == members.size());
+    for (size_t i = 0; i < members.size(); ++i) {
+        assert(received.members[i].handle == members[i].handle);
+        for (size_t axis = 0; axis < 3; ++axis)
+            assert(std::fabs(received.members[i].position[axis] - members[i].position[axis]) <= 5.f);
+        float difference = std::fabs(received.members[i].yaw - std::fmod(members[i].yaw, 360.f));
+        assert(std::min(difference, 360.f - difference) < 0.01f);
+    }
+    assert(!assembly.Push(packets[0].data(), static_cast<int>(packets[0].size()), 7, received));
+    assert(!assembly.Push(packets[0].data(), static_cast<int>(packets[0].size()), 8, received));
+
+    assert(EncodeCrowd(7, 43, origin, mesh, animation, members, packets));
+    assert(!assembly.Push(packets[0].data(), static_cast<int>(packets[0].size()), 7, received));
+    assert(received.members.size() == 120);
+    assert(EncodeCrowd(7, 44, origin, "", "", {}, packets));
+    assert(assembly.Push(packets[0].data(), static_cast<int>(packets[0].size()), 7, received));
+    assert(received.members.empty());
+    assert(!assembly.Push(packets[0].data(), static_cast<int>(packets[0].size()) - 1, 7, received));
+
+    assert(EncodeCrowd(7, 45, origin, mesh, animation, members, packets));
+    auto invalid = packets[0];
+    CrowdHeader header{};
+    std::memcpy(&header, invalid.data(), sizeof header);
+    header.parts = 1;
+    std::memcpy(invalid.data(), &header, sizeof header);
+    CrowdHeader decoded{};
+    std::vector<CrowdMember> partial;
+    assert(!DecodeCrowd(invalid.data(), static_cast<int>(invalid.size()), decoded, partial));
+    invalid = packets[0];
+    CrowdWireMember entry{};
+    std::memcpy(&entry, invalid.data() + sizeof(CrowdHeader), sizeof entry);
+    entry.handle = kInvalidCrowdHandle;
+    std::memcpy(invalid.data() + sizeof(CrowdHeader), &entry, sizeof entry);
+    assert(!DecodeCrowd(invalid.data(), static_cast<int>(invalid.size()), decoded, partial));
+    invalid = packets[1];
+    std::memcpy(&entry, packets[0].data() + sizeof(CrowdHeader), sizeof entry);
+    std::memcpy(invalid.data() + sizeof(CrowdHeader), &entry, sizeof entry);
+    assert(!assembly.Push(packets[0].data(), static_cast<int>(packets[0].size()), 7, received));
+    assert(!assembly.Push(invalid.data(), static_cast<int>(invalid.size()), 7, received));
+    assert(received.members.empty());
+
+    members[1].handle = members[0].handle;
+    assert(!EncodeCrowd(7, 46, origin, mesh, animation, members, packets) && packets.empty());
+    members[1].handle = 0x8001;
+    members[0].position[0] = std::numeric_limits<float>::quiet_NaN();
+    assert(!EncodeCrowd(7, 46, origin, mesh, animation, members, packets));
+    members[0].position[0] = origin[0] + 327680.f;
+    assert(!EncodeCrowd(7, 46, origin, mesh, animation, members, packets));
+
+    assembly.Clear();
+    assert(EncodeCrowd(7, 0xffffffffu, origin, "", "", {}, packets));
+    assert(assembly.Push(packets[0].data(), static_cast<int>(packets[0].size()), 7, received));
+    assert(EncodeCrowd(7, 0, origin, "", "", {}, packets));
+    assert(assembly.Push(packets[0].data(), static_cast<int>(packets[0].size()), 7, received));
 }
 
 void TestEnemy() {
@@ -1729,7 +1808,52 @@ void TestSleep() {
     assert(NextDay(23.8f, 0.4f) && !NextDay(13.0f, 14.0f));
 }
 
+void TestTutorialSync() {
+    using namespace coop;
+    assert(TutorialBlocksPause(kTutorialMulti));
+    assert(!TutorialBlocksPause(kTutorialSimple));
+    assert(!TutorialBlocksPause(kTutorialClosed));
+    TutorialSyncPacket packet{};
+    packet.magic = kTutorialSyncMagic;
+    packet.version = kTutorialSyncVersion;
+    packet.kind = kTutorialMulti;
+    packet.session = 4;
+    packet.targetSession = 8;
+    packet.sequence = 12;
+    std::snprintf(packet.assetPath, sizeof packet.assetPath, "%s",
+                  "/Game/Tutorials/Tutorial_HordeBehavior.Tutorial_HordeBehavior");
+    TutorialSyncPacket decoded{};
+    assert(DecodeTutorialSync(reinterpret_cast<const char*>(&packet), sizeof packet, decoded));
+    assert(decoded.session == 4 && decoded.targetSession == 8 && decoded.sequence == 12);
+    assert(decoded.kind == kTutorialMulti &&
+           std::strcmp(decoded.assetPath, packet.assetPath) == 0);
+
+    packet.sequence = 13;
+    packet.kind = kTutorialSimple;
+    std::snprintf(packet.assetPath, sizeof packet.assetPath, "%s", "/Game/Tutorials/T.T");
+    assert(DecodeTutorialSync(reinterpret_cast<const char*>(&packet), sizeof packet, decoded));
+    packet.kind = kTutorialClosed;
+    packet.assetPath[0] = '\0';
+    assert(DecodeTutorialSync(reinterpret_cast<const char*>(&packet), sizeof packet, decoded));
+    packet.assetPath[0] = 'x';
+    assert(!DecodeTutorialSync(reinterpret_cast<const char*>(&packet), sizeof packet, decoded));
+    packet.assetPath[0] = '\0';
+    packet.kind = 2;
+    assert(!DecodeTutorialSync(reinterpret_cast<const char*>(&packet), sizeof packet, decoded));
+    packet.kind = kTutorialMulti;
+    std::snprintf(packet.assetPath, sizeof packet.assetPath, "%s", "/Game/T.T");
+    packet.assetPath[0] = 'x';
+    assert(!DecodeTutorialSync(reinterpret_cast<const char*>(&packet), sizeof packet, decoded));
+    std::snprintf(packet.assetPath, sizeof packet.assetPath, "%s", "/Game/T.T");
+    packet.session = 0;
+    assert(!DecodeTutorialSync(reinterpret_cast<const char*>(&packet), sizeof packet, decoded));
+    assert(NewerSequence(1, UINT32_MAX));
+    assert(!NewerSequence(UINT32_MAX, 1));
+    assert(!DecodeTutorialSync(reinterpret_cast<const char*>(&packet), sizeof packet - 1, decoded));
+}
+
 int main() {
+    TestTutorialSync();
     TestSleep();
     TestRegroup();
     TestWheelTimePolicy();
@@ -1743,6 +1867,7 @@ int main() {
     TestSaveSync();
     TestPose();
     TestSteamAbi();
+    TestCrowdPackets();
     TestEnemy();
     TestVehicle();
     TestGear();
@@ -1776,6 +1901,8 @@ int main() {
     assert(coop::ParseDebugCommand("ui-probe") == DebugCommand::uiProbe);
     assert(coop::ParseDebugCommand("dump-reflection") == DebugCommand::dumpReflection);
     assert(coop::ParseDebugCommand("dump-objects") == DebugCommand::dumpObjects);
+    assert(coop::ParseDebugCommand("show-tutorial") == DebugCommand::showTutorial);
+    assert(coop::ParseDebugCommand("show-simple-tutorial") == DebugCommand::showSimpleTutorial);
     assert(coop::ParseDebugCommand("skin-cache-state") == DebugCommand::skinCacheState);
     assert(coop::ParseDebugCommand("trace-on") == DebugCommand::traceOn);
     assert(coop::ParseDebugCommand("trace-off") == DebugCommand::traceOff);
@@ -1808,6 +1935,7 @@ int main() {
     assert(coop::ParseDebugCommand("level-probe") == DebugCommand::levelProbe);
     assert(coop::ParseDebugCommand("material-probe") == DebugCommand::materialProbe);
     assert(coop::ParseDebugCommand("vehicle-probe") == DebugCommand::vehicleProbe);
+    assert(coop::ParseDebugCommand("vehicle-enter") == DebugCommand::vehicleEnter);
     assert(coop::ParseDebugCommand("spawn-actor") == DebugCommand::spawnActor);
     assert(coop::ParseDebugCommand("time-probe") == DebugCommand::timeProbe);
     assert(coop::ParseDebugCommand("anim-mirror-on") == DebugCommand::animMirrorOn);
@@ -1931,7 +2059,9 @@ int main() {
     assert(coop::DecodeState(data, sizeof packet, decoded) && decoded.extra == coop::kLeaving);
     packet.extra = coop::kLeaving | coop::kFlashlight;
     assert(!coop::DecodeState(data, sizeof packet, decoded));
-    packet.extra = 1 << 3;
+    packet.extra = coop::kCrowdDisplay;
+    assert(coop::DecodeState(data, sizeof packet, decoded) && (decoded.extra & coop::kCrowdDisplay));
+    packet.extra = 1 << 4;
     assert(!coop::DecodeState(data, sizeof packet, decoded));
     // A sleeping guest sends its own clock, never alongside the host's world state.
     packet.extra = coop::kSleeping;

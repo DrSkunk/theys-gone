@@ -7,7 +7,7 @@
 namespace coop {
 
 constexpr uint32_t kMagic = 0x4F434744; // "DGCO"
-constexpr uint16_t kProtocolVersion = 15;
+constexpr uint16_t kProtocolVersion = 16;
 
 enum StateFlags : uint16_t {
     kHasPawn = 1 << 0,
@@ -35,6 +35,7 @@ enum ExtraFlags : uint8_t {
     kLeaving = 1 << 0,    // goodbye: the sender is ending or leaving the session; flags must be 0 and nothing else applies
     kFlashlight = 1 << 1, // the sender's flashlight is on
     kSleeping = 1 << 2,   // guest (v15): its bed fast-forwards the clock; worldTimeOfDay carries its time of day
+    kCrowdDisplay = 1 << 3, // both (v16): opt in to the research-only horde display experiment
 };
 
 struct SessionOptions {
@@ -111,7 +112,7 @@ inline bool DecodeState(const char* data, int len, StatePacket& out) {
         (out.flags & ~(kHasPawn | kInVehicle | kHasBike | kPassenger | kFriendlyFire |
                        kAcceptPassengers | kAlive | kSyncBikes | kWorldState | kSyncEnemies | kSeparated | kMenuPause |
                        kHostSave | kObjectiveSync | kFreeRoam | kPawnEnemies))) return false;
-    if (out.extra & ~(kLeaving | kFlashlight | kSleeping)) return false;
+    if (out.extra & ~(kLeaving | kFlashlight | kSleeping | kCrowdDisplay)) return false;
     if ((out.extra & kLeaving) && (out.flags != 0 || out.extra != kLeaving)) return false;
     const float values[] = {out.pos[0], out.pos[1], out.pos[2], out.yaw, out.pitch,
                             out.vel[0], out.vel[1], out.vel[2], out.bikePos[0], out.bikePos[1], out.bikePos[2],

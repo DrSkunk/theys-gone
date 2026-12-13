@@ -365,17 +365,18 @@ public:
         if (translations_.size() > 4096) translations_.clear();
         for (uint8_t i = 0; i < h.count; ++i) {
             const auto& wire = packet.bones[i];
+            const uint32_t name = wire.name;
             auto& bone = frame->bones[base + i];
             if (BoneHasTranslation(wire)) {
                 DecodeBone(wire, bone);
-                translations_[wire.name] = bone.t;
-            } else if (auto known = translations_.find(wire.name); known != translations_.end()) {
+                translations_[name] = bone.t;
+            } else if (auto known = translations_.find(name); known != translations_.end()) {
                 bone.t = known->second;
                 DecodeBone(wire, bone);
             } else {
                 continue; // translation unknown until the next keyframe: leave the bone to the receiver's mesh
             }
-            frame->names[base + i] = wire.name;
+            frame->names[base + i] = name;
         }
         while (frames_.size() > 16) frames_.pop_front();
         lastArrival_ = arrival;

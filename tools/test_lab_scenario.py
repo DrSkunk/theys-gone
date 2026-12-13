@@ -310,6 +310,25 @@ class GuardBurstTests(unittest.TestCase):
 
 
 class CrowdTransformTests(unittest.TestCase):
+    def test_display_assets_require_a_single_complete_selection(self):
+        log = "research: crowd display assets mesh=/Game/Mesh animation=/Game/Run\n"
+        self.assertEqual(scenario.crowd_display_assets(log), [("/Game/Mesh", "/Game/Run")])
+        self.assertFalse(scenario.crowd_display_assets_stable("", "")[0])
+        self.assertTrue(scenario.crowd_display_assets_stable("", log)[0])
+        self.assertTrue(scenario.crowd_display_assets_stable(log, "")[0])
+        self.assertFalse(scenario.crowd_display_assets_stable(log, log.replace("Mesh", "Other"))[0])
+        self.assertFalse(scenario.crowd_display_assets_stable(log, log.replace("/Game/Run", "unavailable"))[0])
+
+    def test_display_matches_same_sequence_and_handle_and_measures_error(self):
+        source = "\n".join(f"horde-display: source sequence=5 handle={i} pos={i} 0 0" for i in range(120))
+        replicas = "\n".join(f"horde-display: replica sequence=5 handle={i} pos={i + 3} 4 0" for i in range(120))
+        self.assertEqual(scenario.crowd_display_match(source, replicas), (120, 5, 5.0))
+        self.assertIsNone(scenario.crowd_display_match(source, replicas.replace("sequence=5", "sequence=10")))
+        duplicate = replicas + "\nhorde-display: replica sequence=5 handle=0 pos=0 0 0"
+        self.assertIsNone(scenario.crowd_display_match(source, duplicate))
+        partial = "\n".join(replicas.splitlines()[:99])
+        self.assertEqual(scenario.crowd_display_match(source, partial), (99, 5, 5.0))
+
     def test_reads_manager_spawn_position_and_component_match(self):
         log = (
             "horde-spawn-probe: target 1 2 3; baseline 4000 cm; handle 32888 API 25 cm; "
@@ -378,6 +397,229 @@ class CrowdTransformTests(unittest.TestCase):
                 self.assertEqual([item.state for item in poi_checks], ["SKIP"])
 
 
+class TutorialTraceTests(unittest.TestCase):
+    def test_census_requires_a_named_loaded_multi_page_asset(self):
+        for census, expected in (("COUNT      2 BendTutorialMultiData\n", "SKIP"),
+                                 ("OBJ BendTutorialMultiData /Game/Tutorial.Asset\n", "PASS")):
+            with self.subTest(census=census), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "TheysGone-objects.txt").write_text(census, encoding="utf-8")
+                lab = mock.Mock()
+                lab.win64.return_value = root
+                lab.out = root / "archive"
+                lab.out.mkdir()
+                lab.debug.return_value = (True, "written")
+                checks = scenario.Checks()
+                with mock.patch.object(scenario, "start_host", return_value=True):
+                    scenario.scenario_tutorial_census(lab, checks)
+                states = {item.name: item.state for item in checks.items}
+                self.assertEqual(states["loaded multi-page tutorial assets identified"], expected)
+                self.assertEqual(states["tutorial display and pause"], "SKIP")
+                self.assertEqual(checks.gameplay_verdict(), "INCOMPLETE")
+
+    def test_display_calls_require_a_recorded_tutorial_display_event(self):
+        log = (
+            "mission call +1.25s TutorialLibrary.DisplayTutorialMultiByName on Default "
+            "(TutorialName='FightOrFlight', HiddenTutorial=false)\n"
+            "mission call +1.30s UI_TutorialPanel_C.OnTutorialClosedPressed on Panel ()\n"
+            "other DisplayTutorialMultiByName\n"
+        )
+        self.assertEqual(len(scenario.tutorial_display_calls(log)), 1)
+        self.assertIn("TutorialName='FightOrFlight'", scenario.tutorial_display_calls(log)[0])
+        self.assertEqual(scenario.tutorial_display_calls(""), [])
+        self.assertEqual(scenario.tutorial_display_calls("mission call +1s X.DisplayTutorialMultiExtra on X ()\n"), [])
+
+    def test_pause_comparison_distinguishes_failures_from_missing_samples(self):
+        checks = scenario.Checks()
+        expected = {"host": True, "guest": True}
+        self.assertTrue(scenario.check_tutorial_pause(checks, "pause", expected, expected))
+        self.assertEqual(checks.items[-1].state, "PASS")
+        self.assertFalse(scenario.check_tutorial_pause(checks, "pause", {"host": True, "guest": False}, expected))
+        self.assertEqual(checks.items[-1].state, "FAIL")
+        self.assertFalse(scenario.check_tutorial_pause(checks, "pause", {"host": True, "guest": None}, expected))
+        self.assertEqual(checks.items[-1].state, "SKIP")
+
+    def test_failed_begin_still_attempts_to_restore_both_debug_sessions(self):
+        lab = mock.Mock()
+        lab.debug.side_effect = [(True, "begun"), (True, "protected"), (False, "begin failed"),
+                                 (True, "closed"), (True, "host restored"), (True, "guest restored")]
+        checks = scenario.Checks()
+        with (mock.patch.object(scenario, "start_host", return_value=True),
+              mock.patch.object(scenario, "start_guest", return_value=True),
+              mock.patch.object(scenario, "check_joined", return_value=True)):
+            scenario.scenario_tutorial_trace(lab, checks)
+        self.assertIn(mock.call("host", "end", timeout=40), lab.debug.call_args_list)
+        self.assertIn(mock.call("guest", "end", timeout=40), lab.debug.call_args_list)
+        self.assertEqual(checks.gameplay_verdict(), "FAIL")
+
+    def test_failed_watch_start_is_followed_by_watch_stop_and_restore(self):
+        lab = mock.Mock()
+        lab.debug.side_effect = [(True, "begun"), (True, "protected"), (True, "begun"), (True, "protected"),
+                                 (False, "watch timed out"), (True, "closed"), (True, "watch stopped"),
+                                 (True, "host restored"), (True, "guest restored")]
+        checks = scenario.Checks()
+        with (mock.patch.object(scenario, "start_host", return_value=True),
+              mock.patch.object(scenario, "start_guest", return_value=True),
+              mock.patch.object(scenario, "check_joined", return_value=True),
+              mock.patch.object(scenario, "native_pause_sample", return_value=False)):
+            scenario.scenario_tutorial_trace(lab, checks)
+        self.assertIn(mock.call("host", "mission-watch-off"), lab.debug.call_args_list)
+        self.assertIn(mock.call("host", "end", timeout=40), lab.debug.call_args_list)
+        self.assertIn(mock.call("guest", "end", timeout=40), lab.debug.call_args_list)
+        self.assertEqual(checks.gameplay_verdict(), "FAIL")
+
+    def test_missing_popup_cannot_pass_pause_or_resume_checks(self):
+        lab = mock.Mock()
+        lab.debug.return_value = (True, "ok")
+        lab.log_text.return_value = ""
+        lab.shot.return_value = True
+        checks = scenario.Checks()
+        with (mock.patch.object(scenario, "start_host", return_value=True),
+              mock.patch.object(scenario, "start_guest", return_value=True),
+              mock.patch.object(scenario, "check_joined", return_value=True),
+              mock.patch.object(scenario, "native_pause_sample", return_value=False),
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.scenario_tutorial_trace(lab, checks)
+        states = {item.name: item.state for item in checks.items}
+        self.assertEqual(states["host dismisses a visible tutorial"], "FAIL")
+        self.assertEqual(states["both games pause for the host tutorial"], "SKIP")
+        self.assertEqual(states["both games resume after host dismissal"], "SKIP")
+        self.assertEqual(checks.gameplay_verdict(), "FAIL")
+
+    def test_direct_display_does_not_claim_a_natural_invocation(self):
+        lab = mock.Mock()
+        lab.debug.return_value = (True, "ok")
+        lab.log_text.return_value = ""
+        lab.shot.return_value = True
+        checks = scenario.Checks()
+        with (mock.patch.object(scenario, "start_host", return_value=True),
+              mock.patch.object(scenario, "start_guest", return_value=True),
+              mock.patch.object(scenario, "check_joined", return_value=True),
+              mock.patch.object(scenario, "native_pause_sample", return_value=False),
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.scenario_tutorial_display(lab, checks)
+        lab.debug.assert_any_call("host", "show-tutorial")
+        states = {item.name: item.state for item in checks.items}
+        self.assertEqual(states["natural tutorial display invocation"], "SKIP")
+        self.assertEqual(states["host dismisses a visible tutorial"], "FAIL")
+
+    def test_pair_detects_resume_after_either_first_dismissal(self):
+        lab = mock.Mock()
+        logs = {"host": "", "guest": ""}
+
+        def debug(name, command, **_kwargs):
+            if command in ("show-tutorial", "show-simple-tutorial"):
+                logs["host"] += "tutorial sync: local opened /Game/Tutorials/T.T\n"
+                logs["guest"] += "tutorial sync: mirrored /Game/Tutorials/T.T\n"
+            if command == "close-tutorial":
+                logs[name] += "close-tutorial: 1 of 1 tutorial panels closed\n"
+            return True, "ok"
+
+        lab.debug.side_effect = debug
+        lab.log_text.side_effect = lambda name: logs[name]
+        lab.shot.return_value = True
+        checks = scenario.Checks()
+        pauses = [False, False, True, True, True, True, False, False,
+                  True, True, True, True, False, False]
+        with (mock.patch.object(scenario, "start_host", return_value=True),
+              mock.patch.object(scenario, "start_guest", return_value=True),
+              mock.patch.object(scenario, "check_joined", return_value=True),
+              mock.patch.object(scenario, "native_pause_sample", side_effect=pauses),
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.scenario_tutorial_pair(lab, checks)
+        lab.debug.assert_any_call("host", "show-tutorial")
+        states = {item.name: item.state for item in checks.items}
+        self.assertEqual(states["guest first: guest mirrors the host tutorial"], "PASS")
+        self.assertEqual(states["host first: guest mirrors the host tutorial"], "PASS")
+        self.assertEqual(states["guest first: both games remain paused until second dismissal"], "PASS")
+        self.assertEqual(states["host first: both games remain paused until second dismissal"], "PASS")
+        self.assertEqual(states["guest first: both games resume after second dismissal"], "PASS")
+        self.assertEqual(states["host first: both games resume after second dismissal"], "PASS")
+
+    def test_simple_tutorial_pair_uses_the_simple_display_diagnostic(self):
+        lab = mock.Mock()
+        lab.debug.return_value = (True, "ok")
+        lab.log_text.return_value = ""
+        lab.shot.return_value = True
+        checks = scenario.Checks()
+        with (mock.patch.object(scenario, "start_host", return_value=True),
+              mock.patch.object(scenario, "start_guest", return_value=True),
+              mock.patch.object(scenario, "check_joined", return_value=True),
+              mock.patch.object(scenario, "native_pause_sample", return_value=False),
+              mock.patch.object(scenario, "wait_log", return_value="tutorial sync: observed"),
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.scenario_tutorial_simple_pair(lab, checks)
+        lab.debug.assert_any_call("host", "show-simple-tutorial")
+        states = {item.name: item.state for item in checks.items}
+        self.assertEqual(states["guest mirrors the simple tutorial hint"], "PASS")
+        self.assertEqual(states["both games remain unpaused for a simple tutorial hint"], "PASS")
+
+
+class PassengerPairScenarioTests(unittest.TestCase):
+    def test_pair_checks_both_prompts_and_restores_guest_after_dismount(self):
+        lab = mock.Mock(transport="lan", out=Path("/tmp"))
+        lab.log_text.return_value = (
+            "[time] vehicles: BP_bike04Drifter_C /Game/Vehicles/Bikes/BP_bike04Drifter "
+            "1 m, driver none, chassis /Game/Vehicles/Bikes/Models/Bike"
+        )
+        lab.debug.return_value = (True, "ok")
+        lab.shot.return_value = True
+        lab.sh.return_value.returncode = 0
+        lab.wait_for.side_effect = [
+            {"connected": True, "peer": {"flags": scenario.STATE_IN_VEHICLE |
+                                                     scenario.STATE_ACCEPT_PASSENGERS | scenario.STATE_ALIVE}},
+            {"connected": True, "peer": {"flags": scenario.STATE_PASSENGER}},
+            {"connected": True, "peer": {"flags": 0}},
+        ]
+        checks = scenario.Checks()
+        with (mock.patch.object(scenario, "start_host", return_value=True) as start_host,
+              mock.patch.object(scenario, "start_guest", return_value=True),
+              mock.patch.object(scenario, "check_joined", return_value=True),
+              mock.patch.object(scenario, "LATE_SAVE", Path(__file__)),
+              mock.patch.object(scenario, "wait_log", return_value="passenger event observed"),
+              mock.patch.object(scenario, "screenshot_text", side_effect=["RIDE WITH HOST", "GET OFF"]),
+              mock.patch.object(scenario.time, "sleep")):
+            scenario.scenario_passenger_pair(lab, checks)
+            start_host.assert_called_once_with(lab, checks, save=Path(__file__))
+        lab.debug.assert_any_call("host", "vehicle-enter")
+
+        inputs = [call.args[:3] for call in lab.sh.call_args_list]
+        self.assertEqual(inputs, [
+            ("hold", "guest", "F9"),
+            ("hold", "guest", "F9"),
+        ])
+        states = {item.name: item.state for item in checks.items}
+        self.assertEqual(states["host has a nearby bike actor to mount"], "PASS")
+        self.assertEqual(states["host captures the nearby bike before mounting"], "PASS")
+        self.assertEqual(states["host enters the bike through its native driver seat"], "PASS")
+        self.assertEqual(states["host captures the bike after native entry"], "PASS")
+        self.assertEqual(states["guest observes the host riding and offering the passenger seat"], "PASS")
+        self.assertEqual(states["guest sees the Ride with Host prompt"], "PASS")
+        self.assertEqual(states["guest boards the host's passenger seat"], "PASS")
+        self.assertEqual(states["guest sees the Get off prompt"], "PASS")
+        self.assertEqual(states["guest dismounts and restores native state"], "PASS")
+
+    def test_pair_skips_when_nearby_bike_is_unknown_or_has_no_mount_range(self):
+        lab = mock.Mock(transport="lan", out=Path("/tmp"))
+        lab.log_text.return_value = "\n".join((
+            "[time] vehicles: BP_bike04Drifter_C /Game/Vehicles/Bikes/BP_bike04Drifter "
+            "1 m, driver unknown, chassis /Game/Vehicles/Bikes/Models/Bike",
+            "[time] vehicles: BP_bike04Drifter_C /Game/Vehicles/Bikes/BP_bike04Drifter "
+            "20 m, driver none, chassis /Game/Vehicles/Bikes/Models/Bike",
+        ))
+        lab.debug.return_value = (True, "ok")
+        checks = scenario.Checks()
+        with (mock.patch.object(scenario, "LATE_SAVE", Path(__file__)),
+              mock.patch.object(scenario, "start_host", return_value=True),
+              mock.patch.object(scenario, "start_guest") as start_guest):
+            scenario.scenario_passenger_pair(lab, checks)
+
+        states = {item.name: item.state for item in checks.items}
+        self.assertEqual(states["host has a nearby bike actor to mount"], "SKIP")
+        start_guest.assert_not_called()
+        lab.shot.assert_not_called()
+
+
 class SteamPairTests(unittest.TestCase):
     def test_public_lobby_needs_an_owned_settled_public_lobby(self):
         hosting = {"kind": "steam", "steam": {"owner": True, "visibility": "public", "lobby": "109775241058543776",
@@ -438,6 +680,8 @@ class SteamPairTests(unittest.TestCase):
         variant(mock.Mock(transport="lan"), None)
         self.assertEqual(seen, ["steam"])
         self.assertIn("steam-coop", scenario.SCENARIOS)
+        self.assertIn("steam-tutorial-pair", scenario.SCENARIOS)
+        self.assertIn("steam-tutorial-simple-pair", scenario.SCENARIOS)
 
 
 class NativeReadinessTests(unittest.TestCase):
@@ -1006,7 +1250,8 @@ class NativeJoinProbeTests(unittest.TestCase):
         removed = "research: ambient trace removed\n"
         for trace in (start + tick + final + removed + start,
                       start + tick + final.replace("Generator one", "Generator two") + removed,
-                      start + tick + final):
+                      start + tick + final,
+                      start + tick + final + removed + "research: ambient trace could not be removed: Tick slot changed\n"):
             with self.subTest(trace=trace):
                 lab.log_text.return_value = trace
                 scenario.check_native_loading_tick_context(lab, checks, "host")
@@ -1026,6 +1271,72 @@ class NativeJoinProbeTests(unittest.TestCase):
         lab.log_text.return_value = start + tick + final.replace(" actor-tick=false", "") + removed
         scenario.check_native_loading_tick_context(lab, checks, "host")
         self.assertEqual([item.state for item in checks.items[-2:]], ["PASS", "SKIP"])
+
+    def test_native_loading_checks_accept_extended_trace_and_ignore_local_generator(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        lab.log_text.return_value = (
+            "research: ProcessEvent trace started\n"
+            "research: ambient local state +1.000s generator=[Local generator] stateRaw=3 startedRaw=1 "
+            "sample=tick world-singleton=same local-generator=same world-local=same actor-tick=true "
+            "caller: exe+0x262372d target=local tick-calls=1 last-delta=0.0160\n"
+            "research: ambient loading state +4.500s generator=[Loading generator] stateRaw=2 startedRaw=1 "
+            "sample=tick world-singleton=same local-generator=other world-local=other actor-tick=true "
+            "caller: exe+0x262372d target=loading tick-calls=1 last-delta=0.0160\n"
+            "research: ambient loading state +36.500s generator=[Loading generator] stateRaw=3 startedRaw=1 "
+            "sample=trace-off world-singleton=other local-generator=other world-local=same actor-tick=true "
+            "caller: target=loading tick-calls=1 last-delta=0.0160\n"
+            "research: ambient trace removed\n"
+        )
+        scenario.check_native_loading_state_samples(lab, checks, "host")
+        scenario.check_native_loading_tick_context(lab, checks, "host")
+        self.assertEqual([item.state for item in checks.items], ["PASS", "PASS", "PASS"])
+        self.assertIn("Loading generator", checks.items[0].detail)
+        self.assertIn("stateRaw=2->3", checks.items[0].detail)
+
+    def test_native_loading_tick_timing_classifies_hooked_calls_around_pin(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        lab.log_text.return_value = (
+            "research: ProcessEvent trace started\n"
+            "research: ambient loading tick generator=[Generator] call=1 enter=+4.600000s exit=+4.610000s "
+            "world-enter=same world-exit=same caller: exe+0x262372d\n"
+            "research: trace controller singleton pin enter=+4.700000s exit=+4.700100s\n"
+            "research: ambient loading tick generator=[Generator] call=2 enter=+4.690000s exit=+4.710000s "
+            "world-enter=same world-exit=other caller: exe+0x262372d\n"
+            "research: ambient loading tick generator=[Generator] call=3 enter=+4.800000s exit=+4.810000s "
+            "world-enter=other world-exit=other caller: exe+0x294eaeb\n"
+            "research: ambient loading state +5.000s generator=[Generator] stateRaw=3 startedRaw=1 "
+            "sample=trace-off world-singleton=other local-generator=other world-local=same actor-tick=true "
+            "caller: target=loading tick-calls=3 last-delta=0.0160\n"
+            "research: ambient trace removed\n"
+        )
+        scenario.check_native_loading_tick_timing(lab, checks, "host")
+        self.assertEqual(checks.items[-1].state, "PASS")
+        self.assertIn("3 hooked calls; before=1 overlap=1 after=1", checks.items[-1].detail)
+
+    def test_native_loading_tick_timing_rejects_incomplete_evidence(self):
+        lab, checks = mock.Mock(), scenario.Checks()
+        start = "research: ProcessEvent trace started\n"
+        pin = "research: trace controller singleton pin enter=+4.700000s exit=+4.700100s\n"
+        tick = ("research: ambient loading tick generator=[Generator] call=1 enter=+4.600000s exit=+4.610000s "
+                "world-enter=same world-exit=same caller: exe+0x262372d\n")
+        final = ("research: ambient loading state +5.000s generator=[Generator] stateRaw=3 startedRaw=1 "
+                 "sample=trace-off world-singleton=other local-generator=other world-local=same actor-tick=true "
+                 "caller: target=loading tick-calls=1 last-delta=0.0160\n")
+        removed = "research: ambient trace removed\n"
+        for trace in (start + tick + final + removed,
+                      start + pin + tick + final.replace("tick-calls=1", "tick-calls=2") + removed,
+                      start + pin + tick.replace("exe+0x262372d", "") + final + removed,
+                      start + pin + tick.replace("world-enter=same", "world-enter=unavailable") + final + removed,
+                      start + pin + tick.replace("4.600000", "4.6.00000") + final + removed,
+                      start + pin + pin.replace("4.700000", "4.7.00000") + tick + final + removed,
+                      start + pin + tick + final.replace("+5.000s", "+5.0.00s") + final + removed,
+                      start + pin + tick + final + removed + "ambient loading tick log limit reached\n",
+                      start + pin + tick + final + removed + "ambient trace could not be removed\n",
+                      start + pin + tick + final + removed + start):
+            with self.subTest(trace=trace):
+                lab.log_text.return_value = trace
+                scenario.check_native_loading_tick_timing(lab, checks, "guest")
+                self.assertEqual(checks.items[-1].state, "SKIP")
 
     def test_native_pause_probe_requires_one_fresh_successful_sample(self):
         lab, checks = mock.Mock(), scenario.Checks()
@@ -1956,13 +2267,24 @@ class LabFocusTests(unittest.TestCase):
             instance = root / "host"
             instance.mkdir()
             (instance / "gamescope.log").write_text("Starting Xwayland on :42\n")
+            authority = root / "xauthority"
+            authority.write_text("test authority\n")
+            systemctl = root / "systemctl"
+            systemctl.write_text(
+                '#!/bin/sh\n[ "$1" = --user ] && [ "$2" = show-environment ] || exit 2\n'
+                'printf "XAUTHORITY=%s\\n" "$TEST_XAUTHORITY"\n'
+            )
+            systemctl.chmod(0o755)
             xprop = root / "xprop"
-            xprop.write_text('#!/bin/sh\nprintf "display=%s\\nargs=%s\\n" "$DISPLAY" "$*"\n')
+            xprop.write_text(
+                '#!/bin/sh\nprintf "display=%s\\nauthority=%s\\nargs=%s\\n" "$DISPLAY" "$XAUTHORITY" "$*"\n'
+            )
             xprop.chmod(0o755)
             xdotool = root / "xdotool"
             xdotool.write_text('#!/bin/sh\n[ "$1" = getwindowfocus ] && echo 12345\n')
             xdotool.chmod(0o755)
-            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "THEYS_GONE_LAB": str(root)}
+            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "THEYS_GONE_LAB": str(root),
+                   "TEST_XAUTHORITY": str(authority)}
 
             def focus():
                 return subprocess.run(["bash", str(scenario.LAB_SH), "focus", "host"],
@@ -1971,6 +2293,7 @@ class LabFocusTests(unittest.TestCase):
             normal = focus()
             self.assertEqual(normal.returncode, 0, normal.stderr)
             self.assertIn("display=:42\n", normal.stdout)
+            self.assertIn(f"authority={authority}\n", normal.stdout)
             self.assertIn("GAMESCOPE_FOCUSED_APP", normal.stdout)
             self.assertIn("X_INPUT_FOCUS=12345", normal.stdout)
             self.assertIn("args=-id 12345 WM_CLASS WM_NAME _NET_WM_NAME _NET_WM_PID STEAM_GAME", normal.stdout)

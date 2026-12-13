@@ -79,6 +79,8 @@ inline LifetimeRegistration RegisterLifetimeProperty(LifetimeProperties& propert
 
 bool DumpReflection(const std::wstring& path, std::string& summary);
 bool DumpObjects(const std::wstring& path, std::string& summary);
+bool ShowTutorialProbe(ue::UObject* pawn, std::string& summary);
+bool ShowSimpleTutorialProbe(ue::UObject* pawn, std::string& summary);
 // Reports the engine's built-in networking state: net drivers, roles, replicated actors and properties.
 bool ProbeNetwork(const std::wstring& path, ue::UObject* localPawn, std::string& summary);
 // Phase 1 listen-server experiments: run the engine's own `open` console command.

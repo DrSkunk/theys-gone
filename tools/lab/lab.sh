@@ -87,6 +87,18 @@ x_display() {
     fi
 }
 
+xauthority() {
+    systemctl --user show-environment | sed -n 's/^XAUTHORITY=//p' | tail -1
+}
+
+run_x11() {
+    local display="${1:?display}" authority
+    shift
+    authority="$(xauthority)"
+    [ -n "$authority" ] && [ -r "$authority" ] || die "Xwayland authorization file is unavailable"
+    DISPLAY="$display" XAUTHORITY="$authority" "$@"
+}
+
 # SteamID64 of the account a Steam client signs in with next: MostRecent, else AutoLogin, else the newest
 # timestamp in loginusers.vdf.
 steam_account() {
@@ -366,7 +378,7 @@ cmd_key() {
     need xdotool
     display="$(x_display "$name")"
     [ -n "$display" ] || die "$name has no display (is it running?)"
-    DISPLAY="$display" xdotool key "$@"
+    run_x11 "$display" xdotool key "$@"
 }
 
 # hold <name> <key> [seconds]: the game polls held keys, so a plain key tap can be missed.
@@ -375,7 +387,7 @@ cmd_hold() {
     need xdotool
     display="$(x_display "$name")"
     [ -n "$display" ] || die "$name has no display (is it running?)"
-    DISPLAY="$display" xdotool keydown "$key" sleep "$seconds" keyup "$key"
+    run_x11 "$display" xdotool keydown "$key" sleep "$seconds" keyup "$key"
 }
 
 cmd_focus() {
@@ -384,10 +396,10 @@ cmd_focus() {
     need xdotool
     display="$(x_display "$name")"
     [ -n "$display" ] || die "$name has no display (is it running?)"
-    DISPLAY="$display" xprop -root GAMESCOPE_FOCUSED_APP GAMESCOPE_FOCUSED_WINDOW _NET_ACTIVE_WINDOW
-    window="$(DISPLAY="$display" xdotool getwindowfocus)"
+    run_x11 "$display" xprop -root GAMESCOPE_FOCUSED_APP GAMESCOPE_FOCUSED_WINDOW _NET_ACTIVE_WINDOW
+    window="$(run_x11 "$display" xdotool getwindowfocus)"
     echo "X_INPUT_FOCUS=$window"
-    DISPLAY="$display" xprop -id "$window" WM_CLASS WM_NAME _NET_WM_NAME _NET_WM_PID STEAM_GAME
+    run_x11 "$display" xprop -id "$window" WM_CLASS WM_NAME _NET_WM_NAME _NET_WM_PID STEAM_GAME
 }
 
 cmd_shot() {

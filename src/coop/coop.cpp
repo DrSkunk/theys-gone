@@ -24,11 +24,13 @@
 #include "ride_prompt.hpp"
 #include "regroup.hpp"
 #include "sleep.hpp"
+#include "tutorial_sync.hpp"
 
 #ifndef COOP_VERSION
 #define COOP_VERSION "dev"
 #endif
 #include "enemy.hpp"
+#include "crowd.hpp"
 #include "vehicle.hpp"
 #include "gear.hpp"
 #include "pose.hpp"
@@ -135,6 +137,25 @@ uint32_t g_seq = 0;
 uint32_t g_localShotSequence = 0;
 uint32_t g_session = 0, g_consent = 1;
 StatePacket g_peer{};
+struct TutorialSyncState {
+    UObject* widget = nullptr;
+    std::string assetPath;
+    std::string peerAssetPath;
+    uint8_t localKind = kTutorialClosed;
+    uint8_t peerKind = kTutorialClosed;
+    uint32_t localSequence = 0;
+    uint32_t peerSequence = 0;
+    uint32_t dismissedPeerSequence = 0;
+    uint32_t lastMirrorAttemptSequence = 0;
+    double peerReceivedAt = -1e9;
+    double lastSentAt = -1e9;
+    double lastMirrorAttemptAt = -1e9;
+    double nextWidgetCheck = 0;
+    uint32_t lastSentSession = 0;
+    bool localOpen = false;
+    bool peerOpen = false;
+    bool pauseManaged = false;
+} g_tutorialSync;
 
 // The host's game decides the session options. A guest learns them from the host's first state packet
 // and ignores its own HostSave, MissionObjectiveSync and FreeRoam settings.
@@ -311,6 +332,8 @@ double g_localSettledAt = 0;
 void DestroyAvatar();
 void DestroyBike();
 void DestroyEnemyReplicas();
+void DestroyCrowdReplicas();
+void ReceiveCrowd(const char* data, int len, double now);
 void ReceiveVehicle(const char* data, int len, double now);
 bool VehicleReplicaAt(const FVector& at);
 bool AcceptEnemies(double now);
@@ -343,6 +366,7 @@ void ApplyReplicaMaterials(EnemyReplica& r);
 bool LookAtCompanion();
 void ProbeCompanionMaterials();
 void ProbeVehicles(UObject* pawn);
+bool DebugEnterBike(std::string& summary);
 bool DebugSpawnActor(UObject* pawn, const std::string& name, std::string& summary);
 void RequestAssetLoad(const std::string& path);
 void ReceiveGear(const char* data, int len, double now);
@@ -438,6 +462,8 @@ struct MenuPauseState {
 } g_menuPause;
 
 void UpdateMenuPause(double now);
+void UpdateTutorialSync(double now);
+void SyncTutorialDiagnostic(bool opened, uint8_t kind = kTutorialMulti);
 
 bool ReadPauseMenu(bool& open) {
     Call pause(g_controller, "IsPauseMenuActive");
@@ -1411,6 +1437,7 @@ void SendLocalState(UObject* pawn, double now) {
     if (g_settings.motorcycles) p.flags |= kSyncBikes;
     if (g_settings.enemies) p.flags |= kSyncEnemies;
     if (g_cfg.pawnEnemies) p.flags |= kPawnEnemies;
+    if (g_cfg.debugTools && g_cfg.crowdDisplay) p.extra |= kCrowdDisplay;
     if (IsHost() && g_separated) p.flags |= kSeparated;
     if (IsHost()) p.flags |= HostOptionFlags(LocalOptions());
     if (g_menuPause.localMenu) p.flags |= kMenuPause;
@@ -1522,8 +1549,36 @@ void ReceivePose(const char* data, int len, double now) {
     if (SaveTransferHandle(data, len, TransferContext(now))) return;
     uint32_t magic = 0;
     if (len >= 4) std::memcpy(&magic, data, 4);
+    if (magic == kTutorialSyncMagic) {
+        TutorialSyncPacket packet{};
+        if (!DecodeTutorialSync(data, len, packet) || !g_peer.session ||
+            packet.session != g_peer.session || packet.targetSession != g_session)
+            return;
+        if (packet.sequence == g_tutorialSync.peerSequence) {
+            bool sameState = packet.kind == g_tutorialSync.peerKind &&
+                (packet.kind == kTutorialClosed || g_tutorialSync.peerAssetPath == packet.assetPath);
+            if (sameState) g_tutorialSync.peerReceivedAt = now;
+            return;
+        }
+        if (g_tutorialSync.peerSequence &&
+            !NewerSequence(packet.sequence, g_tutorialSync.peerSequence))
+            return;
+        g_tutorialSync.peerSequence = packet.sequence;
+        g_tutorialSync.peerKind = packet.kind;
+        g_tutorialSync.peerOpen = packet.kind != kTutorialClosed;
+        g_tutorialSync.peerAssetPath = g_tutorialSync.peerOpen ? packet.assetPath : std::string();
+        g_tutorialSync.peerReceivedAt = now;
+        if (!g_tutorialSync.peerOpen) g_tutorialSync.dismissedPeerSequence = 0;
+        Log("tutorial sync: peer %s%s", g_tutorialSync.peerOpen ? "opened " : "closed",
+            g_tutorialSync.peerOpen ? g_tutorialSync.peerAssetPath.c_str() : "");
+        return;
+    }
     if (magic == kEnemyInfoMagic) {
         ReceiveEnemyInfo(data, len, now);
+        return;
+    }
+    if (magic == kCrowdMagic) {
+        ReceiveCrowd(data, len, now);
         return;
     }
     if (magic == kVehicleMagic) {
@@ -1594,6 +1649,12 @@ void ReceiveRemote(double now) {
         }
         if (reconnect) {
             ++g_consent;
+            g_tutorialSync.peerOpen = false;
+            g_tutorialSync.peerAssetPath.clear();
+            g_tutorialSync.peerSequence = 0;
+            g_tutorialSync.peerKind = kTutorialClosed;
+            g_tutorialSync.peerReceivedAt = -1e9;
+            g_tutorialSync.dismissedPeerSequence = 0;
             g_motion.Clear();
             g_regroup.Reset();
             g_bodyPoses.Clear();
@@ -2674,6 +2735,12 @@ void UpdateDebugTools(double now) {
         if (!IsLive(g_pawn)) success = DebugError("vehicle-probe needs a gameplay pawn");
         else ProbeVehicles(g_pawn);
     }
+    else if (command == DebugCommand::vehicleEnter) {
+        std::string summary;
+        success = DebugEnterBike(summary);
+        Log("vehicles: %s", summary.c_str());
+        if (!success) DebugError(summary.c_str());
+    }
     else if (command == DebugCommand::lookCompanion) {
         if (!LookAtCompanion()) success = DebugError("look-companion needs a companion replica and a player");
     }
@@ -2756,10 +2823,26 @@ void UpdateDebugTools(double now) {
         if (!IsLive(g_pawn)) success = DebugError("main-menu needs gameplay");
         else g_returnToTitleAt = now;
     }
+    else if (command == DebugCommand::showTutorial || command == DebugCommand::showSimpleTutorial) {
+        Call blocked(g_debug.gameMode, "IsSavingBlockedByBlueprint");
+        if (g_debug.pawn != g_pawn || !IsLive(g_pawn) ||
+            !blocked.invoke() || !blocked.get<bool>("ReturnValue")) {
+            success = DebugError("tutorial display requires a protected debug session with saving blocked");
+        } else {
+            std::string summary;
+            uint8_t kind = command == DebugCommand::showTutorial ? kTutorialMulti : kTutorialSimple;
+            success = command == DebugCommand::showTutorial ?
+                research::ShowTutorialProbe(g_pawn, summary) : research::ShowSimpleTutorialProbe(g_pawn, summary);
+            Log("research: %s: %s", text.c_str(), summary.c_str());
+            if (success) SyncTutorialDiagnostic(true, kind);
+            if (!success) DebugError(summary.c_str());
+        }
+    }
     else if (command == DebugCommand::closeTutorial) {
         std::string summary;
         success = research::CloseTutorial(summary);
         Log("research: close-tutorial: %s", summary.c_str());
+        if (success) SyncTutorialDiagnostic(false);
         if (!success) DebugError(summary.c_str());
     }
     else if (command == DebugCommand::spawnTypes || command == DebugCommand::spawnHorde ||
@@ -3782,6 +3865,185 @@ std::string AssetPath(UObject* asset) {
     return Name(asset->outer) + "." + Name(asset);
 }
 
+bool TutorialWidgetVisible(UObject* widget) {
+    if (!IsLive(widget)) return false;
+    Call visible(widget, "IsVisible");
+    return visible.invoke() && visible.get<bool>("ReturnValue");
+}
+
+UObject* FindTutorialAsset(uint8_t kind, FName name) {
+    const char* className = kind == kTutorialMulti ? "BendTutorialMultiData" :
+                            kind == kTutorialSimple ? "BendTutorialSimpleData" : nullptr;
+    auto dataClass = className ? FindClass(className) : nullptr;
+    for (int32_t i = 0; dataClass && i < ObjectCount(); ++i) {
+        auto obj = ObjectAt(i);
+        if (IsLive(obj) && !IsDefaultOrArchetype(obj) && IsA(obj, dataClass) &&
+            IsFullyLoaded(obj) && obj->name.index == name.index && obj->name.number == name.number)
+            return obj;
+    }
+    return nullptr;
+}
+
+void SetLocalTutorial(UObject* widget, const std::string& path, uint8_t kind) {
+    if (!IsLive(widget) || !ValidTutorialPath(path.c_str()) ||
+        (kind != kTutorialMulti && kind != kTutorialSimple))
+        return;
+    if (!g_tutorialSync.localOpen || g_tutorialSync.assetPath != path || g_tutorialSync.localKind != kind) {
+        ++g_tutorialSync.localSequence;
+        if (!g_tutorialSync.localSequence) ++g_tutorialSync.localSequence;
+        g_tutorialSync.localOpen = true;
+        g_tutorialSync.assetPath = path;
+        g_tutorialSync.localKind = kind;
+        Log("tutorial sync: local opened %s", path.c_str());
+    }
+    g_tutorialSync.widget = widget;
+}
+
+void CloseLocalTutorial(UObject* widget) {
+    if (!g_tutorialSync.localOpen || (IsLive(widget) && widget != g_tutorialSync.widget)) return;
+    if (g_tutorialSync.peerOpen && g_tutorialSync.localKind == g_tutorialSync.peerKind &&
+        g_tutorialSync.assetPath == g_tutorialSync.peerAssetPath)
+        g_tutorialSync.dismissedPeerSequence = g_tutorialSync.peerSequence;
+    g_tutorialSync.localOpen = false;
+    g_tutorialSync.localKind = kTutorialClosed;
+    g_tutorialSync.assetPath.clear();
+    g_tutorialSync.widget = nullptr;
+    ++g_tutorialSync.localSequence;
+    if (!g_tutorialSync.localSequence) ++g_tutorialSync.localSequence;
+    Log("tutorial sync: local closed");
+}
+
+void ObserveTutorialEvent(UObject* obj, UObject* fn, void* parms) {
+    if (!IsLive(fn)) return;
+    std::string name = Name(fn);
+    uint8_t kind = kTutorialClosed;
+    UObject* asset = nullptr;
+    if (name == "DisplayTutorialMulti" || name == "DisplayTutorialSimple") {
+        kind = name == "DisplayTutorialMulti" ? kTutorialMulti : kTutorialSimple;
+        if (!ReadEventParam(fn, parms, "DataAsset", asset) || !IsLive(asset)) return;
+    } else if (name == "DisplayTutorialMultiByName" || name == "DisplayTutorialSimpleByName") {
+        FName tutorialName{};
+        kind = name == "DisplayTutorialMultiByName" ? kTutorialMulti : kTutorialSimple;
+        if (!ReadEventParam(fn, parms, "TutorialName", tutorialName)) return;
+        asset = FindTutorialAsset(kind, tutorialName);
+        if (!IsLive(asset)) {
+            Log("tutorial sync: could not resolve displayed tutorial name %s", NameString(tutorialName.index).c_str());
+            return;
+        }
+    } else {
+        if (obj == g_tutorialSync.widget &&
+            (name == "OnTutorialClosedPressed" || name == "OnWidgetClosed" || name == "Destruct"))
+            CloseLocalTutorial(obj);
+        return;
+    }
+
+    UObject* widget = nullptr;
+    if (!ReadEventParam(fn, parms, "Widget", widget) || !TutorialWidgetVisible(widget)) return;
+    const char* className = kind == kTutorialMulti ? "BendTutorialMultiData" : "BendTutorialSimpleData";
+    auto dataClass = FindClass(className);
+    auto path = AssetPath(asset);
+    if (dataClass && IsA(asset, dataClass)) SetLocalTutorial(widget, path, kind);
+}
+
+void SyncTutorialDiagnostic(bool opened, uint8_t kind) {
+    const char* path = kind == kTutorialSimple ?
+        "/Game/Libraries/Blueprints/Missions/Tutorials/Simple/Tutorial_Melee.Tutorial_Melee" :
+        "/Game/Libraries/Blueprints/Missions/Tutorials/MultiPanel/Tutorial_HordeBehavior.Tutorial_HordeBehavior";
+    if (opened) {
+        auto panelClass = FindClass("TutorialWidget");
+        UObject* latest = nullptr;
+        for (int32_t i = 0; panelClass && i < ObjectCount(); ++i) {
+            auto obj = ObjectAt(i);
+            if (!IsLive(obj) || IsDefaultOrArchetype(obj) || !IsA(obj, panelClass) ||
+                !TutorialWidgetVisible(obj))
+                continue;
+            if (!latest || obj->internalIndex > latest->internalIndex) latest = obj;
+        }
+        if (!latest) {
+            Log("tutorial sync: diagnostic display returned without a visible tutorial panel");
+            return;
+        }
+        SetLocalTutorial(latest, path, kind);
+    } else if (g_tutorialSync.localOpen &&
+               (!IsLive(g_tutorialSync.widget) || !TutorialWidgetVisible(g_tutorialSync.widget))) {
+        CloseLocalTutorial(g_tutorialSync.widget);
+    }
+}
+
+bool OpenPeerTutorial() {
+    auto dataClass = FindClass(g_tutorialSync.peerKind == kTutorialMulti ?
+        "BendTutorialMultiData" : "BendTutorialSimpleData");
+    auto asset = dataClass ? FindLoadedObject(g_tutorialSync.peerAssetPath.c_str(), dataClass) : nullptr;
+    auto library = FindDefaultObject("BendLib_UI_FunctionLibrary_C");
+    if (!IsLive(g_pawn) || !IsLive(asset) || !IsFullyLoaded(asset) || !IsLive(library)) {
+        Log("tutorial sync: cannot mirror %s (player, loaded asset or UI library unavailable)",
+            g_tutorialSync.peerAssetPath.c_str());
+        return false;
+    }
+    Call display(library, g_tutorialSync.peerKind == kTutorialMulti ?
+                 "DisplayTutorialMulti" : "DisplayTutorialSimpleByName");
+    bool invoked = g_tutorialSync.peerKind == kTutorialMulti ?
+        display.set("DataAsset", asset).setBool("HiddenTutorial", false).set("__WorldContext", g_pawn).invoke() :
+        display.set("TutorialName", asset->name).setBool("HiddenTutorial", false).set("__WorldContext", g_pawn).invoke();
+    if (!invoked) {
+        Log("tutorial sync: native display call failed for %s", g_tutorialSync.peerAssetPath.c_str());
+        return false;
+    }
+    auto widget = display.get<UObject*>("Widget");
+    if (!TutorialWidgetVisible(widget)) {
+        Log("tutorial sync: native display returned no visible widget for %s",
+            g_tutorialSync.peerAssetPath.c_str());
+        return false;
+    }
+    SetLocalTutorial(widget, g_tutorialSync.peerAssetPath, g_tutorialSync.peerKind);
+    Log("tutorial sync: mirrored %s", g_tutorialSync.peerAssetPath.c_str());
+    return true;
+}
+
+void UpdateTutorialSync(double now) {
+    bool connected = PartnerConnected(now);
+    bool peerFresh = connected && g_tutorialSync.peerOpen &&
+                     now - g_tutorialSync.peerReceivedAt <= 1.5;
+    if (g_tutorialSync.localOpen && now >= g_tutorialSync.nextWidgetCheck) {
+        g_tutorialSync.nextWidgetCheck = now + 0.2;
+        if (!IsLive(g_tutorialSync.widget) || !TutorialWidgetVisible(g_tutorialSync.widget))
+            CloseLocalTutorial(g_tutorialSync.widget);
+    }
+
+    if (peerFresh && !g_tutorialSync.localOpen &&
+        g_tutorialSync.dismissedPeerSequence != g_tutorialSync.peerSequence &&
+        (g_tutorialSync.lastMirrorAttemptSequence != g_tutorialSync.peerSequence ||
+         now - g_tutorialSync.lastMirrorAttemptAt >= 1.0)) {
+        g_tutorialSync.lastMirrorAttemptSequence = g_tutorialSync.peerSequence;
+        g_tutorialSync.lastMirrorAttemptAt = now;
+        OpenPeerTutorial();
+    }
+
+    if (!connected || !g_session || !g_peer.session) return;
+    if (g_tutorialSync.lastSentSession == g_peer.session &&
+        now - g_tutorialSync.lastSentAt < 0.5)
+        return;
+    if (!g_tutorialSync.localSequence) g_tutorialSync.localSequence = 1;
+    TutorialSyncPacket packet{};
+    packet.magic = kTutorialSyncMagic;
+    packet.version = kTutorialSyncVersion;
+    packet.kind = g_tutorialSync.localOpen ? g_tutorialSync.localKind :
+                  static_cast<uint8_t>(kTutorialClosed);
+    packet.session = g_session;
+    packet.targetSession = g_peer.session;
+    packet.sequence = g_tutorialSync.localSequence;
+    if (g_tutorialSync.localOpen) {
+        if (!ValidTutorialPath(g_tutorialSync.assetPath.c_str())) {
+            Log("tutorial sync: refusing invalid local asset path");
+            return;
+        }
+        std::snprintf(packet.assetPath, sizeof packet.assetPath, "%s", g_tutorialSync.assetPath.c_str());
+    }
+    g_net->SendRaw(&packet, sizeof packet);
+    g_tutorialSync.lastSentAt = now;
+    g_tutorialSync.lastSentSession = g_peer.session;
+}
+
 // The asset behind a material slot: runtime MaterialInstanceDynamics are walked up to their asset parent.
 std::string MaterialAssetPath(UObject* material) {
     for (int depth = 0; IsLive(material) && depth < 4; ++depth) {
@@ -4095,9 +4357,30 @@ struct EnemyScan {
     std::vector<UObject*> pawns;
     std::unordered_map<UObject*, std::vector<UObject*>> components;
     std::vector<UObject*> vehicles;
+    std::vector<UObject*> crowdComponents, crowdAnimations;
     std::unordered_map<UObject*, uint8_t> kinds; // class -> 0 other, 1 skeletal mesh component, 2 AI pawn, 3 vehicle
     double time = 0;
 } g_enemyScan;
+
+struct CrowdState {
+    std::string mesh, animation;
+    CrowdAssembler assembly;
+    CrowdSnapshot snapshot;
+    struct Replica { UObject* actor = nullptr; uint64_t revision = 0; bool discard = false; };
+    std::unordered_map<uint16_t, Replica> actors;
+    UObject* meshAsset = nullptr;
+    UObject* animationAsset = nullptr;
+    double nextSend = 0, arrived = -1, reportAt = 0, samplePeakMs = 0, updatePeakMs = 0;
+    double assetRetry = 0;
+    uint32_t sequence = 0;
+    uint64_t bytes = 0, frames = 0, revision = 0;
+    bool missingReported = false, spawnFailureReported = false;
+} g_crowd;
+
+bool CrowdExperiment(double now) {
+    return g_cfg.crowdDisplay && (g_peer.extra & kCrowdDisplay) && EnemyReplicationActive(now) &&
+           (g_peer.flags & kSyncEnemies) && !PlayersSeparated();
+}
 
 // Object scans meet classes that async loading is still building or GC is freeing; a garbage super pointer there
 // crashed the host at a mission start, so each link must be a live object before its super is read.
@@ -4118,6 +4401,64 @@ uint8_t EnemyClassKind(UObject* cls) {
     if (added)
         it->second = ClassIsA(cls, C.skelMeshComponent) ? 1 : ClassIsA(cls, aiClass) ? 2 : ClassIsA(cls, vehicleClass) ? 3 : 0;
     return it->second;
+}
+
+void FinishCrowdAssets(UObject* pawn) {
+    if (!CrowdExperiment(Now()) || !IsHost()) return;
+    Call where(pawn, "K2_GetActorLocation");
+    if (!where.invoke()) return;
+    auto me = where.get<FVector>("ReturnValue");
+    auto origin = WorldOrigin(pawn);
+    UObject* chosen = nullptr;
+    float best = kEnemyRadius * kEnemyRadius;
+    for (auto component : g_enemyScan.crowdComponents) {
+        if (!IsLive(component)) continue;
+        Call visible(component, "IsVisible"), location(component, "K2_GetComponentLocation");
+        if (!visible.invoke() || !visible.get<bool>("ReturnValue") || !location.invoke()) continue;
+        auto at = location.get<FVector>("ReturnValue");
+        float dx = at.x - me.x, dy = at.y - me.y, dz = at.z - me.z;
+        float distance = dx * dx + dy * dy + dz * dz;
+        if (g_peer.flags & kHasPawn) {
+            dx = at.x + origin.x - g_peer.pos[0];
+            dy = at.y + origin.y - g_peer.pos[1];
+            dz = at.z + origin.z - g_peer.pos[2];
+            distance = std::min(distance, dx * dx + dy * dy + dz * dz);
+        }
+        auto mesh = Prop(component, "SkeletalMesh");
+        if (distance < kEnemyRadius * kEnemyRadius && IsLive(mesh) && IsFullyLoaded(mesh)) {
+            if (!g_crowd.mesh.empty() && AssetPath(mesh) == g_crowd.mesh) {
+                chosen = mesh;
+                break;
+            }
+            if (distance >= best) continue;
+            chosen = mesh;
+            best = distance;
+        }
+    }
+    auto skeleton = Prop(chosen, "Skeleton");
+    std::string mesh = AssetPath(chosen), animation;
+    int rank = -1;
+    for (auto asset : g_enemyScan.crowdAnimations) {
+        if (!IsLive(asset) || !IsFullyLoaded(asset) || !IsLive(skeleton) || Prop(asset, "Skeleton") != skeleton)
+            continue;
+        auto name = Name(asset);
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        int candidate = name.find("run") != std::string::npos ? 2 : name.find("walk") != std::string::npos ? 1 : 0;
+        auto path = AssetPath(asset);
+        if (candidate > 0 && path == g_crowd.animation) candidate = 3;
+        if (candidate > rank && candidate > 0 && !path.empty() && path.size() < kCrowdPathLength) {
+            rank = candidate;
+            animation = std::move(path);
+        }
+    }
+    if (mesh != g_crowd.mesh || animation != g_crowd.animation) {
+        g_crowd.mesh = std::move(mesh);
+        g_crowd.animation = std::move(animation);
+        Log("research: crowd display assets mesh=%s animation=%s",
+            g_crowd.mesh.empty() ? "unavailable" : g_crowd.mesh.c_str(),
+            g_crowd.animation.empty() ? "unavailable" : g_crowd.animation.c_str());
+    }
 }
 
 // Debug: the materials of each mesh component of the host's companions and of the guest's companion replicas,
@@ -4170,6 +4511,26 @@ void ProbeVehicles(UObject* pawn) {
     static UObject* vehicleClass = FindClass("VehiclePawn");
     Call self(pawn, "K2_GetActorLocation");
     FVector me = self.invoke() ? self.get<FVector>("ReturnValue") : FVector{};
+    Call riding(pawn, "GetVehicle"), mode(C.statics, "GetGameMode");
+    bool ridingKnown = riding.invoke();
+    UObject* ridden = ridingKnown ? riding.get<UObject*>("ReturnValue") : nullptr;
+    bool modeKnown = mode.set("WorldContextObject", pawn).invoke();
+    UObject* gameMode = modeKnown ? mode.get<UObject*>("ReturnValue") : nullptr;
+    UObject* playerClass = nullptr;
+    bool playerClassKnown = IsLive(gameMode) && GetProp(gameMode, "CurrentPlayerVehicle", playerClass);
+    Call configured(gameMode, "GetVehicle");
+    bool configuredKnown = playerClassKnown && IsLive(playerClass) &&
+        configured.set("VehicleClass", playerClass).invoke();
+    UObject* playerBike = configuredKnown ? configured.get<UObject*>("ReturnValue") : nullptr;
+    auto describe = [](bool known, UObject* object) {
+        return !known ? std::string("unknown") : IsLive(object) ? FullName(object) : std::string("none");
+    };
+    std::string playerClassName = !playerClassKnown ? "unknown" :
+        IsLive(playerClass) ? FullName(playerClass) : "none";
+    Log("vehicles: local lookup pawn=%s player-class=%s player=%s tracked=%s",
+        describe(ridingKnown, ridden).c_str(), playerClassName.c_str(),
+        playerClassKnown && !IsLive(playerClass) ? "none" : describe(configuredKnown, playerBike).c_str(),
+        IsLive(g_localBike) ? FullName(g_localBike).c_str() : "none");
     std::vector<UObject*> vehicles;
     for (int32_t i = 0, n = ObjectCount(); i < n && vehicleClass; ++i) {
         auto o = ObjectAt(i);
@@ -4179,11 +4540,13 @@ void ProbeVehicles(UObject* pawn) {
         Call where(vehicle, "K2_GetActorLocation");
         FVector at = where.invoke() ? where.get<FVector>("ReturnValue") : FVector{};
         float dx = at.x - me.x, dy = at.y - me.y;
-        Call driver(vehicle, "GetDriverOrIncomingDriver");
-        UObject* rider = driver.invoke() ? driver.get<UObject*>("ReturnValue") : nullptr;
+        Call driver(Prop(vehicle, "SeatsComponent"), "GetDriverOrIncomingDriver");
+        bool driverKnown = driver.invoke();
+        UObject* rider = driverKnown ? driver.get<UObject*>("ReturnValue") : nullptr;
+        std::string driverName = !driverKnown ? "unknown" : IsLive(rider) ? Name(rider) : "none";
         Log("vehicles: %s (%s) %.0f m, driver %s%s, chassis %s", FullName(vehicle).c_str(), AssetPath(vehicle->cls).c_str(),
             std::sqrt(dx * dx + dy * dy) / 100,
-            IsLive(rider) ? Name(rider).c_str() : "none", vehicle == g_localBike ? " (local bike)" : "",
+            driverName.c_str(), vehicle == g_localBike ? " (local bike)" : "",
             AssetPath(Prop(Prop(vehicle, "VehicleMesh"), "SkeletalMesh")).c_str());
         Call parts(vehicle, "GetComponentsByClass");
         if (!parts.set("ComponentClass", FindClass("MeshComponent")).invoke()) continue;
@@ -4207,6 +4570,67 @@ void ProbeVehicles(UObject* pawn) {
             riding.invoke() ? FullName(riding.get<UObject*>("ReturnValue")).c_str() : "(no GetVehicle)");
     }
     Log("vehicles: %d live", static_cast<int>(vehicles.size()));
+}
+
+bool DebugEnterBike(std::string& summary) {
+    if (!IsLive(g_pawn)) return summary = "vehicle-enter needs a gameplay pawn", false;
+    FindLocalBike(g_pawn);
+    if (!IsLive(g_localBike)) return summary = "vehicle-enter found no local bike", false;
+
+    Call riding(g_pawn, "IsInVehicle");
+    if (!riding.invoke()) return summary = "vehicle-enter could not read native vehicle state", false;
+    if (riding.get<bool>("ReturnValue")) {
+        Call current(g_pawn, "GetVehicle");
+        if (current.invoke() && current.get<UObject*>("ReturnValue") == g_localBike)
+            return summary = "already riding the local bike", true;
+        return summary = "player is already riding another vehicle", false;
+    }
+
+    auto seatsComponent = Prop(g_localBike, "SeatsComponent");
+    struct Array { uint8_t* data; int32_t count, capacity; } seats{};
+    if (!IsLive(seatsComponent) || !GetProp(seatsComponent, "SeatSetups", seats) ||
+        !seats.data || seats.count <= 0 || seats.count > 8 || seats.count > seats.capacity)
+        return summary = "vehicle-enter could not read the local bike's seat setups", false;
+
+    FName driverSeat{};
+    for (int32_t i = 0; i < seats.count; ++i) {
+        auto setup = seats.data + i * 0x20;
+        uint8_t driver = 0;
+        FName name{};
+        if (!ReadStructFields(setup, 0x20, {{"BendSeatSetup", "bIsDriverSeat"}}, &driver, sizeof driver) ||
+            !ReadStructFields(setup, 0x20, {{"BendSeatSetup", "SeatName"}}, &name, sizeof name))
+            return summary = "vehicle-enter could not read a seat setup", false;
+        if ((driver & 1) && name.index) {
+            driverSeat = name;
+            break;
+        }
+    }
+    if (!driverSeat.index) return summary = "vehicle-enter found no named driver seat", false;
+
+    bool canEnter = false, playerRidable = false, canEnterKnown = false, playerRidableKnown = false;
+    bool manualEntry = false, manualEntryKnown = GetProp(g_localBike, "CanPlayerManuallyEnter", manualEntry);
+    playerRidableKnown = GetProp(seatsComponent, "bIsPlayerRidable", playerRidable);
+    Call available(seatsComponent, "CanSeatBeOccupiedBy");
+    canEnterKnown = available.set("Rider", g_pawn).set("SeatName", driverSeat).invoke();
+    canEnter = canEnterKnown && available.get<bool>("ReturnValue");
+    if (!playerRidableKnown || !playerRidable || !canEnterKnown || !canEnter) {
+        summary = "driver seat unavailable: player-ridable=" +
+            std::string(playerRidableKnown ? playerRidable ? "yes" : "no" : "unknown") +
+            " occupiable=" + (canEnterKnown ? canEnter ? "yes" : "no" : "unknown");
+        return false;
+    }
+
+    Call enter(g_pawn, "TryEnterVehicle");
+    if (!enter.set("VehiclePawn", g_localBike).set("SeatName", driverSeat).setBool("bForce", false)
+            .setBool("bQueueRequest", false).set("QueueRequestTime", 0.f).set("MaxDistance", 500.f)
+            .setBool("UseAutoNav", false).setBool("UsingOveriddenAnimation", false).invoke())
+        return summary = "TryEnterVehicle could not be invoked", false;
+    if (!enter.get<bool>("ReturnValue"))
+        return summary = "TryEnterVehicle rejected the local bike's driver seat", false;
+
+    summary = "TryEnterVehicle accepted driver seat " + NameString(driverSeat.index) +
+        " (manual-entry=" + (manualEntryKnown ? manualEntry ? "yes" : "no" : "unknown") + ")";
+    return true;
 }
 
 // Debug: spawn any actor class next to the player, to see how a blueprint behaves outside its mission.
@@ -4607,6 +5031,7 @@ void StepEnemyScan(UObject* pawn) {
     int32_t end = std::min(count, g_enemyScan.cursor + std::max<int32_t>(2048, count / 120));
     UObject* lastClass = nullptr;
     uint8_t lastKind = 0;
+    static UObject* crowdClass = FindClass("CrowdSkeletalMeshComponent");
     for (int32_t i = g_enemyScan.cursor; i < end; ++i) {
         auto o = ObjectAt(i);
         if (!o || !o->cls || !o->outer || IsDefaultOrArchetype(o)) continue;
@@ -4615,6 +5040,10 @@ void StepEnemyScan(UObject* pawn) {
             lastKind = EnemyClassKind(lastClass);
         }
         uint8_t kind = lastKind;
+        if (g_cfg.crowdDisplay && IsHost() && kind == 1 && crowdClass && ClassIsA(o->cls, crowdClass) && IsLive(o))
+            g_enemyScan.crowdComponents.push_back(o);
+        if (g_cfg.crowdDisplay && IsHost() && o->cls == C.animSequence && IsLive(o))
+            g_enemyScan.crowdAnimations.push_back(o);
         if (kind == 1 && o->outer->cls && EnemyClassKind(o->outer->cls) == 2 && IsLive(o))
             g_enemyScan.components[o->outer].push_back(o);
         else if (kind == 2 && IsLive(o))
@@ -4625,10 +5054,13 @@ void StepEnemyScan(UObject* pawn) {
     g_enemyScan.cursor = end;
     if (end >= count) {
         FinishEnemyScan(pawn);
+        FinishCrowdAssets(pawn);
         g_enemyScan.cursor = 0;
         g_enemyScan.pawns.clear();
         g_enemyScan.vehicles.clear();
         g_enemyScan.components.clear();
+        g_enemyScan.crowdComponents.clear();
+        g_enemyScan.crowdAnimations.clear();
     }
     g_enemyScan.time += Now() - start;
 }
@@ -4731,6 +5163,8 @@ void SendEnemies(UObject* pawn, double now) {
         g_enemyScan.pawns.clear();
         g_enemyScan.vehicles.clear();
         g_enemyScan.components.clear();
+        g_enemyScan.crowdComponents.clear();
+        g_enemyScan.crowdAnimations.clear();
         if (!pawn) g_enemyScan.kinds.clear();
         return;
     }
@@ -4744,6 +5178,243 @@ void SendEnemies(UObject* pawn, double now) {
     SendVehicles(origin, timeMs);
 }
 
+bool ClearCrowdActors() {
+    for (auto it = g_crowd.actors.begin(); it != g_crowd.actors.end();) {
+        if (IsLive(it->second.actor) && !Call(it->second.actor, "K2_DestroyActor").invoke()) {
+            Log("research: crowd display could not destroy replica %u", it->first);
+            ++it;
+        } else {
+            it = g_crowd.actors.erase(it);
+        }
+    }
+    return g_crowd.actors.empty();
+}
+
+void DestroyCrowdReplicas() {
+    ClearCrowdActors();
+    auto pending = std::move(g_crowd.actors);
+    g_crowd = {};
+    g_crowd.actors = std::move(pending);
+}
+
+void SendCrowd(UObject* pawn, double now) {
+    if (!IsLive(pawn) || !IsHost() || !CrowdExperiment(now) || now < g_crowd.nextSend) return;
+    g_crowd.nextSend = now + 0.5;
+    double start = Now();
+    auto library = FindDefaultObject("BendCrowdFunctionLibrary");
+    Call player(pawn, "K2_GetActorLocation");
+    if (!IsLive(library) || !player.invoke()) {
+        if (!g_crowd.missingReported) Log("research: crowd display cannot read the crowd library or player position");
+        g_crowd.missingReported = true;
+        return;
+    }
+    FVector origin = WorldOrigin(pawn), local = player.get<FVector>("ReturnValue");
+    float anchor[3]{local.x + origin.x, local.y + origin.y, local.z + origin.z};
+    std::vector<CrowdMember> members;
+    std::unordered_set<uint16_t> seen;
+    for (int body = 0; body < static_cast<int>(kCrowdMaxMembers); ++body) {
+        Call get(library, "GetCrowdMemberHandle");
+        if (!get.set("BodyIndex", body).invoke()) {
+            Log("research: crowd display could not read body index %d; snapshot discarded", body);
+            return;
+        }
+        uint16_t handle = get.get<uint16_t>("ReturnValue");
+        if (handle == kInvalidCrowdHandle || !seen.insert(handle).second) continue;
+        Call alive(library, "IsCrowdMemberAlive");
+        if (!alive.set("Handle", handle).invoke()) {
+            Log("research: crowd display could not read handle %u; snapshot discarded", handle);
+            return;
+        }
+        if (!alive.get<bool>("ReturnValue")) continue;
+        Call transform(library, "GetCrowdMemberTransform");
+        if (!transform.set("Handle", handle).invoke()) {
+            Log("research: crowd display could not read transform for %u; snapshot discarded", handle);
+            return;
+        }
+        auto value = transform.get<FTransform>("ReturnValue");
+        float q[4]{value.rotation.x, value.rotation.y, value.rotation.z, value.rotation.w};
+        bool finite = true;
+        for (float f : {value.translation.x, value.translation.y, value.translation.z, q[0], q[1], q[2], q[3]})
+            finite = finite && std::isfinite(f);
+        float length = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+        if (!finite || !std::isfinite(length) || length < 1e-6f) {
+            Log("research: crowd display got an invalid transform for %u; snapshot discarded", handle);
+            return;
+        }
+        float x = value.translation.x + origin.x, y = value.translation.y + origin.y, z = value.translation.z + origin.z;
+        auto distanceSq = [x, y, z](float px, float py, float pz) {
+            float dx = x - px, dy = y - py, dz = z - pz;
+            return dx * dx + dy * dy + dz * dz;
+        };
+        if (distanceSq(anchor[0], anchor[1], anchor[2]) > kEnemyRadius * kEnemyRadius &&
+            (!(g_peer.flags & kHasPawn) ||
+             distanceSq(g_peer.pos[0], g_peer.pos[1], g_peer.pos[2]) > kEnemyRadius * kEnemyRadius))
+            continue;
+        NormalizeQuat(q);
+        float pitch = 0, yaw = 0, roll = 0;
+        QuatToRotator(q, pitch, yaw, roll);
+        members.push_back({handle, {x, y, z}, yaw});
+    }
+    if (!members.empty() && (g_crowd.mesh.empty() || g_crowd.animation.empty())) {
+        if (!g_crowd.missingReported)
+            Log("research: crowd display has %d members but no compatible loaded mesh and looping animation",
+                static_cast<int>(members.size()));
+        g_crowd.missingReported = true;
+        return;
+    }
+    g_crowd.missingReported = false;
+    std::vector<std::vector<char>> packets;
+    uint32_t sequence = ++g_crowd.sequence;
+    if (!EncodeCrowd(g_session, sequence, anchor, members.empty() ? "" : g_crowd.mesh,
+                     members.empty() ? "" : g_crowd.animation, members, packets)) {
+        Log("research: crowd display could not encode %d members; snapshot discarded", static_cast<int>(members.size()));
+        return;
+    }
+    for (const auto& packet : packets) {
+        g_net->SendRaw(packet.data(), static_cast<int>(packet.size()));
+        g_crowd.bytes += packet.size();
+    }
+    ++g_crowd.frames;
+    if (sequence % 5 == 0)
+        for (const auto& member : members)
+            Log("horde-display: source sequence=%u handle=%u pos=%.0f %.0f %.0f", sequence, member.handle,
+                member.position[0], member.position[1], member.position[2]);
+    g_crowd.samplePeakMs = std::max(g_crowd.samplePeakMs, (Now() - start) * 1000);
+    if (now >= g_crowd.reportAt) {
+        g_crowd.reportAt = now + 10;
+        Log("research: crowd display sent %d members, %llu bytes in %llu snapshots, sampling peak %.2f ms",
+            static_cast<int>(members.size()), static_cast<unsigned long long>(g_crowd.bytes),
+            static_cast<unsigned long long>(g_crowd.frames), g_crowd.samplePeakMs);
+    }
+}
+
+void ReceiveCrowd(const char* data, int len, double now) {
+    if (!IsGuest() || !IsLive(g_pawn) || !CrowdExperiment(now)) return;
+    CrowdSnapshot received;
+    if (!g_crowd.assembly.Push(data, len, g_peer.session, received)) return;
+    if (received.mesh != g_crowd.snapshot.mesh || received.animation != g_crowd.snapshot.animation) {
+        if (!ClearCrowdActors()) return;
+        g_crowd.meshAsset = g_crowd.animationAsset = nullptr;
+        g_crowd.assetRetry = 0;
+        g_crowd.missingReported = false;
+    }
+    g_crowd.snapshot = std::move(received);
+    g_crowd.arrived = now;
+    ++g_crowd.revision;
+}
+
+void UpdateCrowd(UObject* pawn, double now) {
+    if (!IsGuest()) {
+        if (!g_crowd.actors.empty()) DestroyCrowdReplicas();
+        return;
+    }
+    if (!IsLive(pawn) || !CrowdExperiment(now)) {
+        DestroyCrowdReplicas();
+        return;
+    }
+    if (g_crowd.arrived < 0 || now - g_crowd.arrived > 1.5) {
+        if (!g_crowd.actors.empty()) Log("research: crowd display expired after missing snapshots");
+        ClearCrowdActors();
+        return;
+    }
+    double start = Now();
+    auto& snapshot = g_crowd.snapshot;
+    std::unordered_set<uint16_t> active;
+    for (const auto& member : snapshot.members) active.insert(member.handle);
+    for (auto it = g_crowd.actors.begin(); it != g_crowd.actors.end();) {
+        if (active.contains(it->first)) { ++it; continue; }
+        if (IsLive(it->second.actor) && !Call(it->second.actor, "K2_DestroyActor").invoke()) {
+            Log("research: crowd display could not destroy replica %u", it->first);
+            ++it;
+        } else {
+            it = g_crowd.actors.erase(it);
+        }
+    }
+    if (snapshot.members.empty()) return;
+    if ((!IsFullyLoaded(g_crowd.meshAsset) || !IsFullyLoaded(g_crowd.animationAsset)) && now >= g_crowd.assetRetry) {
+        g_crowd.assetRetry = now + 1;
+        g_crowd.meshAsset = FindLoadedObject(snapshot.mesh.c_str(), FindClass("SkeletalMesh"));
+        g_crowd.animationAsset = FindLoadedObject(snapshot.animation.c_str(), C.animSequence);
+        if (!g_crowd.meshAsset) RequestAssetLoad(snapshot.mesh);
+        if (!g_crowd.animationAsset) RequestAssetLoad(snapshot.animation);
+    }
+    if (!IsFullyLoaded(g_crowd.meshAsset) || !IsFullyLoaded(g_crowd.animationAsset)) {
+        if (!g_crowd.missingReported) Log("research: crowd display waits for its mesh and animation assets");
+        g_crowd.missingReported = true;
+        return;
+    }
+    auto skeleton = Prop(g_crowd.meshAsset, "Skeleton");
+    if (!IsLive(skeleton) || skeleton != Prop(g_crowd.animationAsset, "Skeleton")) {
+        if (!g_crowd.missingReported) Log("research: crowd display mesh and animation skeletons do not match");
+        g_crowd.missingReported = true;
+        return;
+    }
+    g_crowd.missingReported = false;
+    FVector origin = WorldOrigin(pawn);
+    int spawned = 0, moved = 0;
+    for (const auto& member : snapshot.members) {
+        auto found = g_crowd.actors.find(member.handle);
+        if (found == g_crowd.actors.end()) {
+            if (spawned >= 4) continue;
+            FVector at{member.position[0] - origin.x, member.position[1] - origin.y, member.position[2] - origin.z};
+            auto actor = SpawnMeshActor(pawn, at);
+            auto component = Prop(actor, "SkeletalMeshComponent");
+            bool ready = IsLive(actor) && IsLive(component) &&
+                Call(actor, "SetActorEnableCollision").setBool("bNewActorEnableCollision", false).invoke() &&
+                Call(component, "SetSkeletalMesh").set("NewMesh", g_crowd.meshAsset).invoke() &&
+                Call(component, "PlayAnimation").set("NewAnimToPlay", g_crowd.animationAsset)
+                    .setBool("bLooping", true).invoke();
+            if (!ready) {
+                if (IsLive(actor) && !Call(actor, "K2_DestroyActor").invoke()) {
+                    Log("research: crowd display could not destroy failed replica %u", member.handle);
+                    g_crowd.actors.emplace(member.handle, CrowdState::Replica{actor, 0, true});
+                }
+                if (!g_crowd.spawnFailureReported) Log("research: crowd display could not spawn animated replica");
+                g_crowd.spawnFailureReported = true;
+                break;
+            }
+            g_crowd.spawnFailureReported = false;
+            found = g_crowd.actors.emplace(member.handle, CrowdState::Replica{actor, 0, false}).first;
+            ++spawned;
+        }
+        if (!IsLive(found->second.actor)) {
+            g_crowd.actors.erase(found);
+            continue;
+        }
+        if (found->second.discard) {
+            if (Call(found->second.actor, "K2_DestroyActor").invoke())
+                g_crowd.actors.erase(found);
+            else
+                Log("research: crowd display could not destroy failed replica %u", member.handle);
+            continue;
+        }
+        if (found->second.revision == g_crowd.revision || moved >= 32) continue;
+        FVector at{member.position[0] - origin.x, member.position[1] - origin.y, member.position[2] - origin.z};
+        ++moved;
+        Call move(found->second.actor, "K2_SetActorLocationAndRotation");
+        if (!move.set("NewLocation", at).set("NewRotation", FRotator{0, member.yaw, 0})
+                 .setBool("bSweep", false).setBool("bTeleport", true).invoke() || !move.get<bool>("ReturnValue")) {
+            Log("research: crowd display could not move replica %u", member.handle);
+            continue;
+        }
+        found->second.revision = g_crowd.revision;
+        if (snapshot.sequence % 5 == 0) {
+            Call where(found->second.actor, "K2_GetActorLocation");
+            if (where.invoke()) {
+                auto actual = where.get<FVector>("ReturnValue");
+                Log("horde-display: replica sequence=%u handle=%u pos=%.0f %.0f %.0f", snapshot.sequence, member.handle,
+                    actual.x + origin.x, actual.y + origin.y, actual.z + origin.z);
+            }
+        }
+    }
+    g_crowd.updatePeakMs = std::max(g_crowd.updatePeakMs, (Now() - start) * 1000);
+    if (now >= g_crowd.reportAt) {
+        g_crowd.reportAt = now + 10;
+        Log("research: crowd display has %d of %d replicas, update peak %.2f ms",
+            static_cast<int>(g_crowd.actors.size()), static_cast<int>(snapshot.members.size()), g_crowd.updatePeakMs);
+    }
+}
+
 void DestroyReplica(EnemyReplica& r) {
     standin::Destroy(r.standIn);
     if (IsLive(r.actor)) Call(r.actor, "K2_DestroyActor").invoke();
@@ -4753,6 +5424,7 @@ void DestroyReplica(EnemyReplica& r) {
 }
 
 void DestroyEnemyReplicas() {
+    DestroyCrowdReplicas();
     DestroyVehicleReplicas();
     for (auto& [entity, replica] : g_enemyReplicas) DestroyReplica(replica);
     if (!g_enemyReplicas.empty()) Log("enemies: removed %d replicas", static_cast<int>(g_enemyReplicas.size()));
@@ -6361,6 +7033,11 @@ void UpdateMenuPause(double now) {
     g_menuPause.localMenu = IsLive(g_pawn) && menu;
     auto target = MenuPauseTarget(connected, g_menuPause.localMenu, (g_peer.flags & kMenuPause) != 0,
                                  g_menuPause.managed);
+    bool tutorialOpen = (g_tutorialSync.localOpen && TutorialBlocksPause(g_tutorialSync.localKind)) ||
+        (connected && g_tutorialSync.peerOpen && TutorialBlocksPause(g_tutorialSync.peerKind) &&
+         now - g_tutorialSync.peerReceivedAt <= 1.5);
+    if (tutorialOpen || g_tutorialSync.pauseManaged)
+        target = tutorialOpen || (target && *target);
     if (!target) return;
     if (*target != g_menuPause.status.Get<bool>(0)) {
         g_menuPause.set.Set(0, g_controller);
@@ -6373,9 +7050,11 @@ void UpdateMenuPause(double now) {
             Log("menu pause: could not %s game; timing control disabled", *target ? "pause" : "resume");
             return;
         }
-        Log("menu pause: %s local=%d peer=%d connected=%d", *target ? "paused" : "running",
-            g_menuPause.localMenu, (g_peer.flags & kMenuPause) != 0, connected);
+        Log("menu pause: %s local=%d peer=%d tutorial=%d connected=%d", *target ? "paused" : "running",
+            g_menuPause.localMenu, (g_peer.flags & kMenuPause) != 0, tutorialOpen, connected);
     }
+    g_tutorialSync.pauseManaged = tutorialOpen && *target;
+    if (!tutorialOpen && g_tutorialSync.pauseManaged) g_tutorialSync.pauseManaged = false;
     g_menuPause.managed = connected && g_menuPause.localMenu;
 }
 
@@ -7898,6 +8577,7 @@ void Tick(bool hudFrame) {
     g_net->Poll(now);
     if (g_net != &g_steam) g_steam.Poll(now);
     TimedSection("ReceiveRemote", [&] { ReceiveRemote(now); });
+    UpdateTutorialSync(now);
     UpdateMenuPause(now);
     TimedSection("UpdateSession", [&] { UpdateSession(now); });
     if (g_cfg.menuDiscovery) {
@@ -7969,7 +8649,9 @@ void Tick(bool hudFrame) {
     TimedSection("UpdateGear", [&] { UpdateGear(g_pawn, now); });
     UpdateHandoff(now);
     TimedSection("SendEnemies", [&] { SendEnemies(g_pawn, now); });
+    TimedSection("SendCrowd", [&] { SendCrowd(g_pawn, now); });
     TimedSection("UpdateEnemyReplicas", [&] { UpdateEnemyReplicas(g_pawn, now); });
+    TimedSection("UpdateCrowd", [&] { UpdateCrowd(g_pawn, now); });
     TimedSection("ResendEnemyHits", [&] { ResendEnemyHits(now); });
     TimedSection("SuppressLocalAI", [&] { SuppressLocalAI(now); });
     TimedSection("UpdatePartnerProxy", [&] { UpdatePartnerProxy(now); });
@@ -8139,6 +8821,8 @@ void HookedProcessEvent(UObject* obj, UObject* fn, void* parms) {
     if (g_ready && fn && GetCurrentThreadId() == g_gameThread && BlockGuestMissionStart(obj, fn, parms))
         return;
     g.processEvent(obj, fn, parms);
+    if (g_ready && GetCurrentThreadId() == g_gameThread)
+        ObserveTutorialEvent(obj, fn, parms);
     if (g_ready && research::AnimMirroring() && GetCurrentThreadId() == g_gameThread)
         research::AnimMirrorEventDone(obj, fn);
     if (ownUi && obj == g_controller) {
@@ -8202,6 +8886,7 @@ Config LoadConfig(const std::wstring& ini) {
     c.hostSave = GetPrivateProfileIntW(L"Coop", L"HostSave", 1, ini.c_str()) != 0;
     c.debugTools = GetPrivateProfileIntW(L"Coop", L"DebugTools", 0, ini.c_str()) != 0;
     c.pawnEnemies = GetPrivateProfileIntW(L"Research", L"PawnEnemies", 0, ini.c_str()) != 0;
+    c.crowdDisplay = c.debugTools && GetPrivateProfileIntW(L"Research", L"CrowdDisplay", 0, ini.c_str()) != 0;
     c.companionResourceTrace = GetPrivateProfileIntW(L"Research", L"CompanionResourceTrace", 0, ini.c_str()) != 0;
     c.debugInMissions = GetPrivateProfileIntW(L"Research", L"DebugInMissions", 0, ini.c_str()) != 0;
     c.debugFailSaveGuard =

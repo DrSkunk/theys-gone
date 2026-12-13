@@ -45,6 +45,11 @@ SAVED = Path("prefix/pfx/drive_c/users/steamuser/AppData/Local/BendGame/Saved")
 WIN64 = Path("game/BendGame/Binaries/Win64")
 HOST_PORT = 27777
 SANDBOX_GATEWAY = "10.89.0.1"  # lab.sh's pasta gateway; maps to the host's loopback
+# StateFlags bits from src/coop/protocol.hpp, exposed as snapshot.peer.flags.
+STATE_IN_VEHICLE = 1 << 1
+STATE_PASSENGER = 1 << 3
+STATE_ACCEPT_PASSENGERS = 1 << 5
+STATE_ALIVE = 1 << 6
 # A later-game save (day 823, 50 missions complete, outside a mission); kept outside the repository.
 LATE_SAVE = Path(os.environ.get("THEYS_GONE_LAB_LATE_SAVE", HERE.parent / "saves" / "deck-missionstart-823.sav"))
 # The story mission whose start trigger the later save stands in (PBC2).
@@ -865,12 +870,12 @@ def wait_for_join(lab: Lab, name: str, timeout: float, interval: float = 6) -> t
         time.sleep(interval)
 
 
-def wait_log(lab: Lab, name: str, text: str, timeout: float, interval: float = 2) -> str | None:
+def wait_log(lab: Lab, name: str, text: str, timeout: float, interval: float = 2, start: int = 0) -> str | None:
     """Waits until the instance's TheysGone.log contains the text; returns the log or None."""
     deadline = time.monotonic() + timeout
     while True:
         log = lab.log_text(name)
-        if text in log:
+        if text in log[start:]:
             return log
         if time.monotonic() >= deadline:
             return None
@@ -944,6 +949,128 @@ def check_joined(lab: Lab, checks: Checks, host: str, guest: str, label: str, st
     lab.shot(host, label)
     lab.shot(guest, label)
     return True
+
+
+def snapshot_peer_has_flags(state: dict, flags: int) -> bool:
+    peer = state.get("peer", {})
+    return isinstance(peer, dict) and peer.get("flags", 0) & flags == flags
+
+
+def scenario_passenger_pair(lab: Lab, checks: Checks) -> None:
+    """Board and dismount a partner's bike from the isolated free-roam fixture."""
+    if not LATE_SAVE.is_file():
+        checks.skip("isolated late-game passenger save is available", f"no save at {LATE_SAVE}")
+        return
+    if not start_host(lab, checks, save=LATE_SAVE):
+        return
+    probe_ok, probe_detail = lab.debug("host", "vehicle-probe")
+    if not checks.check("host vehicle probe completes", probe_ok, probe_detail):
+        return
+    vehicle_lines = [
+        line for line in lab.log_text("host").splitlines()
+        if "vehicles:" in line and ", chassis " in line
+    ]
+    nearby_bikes = []
+    for line in vehicle_lines:
+        distance = re.search(r" ([0-9]+(?:\.[0-9]+)?) m, driver ", line)
+        driver = re.search(r", driver ([^,]+), chassis ", line)
+        if "/Game/Vehicles/Bikes/" not in line or not distance or not driver or driver.group(1) != "none":
+            continue
+        meters = float(distance.group(1))
+        if meters <= 5:
+            nearby_bikes.append((meters, line))
+    if not nearby_bikes:
+        details = "; ".join(line[-180:] for line in vehicle_lines[:4]) or "no vehicle actors"
+        checks.skip(
+            "host has a nearby bike actor to mount",
+            f"vehicle probe found {len(vehicle_lines)} vehicle actors; {details}",
+        )
+        return
+    _, nearby_bike = min(nearby_bikes, key=lambda candidate: candidate[0])
+    checks.check("host has a nearby bike actor to mount", True, nearby_bike[-240:])
+    bike_capture = lab.shot("host", "passenger-bike-before-mount")
+    checks.check("host captures the nearby bike before mounting", bike_capture)
+    mount_ok, mount_detail = lab.debug("host", "vehicle-enter")
+    if not checks.check("host enters the bike through its native driver seat", mount_ok, mount_detail):
+        return
+    mounted_capture = lab.shot("host", "passenger-bike-after-mount")
+    checks.check("host captures the bike after native entry", mounted_capture)
+
+    if not start_guest(lab, checks):
+        return
+    if not check_joined(lab, checks, "host", "guest", "passenger pair"):
+        return
+
+    riding = lab.wait_for(
+        "guest",
+        lambda state: snapshot_peer_has_flags(
+            state, STATE_IN_VEHICLE | STATE_ACCEPT_PASSENGERS | STATE_ALIVE
+        ),
+        timeout=45,
+        interval=2,
+    )
+    ride_flags = riding["peer"]["flags"] if riding is not None else 0
+    if not checks.check(
+        "guest observes the host riding and offering the passenger seat",
+        riding is not None,
+        f"peer_flags={ride_flags:#x}",
+    ):
+        return
+
+    wait_log(lab, "guest", "ride prompt: native interact spawned", 20)
+    ride_prompt = lab.shot("guest", "ride-with-prompt")
+    ride_text = screenshot_text(lab.out / "guest-ride-with-prompt.png") if ride_prompt else ""
+    ride_text = re.sub(r"\s+", " ", ride_text.upper())
+    checks.check(
+        "guest sees the Ride with Host prompt",
+        ride_prompt and "RIDE WITH HOST" in ride_text,
+        ride_text[-200:] if ride_text else "screenshot or OCR unavailable",
+    )
+
+    board_mark = len(lab.log_text("guest"))
+    board_input = lab.sh("hold", "guest", "F9", check=False)
+    boarded = lab.wait_for(
+        "host", lambda state: snapshot_peer_has_flags(state, STATE_PASSENGER),
+        timeout=30, interval=2,
+    )
+    board_log = wait_log(lab, "guest", "passenger: boarded using socket", 20, start=board_mark)
+    checks.check(
+        "guest boards the host's passenger seat",
+        board_input.returncode == 0 and boarded is not None and board_log is not None,
+        f"input={board_input.returncode == 0}, flag={boarded is not None}, log={board_log is not None}",
+    )
+    if boarded is None:
+        return
+
+    try:
+        time.sleep(2)
+        get_off_prompt = lab.shot("guest", "get-off-prompt")
+        get_off_text = screenshot_text(lab.out / "guest-get-off-prompt.png") if get_off_prompt else ""
+        get_off_text = re.sub(r"\s+", " ", get_off_text.upper())
+        checks.check(
+            "guest sees the Get off prompt",
+            get_off_prompt and "GET OFF" in get_off_text,
+            get_off_text[-200:] if get_off_text else "screenshot or OCR unavailable",
+        )
+    finally:
+        dismount_mark = len(lab.log_text("guest"))
+        dismount_input = lab.sh("hold", "guest", "F9", check=False)
+        restored_log = wait_log(
+            lab, "guest", "passenger: dismounted; native body, movement, collision, and saving restored",
+            30, start=dismount_mark,
+        )
+        dismounted = lab.wait_for(
+            "host",
+            lambda state: state.get("connected") is True
+            and not snapshot_peer_has_flags(state, STATE_PASSENGER),
+            timeout=30, interval=2,
+        )
+        checks.check(
+            "guest dismounts and restores native state",
+            dismount_input.returncode == 0 and restored_log is not None and dismounted is not None,
+            f"input={dismount_input.returncode == 0}, restored={restored_log is not None}, "
+            f"passenger flag cleared={dismounted is not None}",
+        )
 
 
 def scenario_shutdown(lab: Lab, checks: Checks) -> None:
@@ -1455,7 +1582,8 @@ def check_native_loading_tick_context(lab: Lab, checks: Checks, name: str) -> No
         first = ticks[0]
         finals = [sample for sample in samples if sample[3] == "trace-off" and sample[2] == first[2]
                   and float(sample[1]) > float(first[1])]
-        if len(finals) == 1 and trace.find("research: ambient trace removed", finals[0].end()) >= 0:
+        if (len(finals) == 1 and trace.find("research: ambient trace removed", finals[0].end()) >= 0
+                and "research: ambient trace could not be removed" not in trace):
             last = finals[0]
             count = sum(sample[2] == first[2] and float(sample[1]) <= float(last[1]) for sample in ticks)
             singleton = f"{name} loading generator singleton association recorded"
@@ -1474,6 +1602,48 @@ def check_native_loading_tick_context(lab: Lab, checks: Checks, name: str) -> No
     for label in ("singleton association", "actor tick status"):
         checks.skip(f"{name} loading generator {label} recorded",
                     "matching tick and final samples or a restored trace hook are unavailable")
+
+
+def check_native_loading_tick_timing(lab: Lab, checks: Checks, name: str) -> None:
+    label = f"{name} loading generator hooked-call timing around pin recorded"
+    text = lab.log_text(name)
+    start = text.rfind("research: ProcessEvent trace started")
+    trace = text[start:] if start >= 0 else ""
+    pins = list(re.finditer(
+        r"research: trace controller singleton pin enter=\+(\d+\.\d{6})s exit=\+(\d+\.\d{6})s", trace))
+    ticks = list(re.finditer(
+        r"research: ambient loading tick generator=\[([^\]]+)\] call=(\d+) "
+        r"enter=\+(\d+\.\d{6})s exit=\+(\d+\.\d{6})s "
+        r"world-enter=(same|other|null|unavailable) world-exit=(same|other|null|unavailable) caller:([^\n]*)", trace))
+    finals = list(re.finditer(
+        r"research: ambient loading state \+\d+\.\d{3}s generator=\[([^\]]+)\] [^\n]*sample=trace-off "
+        r"[^\n]*target=(?:loading|local\+loading) tick-calls=(\d+)", trace))
+    final_lines = [line for line in trace.splitlines()
+                   if "research: ambient loading state " in line and "sample=trace-off" in line]
+    if (not pins or not ticks or len(finals) != 1 or len(final_lines) != 1
+            or trace.count("research: trace controller singleton pin ") != len(pins)
+            or trace.count("research: ambient loading tick ") != len(ticks)
+            or "ambient loading tick log limit reached" in trace
+            or "ambient trace could not be removed" in trace
+            or trace.find("research: ambient trace removed", finals[0].end()) < 0):
+        checks.skip(label, "pin, complete per-call records, final count or restored hook unavailable")
+        return
+    final = finals[0]
+    count = int(final[2])
+    if (len(ticks) != count or [int(tick[2]) for tick in ticks] != list(range(1, count + 1))
+            or any(tick[1] != final[1] or not math.isfinite(float(tick[3])) or not math.isfinite(float(tick[4]))
+                   or float(tick[3]) > float(tick[4])
+                   or "unavailable" in tick.group(5, 6) or "exe+0x" not in tick[7] for tick in ticks)
+            or any(not math.isfinite(float(pin[1])) or not math.isfinite(float(pin[2]))
+                   or float(pin[1]) > float(pin[2]) for pin in pins)):
+        checks.skip(label, "per-call records, dispatch, singleton association or final count are incomplete")
+        return
+    intervals = []
+    for pin in pins:
+        before = sum(float(tick[4]) < float(pin[1]) for tick in ticks)
+        after = sum(float(tick[3]) > float(pin[2]) for tick in ticks)
+        intervals.append(f"before={before} overlap={count - before - after} after={after}")
+    checks.check(label, True, f"{final[1]}; {count} hooked calls; " + "; ".join(intervals))
 
 
 def native_pause_sample(lab: Lab, checks: Checks, name: str, stage: str) -> bool | None:
@@ -1600,6 +1770,7 @@ def scenario_native_join(lab: Lab, checks: Checks, *, combat: bool = False, pres
                 check_native_loading_ambient_context(lab, checks, name=name)
                 check_native_loading_state_samples(lab, checks, name)
                 check_native_loading_tick_context(lab, checks, name)
+                check_native_loading_tick_timing(lab, checks, name)
                 joined_pause = native_pause_sample(lab, checks, name, "joined")
                 label = f"{name} remains unpaused after native join"
                 if baseline_pause[name] is None or joined_pause is None:
@@ -3446,6 +3617,218 @@ def scenario_coop(lab: Lab, checks: Checks) -> None:
     check_story_matches(lab, checks, "at the end")
 
 
+def tutorial_display_calls(log: str) -> list[str]:
+    return re.findall(
+        r"^.*mission call [^\n]*\.DisplayTutorial(?:Multi|Simple)(?:ByName)? on [^\n]*$",
+        log, re.MULTILINE,
+    )
+
+
+def scenario_tutorial_census(lab: Lab, checks: Checks) -> None:
+    """List loaded tutorial objects without displaying or mutating a tutorial."""
+    if not start_host(lab, checks):
+        return
+    ok, text = lab.debug("host", "dump-objects", timeout=60)
+    if not checks.check("host writes an object census", ok, text):
+        return
+    source = lab.win64("host") / "TheysGone-objects.txt"
+    if not checks.check("object census exists", source.is_file()):
+        return
+    shutil.copy2(source, lab.out / "host-objects.txt")
+    census = source.read_text(encoding="utf-8", errors="replace")
+    assets = re.findall(r"^OBJ BendTutorialMultiData ([^\n]+)$", census, re.MULTILINE)
+    if assets:
+        checks.check("loaded multi-page tutorial assets identified", True, f"{len(assets)} listed")
+    else:
+        checks.skip("loaded multi-page tutorial assets identified", "none listed in the bounded object census")
+    checks.skip("tutorial display and pause", "read-only census; no popup invoked")
+
+
+def check_tutorial_pause(checks: Checks, label: str, actual: dict[str, bool | None],
+                         expected: dict[str, bool]) -> bool:
+    detail = f"host={actual['host']} guest={actual['guest']}"
+    if any(value is None for value in actual.values()):
+        checks.skip(label, f"pause status unavailable; {detail}")
+        return False
+    return checks.check(label, actual == expected, detail)
+
+
+def scenario_tutorial_trace(lab: Lab, checks: Checks, trigger: str = "spawn-pack") -> None:
+    """Observe a host tutorial's native invocation and both games' pause states."""
+    if not start_host(lab, checks) or not start_guest(lab, checks):
+        return
+    if not check_joined(lab, checks, "host", "guest", "tutorial trace"):
+        return
+    attempted = []
+    watch_attempted = False
+    try:
+        for name in ("host", "guest"):
+            attempted.append(name)
+            ok, text = lab.debug(name, "begin")
+            if not checks.check(f"{name} opens a protected debug session", ok, text):
+                return
+            ok, text = lab.debug(name, "god-on")
+            if not checks.check(f"{name} enables debug protection", ok, text):
+                return
+        baseline = {name: native_pause_sample(lab, checks, name, "tutorial baseline") for name in ("host", "guest")}
+        if not check_tutorial_pause(checks, "both games start unpaused", baseline, {"host": False, "guest": False}):
+            return
+        watch_attempted = True
+        ok, text = lab.debug("host", "mission-watch-on")
+        if not checks.check("host starts tutorial event tracing", ok, text):
+            return
+        mark = len(lab.log_text("host"))
+        ok, text = lab.debug("host", trigger)
+        label = "host spawns a protected test pack" if trigger == "spawn-pack" else "host opens a native tutorial"
+        if not checks.check(label, ok, text):
+            return
+        time.sleep(10)
+        calls = tutorial_display_calls(lab.log_text("host")[mark:])
+        if trigger == "spawn-pack":
+            checks.check("host records a tutorial display invocation", bool(calls),
+                         calls[-1] if calls else "no matching display invocation")
+        else:
+            checks.skip("natural tutorial display invocation", "the diagnostic invokes the native UI directly")
+        during = {name: native_pause_sample(lab, checks, name, "after tutorial trigger") for name in ("host", "guest")}
+        for name in ("host", "guest"):
+            checks.check(f"{name} tutorial screenshot captured", lab.shot(name, "tutorial-trace"))
+        mark = len(lab.log_text("host"))
+        ok, text = lab.debug("host", "close-tutorial")
+        closed = re.findall(r"close-tutorial: (\d+) of \d+ tutorial panels closed", lab.log_text("host")[mark:])
+        dismissed = checks.check("host dismisses a visible tutorial", ok and len(closed) == 1 and int(closed[0]) > 0,
+                                 text if not closed else f"{closed[0]} panel(s) closed")
+        if dismissed:
+            check_tutorial_pause(checks, "both games pause for the host tutorial", during, {"host": True, "guest": True})
+        else:
+            checks.skip("both games pause for the host tutorial", "no visible tutorial dismissal was observed")
+        time.sleep(2)
+        after = {name: native_pause_sample(lab, checks, name, "after dismissal attempt") for name in ("host", "guest")}
+        if dismissed:
+            check_tutorial_pause(checks, "both games resume after host dismissal", after, {"host": False, "guest": False})
+        else:
+            checks.skip("both games resume after host dismissal", "no visible tutorial dismissal was observed")
+        checks.skip("both players see and dismiss the tutorial", "trace-only; no mirrored guest tutorial")
+    finally:
+        if attempted:
+            ok, text = lab.debug("host", "close-tutorial")
+            checks.check("cleanup: host closes any open tutorial", ok, text)
+        if watch_attempted:
+            ok, text = lab.debug("host", "mission-watch-off")
+            checks.check("host stops tutorial event tracing", ok, text)
+        for name in attempted:
+            ok, text = lab.debug(name, "end", timeout=40)
+            checks.check(f"{name} debug session ends and saving is restored", ok, text)
+
+
+def scenario_tutorial_display(lab: Lab, checks: Checks) -> None:
+    scenario_tutorial_trace(lab, checks, trigger="show-tutorial")
+
+
+def scenario_tutorial_pair(lab: Lab, checks: Checks, show_command: str = "show-tutorial") -> None:
+    """Test host-to-guest tutorial mirroring and both shared-dismissal orders."""
+    if not start_host(lab, checks) or not start_guest(lab, checks):
+        return
+    if not check_joined(lab, checks, "host", "guest", "tutorial pair"):
+        return
+    attempted = []
+    try:
+        for name in ("host", "guest"):
+            attempted.append(name)
+            ok, text = lab.debug(name, "begin")
+            if not checks.check(f"{name} opens a protected debug session", ok, text):
+                return
+            ok, text = lab.debug(name, "god-on")
+            if not checks.check(f"{name} enables debug protection", ok, text):
+                return
+        baseline = {name: native_pause_sample(lab, checks, name, "tutorial pair baseline")
+                    for name in ("host", "guest")}
+        if not check_tutorial_pause(checks, "both games start unpaused", baseline, {"host": False, "guest": False}):
+            return
+        for first, second in (("guest", "host"), ("host", "guest")):
+            order = f"{first} first"
+            mark = len(lab.log_text("host"))
+            guest_mark = len(lab.log_text("guest"))
+            ok, text = lab.debug("host", show_command)
+            if not checks.check(f"{order}: host opens a native tutorial", ok, text):
+                return
+            opened = wait_log(lab, "host", "tutorial sync: local opened ", timeout=20, start=mark)
+            if not checks.check(f"{order}: host tutorial state is synchronized", opened is not None):
+                return
+            mirrored = wait_log(lab, "guest", "tutorial sync: mirrored ", timeout=20, start=guest_mark)
+            if not checks.check(f"{order}: guest mirrors the host tutorial", mirrored is not None):
+                return
+            time.sleep(2)
+            for name in ("host", "guest"):
+                checks.check(f"{order}: {name} tutorial screenshot captured", lab.shot(name, f"tutorial-{first}-first"))
+            both = {name: native_pause_sample(lab, checks, name, f"{order} both open") for name in ("host", "guest")}
+            check_tutorial_pause(checks, f"{order}: both games pause with both tutorials open",
+                                 both, {"host": True, "guest": True})
+            for index, name in enumerate((first, second)):
+                mark = len(lab.log_text(name))
+                ok, text = lab.debug(name, "close-tutorial")
+                closed = re.findall(r"close-tutorial: (\d+) of \d+ tutorial panels closed", lab.log_text(name)[mark:])
+                if not checks.check(f"{order}: {name} dismisses a visible tutorial",
+                                    ok and len(closed) == 1 and int(closed[0]) > 0,
+                                    text if not closed else f"{closed[0]} panel(s) closed"):
+                    return
+                time.sleep(2)
+                state = {side: native_pause_sample(lab, checks, side, f"{order} after {name} dismissal")
+                         for side in ("host", "guest")}
+                expected = {"host": index == 0, "guest": index == 0}
+                label = (f"{order}: both games remain paused until second dismissal" if index == 0 else
+                         f"{order}: both games resume after second dismissal")
+                check_tutorial_pause(checks, label, state, expected)
+    finally:
+        for name in attempted:
+            ok, text = lab.debug(name, "close-tutorial")
+            checks.check(f"cleanup: {name} closes any open tutorial", ok, text)
+            ok, text = lab.debug(name, "end", timeout=40)
+            checks.check(f"{name} debug session ends and saving is restored", ok, text)
+
+
+def scenario_tutorial_simple_pair(lab: Lab, checks: Checks) -> None:
+    if not start_host(lab, checks) or not start_guest(lab, checks):
+        return
+    if not check_joined(lab, checks, "host", "guest", "simple tutorial pair"):
+        return
+    attempted = []
+    try:
+        for name in ("host", "guest"):
+            attempted.append(name)
+            ok, text = lab.debug(name, "begin")
+            if not checks.check(f"{name} opens a protected debug session", ok, text):
+                return
+            ok, text = lab.debug(name, "god-on")
+            if not checks.check(f"{name} enables debug protection", ok, text):
+                return
+        baseline = {name: native_pause_sample(lab, checks, name, "simple tutorial baseline")
+                    for name in ("host", "guest")}
+        if not check_tutorial_pause(checks, "both games start unpaused", baseline, {"host": False, "guest": False}):
+            return
+        host_mark = len(lab.log_text("host"))
+        guest_mark = len(lab.log_text("guest"))
+        ok, text = lab.debug("host", "show-simple-tutorial")
+        if not checks.check("host opens a simple tutorial hint", ok, text):
+            return
+        opened = wait_log(lab, "host", "tutorial sync: local opened ", timeout=20, start=host_mark)
+        if not checks.check("host simple tutorial state is synchronized", opened is not None):
+            return
+        mirrored = wait_log(lab, "guest", "tutorial sync: mirrored ", timeout=20, start=guest_mark)
+        if not checks.check("guest mirrors the simple tutorial hint", mirrored is not None):
+            return
+        time.sleep(2)
+        for name in ("host", "guest"):
+            checks.check(f"{name} simple tutorial screenshot captured", lab.shot(name, "tutorial-simple"))
+        after = {name: native_pause_sample(lab, checks, name, "simple tutorial visible")
+                 for name in ("host", "guest")}
+        check_tutorial_pause(checks, "both games remain unpaused for a simple tutorial hint",
+                             after, {"host": False, "guest": False})
+    finally:
+        for name in attempted:
+            ok, text = lab.debug(name, "end", timeout=40)
+            checks.check(f"{name} debug session ends and saving is restored", ok, text)
+
+
 TRAVEL_LINE = re.compile(r"fast-travel: (\S+) available=(\d) (\d+) m spot")
 
 
@@ -3734,6 +4117,96 @@ def crowd_transform_displacement(
     return math.dist(before[2], after[2])
 
 
+def crowd_display_match(host_log: str, guest_log: str) -> tuple[int, int, float] | None:
+    pattern = (r"horde-display: (source|replica) sequence=(\d+) handle=(\d+) "
+               r"pos=(-?\d+) (-?\d+) (-?\d+)")
+
+    def samples(text: str, kind: str) -> dict[int, dict[int, tuple[int, int, int]]]:
+        result: dict[int, dict[int, tuple[int, int, int]]] = {}
+        duplicates: set[int] = set()
+        for match in re.finditer(pattern, text):
+            if match[1] != kind:
+                continue
+            sequence, handle = int(match[2]), int(match[3])
+            rows = result.setdefault(sequence, {})
+            if handle in rows:
+                duplicates.add(sequence)
+            rows[handle] = tuple(map(int, match.group(4, 5, 6)))
+        return {sequence: rows for sequence, rows in result.items() if sequence not in duplicates}
+
+    source, displayed = samples(host_log, "source"), samples(guest_log, "replica")
+    candidates = []
+    for sequence in source.keys() & displayed.keys():
+        common = source[sequence].keys() & displayed[sequence].keys()
+        if common:
+            worst = max(math.dist(source[sequence][handle], displayed[sequence][handle]) for handle in common)
+            candidates.append((len(common), sequence, worst))
+    return max(candidates, default=None, key=lambda item: (item[0], -item[2]))
+
+
+def crowd_display_assets(host_log: str) -> list[tuple[str, str]]:
+    return re.findall(r"research: crowd display assets mesh=(\S+) animation=(\S+)", host_log)
+
+
+def crowd_display_assets_stable(before: str, during: str) -> tuple[bool, int]:
+    previous, changes = crowd_display_assets(before), crowd_display_assets(during)
+    if previous and all(asset != "unavailable" for asset in previous[-1]):
+        changes.insert(0, previous[-1])
+    return bool(changes) and all("unavailable" not in pair for pair in changes) and len(set(changes)) == 1, len(changes)
+
+
+def scenario_horde_display(lab: Lab, checks: Checks) -> None:
+    """Measure the experimental display stream without asserting combat or two-PC behavior."""
+    if "Research.CrowdDisplay=1" not in EXTRA_CONFIG:
+        checks.check("experimental crowd display enabled on both games", False,
+                     "run with --config Research.CrowdDisplay=1")
+        return
+    if not start_host(lab, checks, save=LATE_SAVE) or not start_guest(lab, checks):
+        return
+    if not check_joined(lab, checks, "host", "guest", "horde display"):
+        return
+    host_debug = guest_debug = False
+    try:
+        host_debug, text = lab.debug("host", "begin")
+        if not checks.check("host opens a debug session", host_debug, text):
+            return
+        guest_debug, text = lab.debug("guest", "begin")
+        if not checks.check("guest opens a debug session", guest_debug, text):
+            return
+        for name in ("host", "guest"):
+            ok, text = lab.debug(name, "god-on")
+            if not checks.check(f"{name} enables god mode", ok, text):
+                return
+        host_mark, guest_mark = len(lab.log_text("host")), len(lab.log_text("guest"))
+        first, _ = lab.debug("host", "wake-horde", "hibernate 60")
+        time.sleep(3)
+        second, _ = lab.debug("host", "wake-horde", "hibernate 60")
+        time.sleep(12)
+        lab.debug("host", "wake-horde", "members")
+        host_count = crowd_member_count(lab.log_text("host")[host_mark:])
+        checks.check("host wakes a 100+ natural horde", first and second and host_count >= 100,
+                     f"{host_count} visible nearby crowd components")
+        time.sleep(15)
+        match = crowd_display_match(lab.log_text("host")[host_mark:], lab.log_text("guest")[guest_mark:])
+        checks.check("100+ guest actor positions match host samples within 2 m",
+                     match is not None and match[0] >= 100 and match[2] <= 200,
+                     f"{match[0]} matched handles, sequence {match[1]}, maximum sample-relative error {match[2]:.1f} cm"
+                     if match else "no matching source and replica samples")
+        host_log = lab.log_text("host")
+        stable, selections = crowd_display_assets_stable(host_log[:host_mark], host_log[host_mark:])
+        checks.check("crowd mesh and animation remain stable", stable, f"{selections} asset selections recorded")
+        for name in ("host", "guest"):
+            checks.check(f"{name} horde screenshot captured", lab.shot(name, "horde-display"))
+        checks.skip("horde animation and visibility", "screenshots require visual inspection")
+        checks.skip("horde combat and unseen-enemy damage", "display-only experiment; no crowd hits are forwarded")
+    finally:
+        for name, opened in (("host", host_debug), ("guest", guest_debug)):
+            if opened:
+                lab.debug(name, "god-off")
+                ok, text = lab.debug(name, "end", timeout=40)
+                checks.check(f"{name} debug session ends and saving is restored", ok, text)
+
+
 def scenario_horde(lab: Lab, checks: Checks) -> None:
     """Wake a natural horde on the host and verify its members are represented on the guest."""
     if not start_host(lab, checks, save=LATE_SAVE) or not start_guest(lab, checks):
@@ -3909,8 +4382,10 @@ def scenario_horde(lab: Lab, checks: Checks) -> None:
 SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "shutdown": scenario_shutdown,
     "horde": scenario_horde,
+    "horde-display": scenario_horde_display,
     "standin": scenario_standin,
     "pair": scenario_pair,
+    "passenger-pair": scenario_passenger_pair,
     "steam-pair": scenario_steam_pair,
     "native-readiness": scenario_native_readiness,
     "native-listener": scenario_native_listener,
@@ -3934,6 +4409,11 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "midjoin": scenario_midjoin,
     "dropinout": scenario_dropinout,
     "coop": scenario_coop,
+    "tutorial-census": scenario_tutorial_census,
+    "tutorial-display": scenario_tutorial_display,
+    "tutorial-pair": scenario_tutorial_pair,
+    "tutorial-simple-pair": scenario_tutorial_simple_pair,
+    "tutorial-trace": scenario_tutorial_trace,
     "replica-rebuild": scenario_replica_rebuild,
     "edges": scenario_edges,
     "edges-late": scenario_edges_late,
@@ -3950,7 +4430,8 @@ def over_steam(scenario: Callable[[Lab, Checks], None]) -> Callable[[Lab, Checks
     return run_over_steam
 
 
-SCENARIOS.update({f"steam-{key}": over_steam(SCENARIOS[key]) for key in ("dropinout", "catchup", "midjoin", "coop")})
+SCENARIOS.update({f"steam-{key}": over_steam(SCENARIOS[key]) for key in
+                  ("dropinout", "catchup", "midjoin", "coop", "tutorial-pair", "tutorial-simple-pair")})
 
 
 def run(name: str, asi: Path, archive: Path) -> int:

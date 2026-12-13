@@ -33,7 +33,8 @@ class DebugControlTests(unittest.TestCase):
                                ("time-probe", "ok"), ("time-probe", "error"),
                                ("enemy-health-all-on", "ok"), ("enemy-health-all-on", "error"),
                                ("kill-owned-enemy", "ok"), ("kill-owned-enemy", "error"),
-                               ("skin-cache-state", "ok"), ("skin-cache-state", "error")):
+                               ("skin-cache-state", "ok"), ("skin-cache-state", "error"),
+                               ("vehicle-enter", "ok"), ("vehicle-enter", "error")):
             def respond(_):
                 request = debug_control.read_ini(self.directory / "TheysGone-debug.ini")
                 number = request.getint("Debug", "Request")

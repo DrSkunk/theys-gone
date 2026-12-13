@@ -212,7 +212,7 @@ bool DumpObjects(const std::wstring& path, std::string& summary) {
     std::map<std::string, int> counts;
     static const char* kInteresting[] = {"mission", "objective", "manager", "director", "spawn", "encounter",
                                          "horde", "interact", "story", "quest", "task", "ambush", "camp",
-                                         "condition", "trigger", "perception", "faction", "stimul"};
+                                         "condition", "trigger", "perception", "faction", "stimul", "tutorial"};
     int live = 0;
     std::vector<std::string> named;
     for (int32_t i = 0, n = ObjectCount(); i < n; ++i) {
@@ -1414,7 +1414,11 @@ void PinControllerSingleton() {
     if (!IsLive(own) || *slot == own) return;
     Log("research: controller singleton %p pointed away from the local %s; restored to %s",
         static_cast<void*>(*slot), Name(pc).c_str(), FullName(own).c_str());
+    double pinEnteredAt = g_tracing ? Seconds() - g_traceStart : 0;
     *slot = own;
+    if (g_tracing)
+        Log("research: trace controller singleton pin enter=+%.6fs exit=+%.6fs",
+            pinEnteredAt, Seconds() - g_traceStart);
 }
 
 } // namespace
@@ -2542,37 +2546,51 @@ constexpr uint8_t kAmbientTickPrologue[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 
                                              0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55};
 using AmbientTickFn = void (*)(UObject*, float);
 AmbientTickFn g_ambientTickOriginal = nullptr;
-void** g_ambientTickVtable = nullptr;
+struct AmbientTickHook {
+    void** vtable;
+    AmbientTickFn original;
+};
+std::vector<AmbientTickHook> g_ambientTickHooks;
+std::unordered_set<void**> g_ambientTraceAttemptedVtables;
 thread_local UObject* g_activeAmbientTick = nullptr;
+UObject* g_localAmbient = nullptr;
 UObject* g_loadingAmbient = nullptr;
-int32_t g_ambientLastState = 0;
-uint8_t g_ambientLastStarted = 0;
-double g_ambientLastSample = 0;
-bool g_ambientHasSample = false;
-bool g_ambientReadFailure = false;
+struct AmbientTickSample {
+    uint64_t calls = 0;
+    int32_t state = 0;
+    uint8_t started = 0;
+    double sampledAt = 0;
+    bool hasSample = false;
+    bool readFailure = false;
+    float lastDelta = 0;
+};
+std::unordered_map<UObject*, AmbientTickSample> g_ambientSamples;
+constexpr uint64_t kAmbientTickLogLimit = 512;
 
-void TraceAmbientState(UObject* generator, bool finalSample) {
+void TraceAmbientState(UObject* generator, AmbientTickSample& sample, const char* target, bool finalSample) {
     if (!generator) return;
     if (!IsLive(generator)) {
-        if (finalSample) Log("research: ambient loading state unavailable: generator is no longer live");
+        if (finalSample)
+            Log("research: ambient generator state unavailable: target=%s generator is no longer live", target);
         return;
     }
     auto base = reinterpret_cast<const uint8_t*>(generator);
     auto state = base + 0xb38;
     auto started = base + 0xe3d;
     if (!ReadableMemory(state, sizeof(int32_t)) || !ReadableMemory(started, sizeof(uint8_t))) {
-        if (!g_ambientReadFailure) Log("research: ambient loading state unavailable: unreadable generator fields");
-        g_ambientReadFailure = true;
+        if (!sample.readFailure)
+            Log("research: ambient generator state unavailable: target=%s unreadable generator fields", target);
+        sample.readFailure = true;
         return;
     }
-    g_ambientReadFailure = false;
+    sample.readFailure = false;
     int32_t stateRaw = 0;
     uint8_t startedRaw = 0;
     std::memcpy(&stateRaw, state, sizeof stateRaw);
     std::memcpy(&startedRaw, started, sizeof startedRaw);
     double now = Seconds();
-    if (!finalSample && g_ambientHasSample && stateRaw == g_ambientLastState &&
-        startedRaw == g_ambientLastStarted && now - g_ambientLastSample < 5)
+    if (!finalSample && sample.hasSample && stateRaw == sample.state &&
+        startedRaw == sample.started && now - sample.sampledAt < 5)
         return;
     auto read = [](UObject** slot, UObject*& value) {
         if (!slot || !ReadableMemory(slot, sizeof *slot)) return false;
@@ -2599,38 +2617,107 @@ void TraceAmbientState(UObject* generator, bool finalSample) {
     bool localReadable = read(localSlot, local);
     auto actorTick = CallBool(generator, "IsActorTickEnabled");
     auto caller = finalSample ? std::string() : ExeStack();
-    Log("research: ambient loading state +%.3fs generator=[%s] stateRaw=%d startedRaw=%u sample=%s "
-        "world-singleton=%s local-generator=%s world-local=%s actor-tick=%s caller:%s",
+    Log("research: ambient %s state +%.3fs generator=[%s] stateRaw=%d startedRaw=%u sample=%s "
+        "world-singleton=%s local-generator=%s world-local=%s actor-tick=%s caller:%s "
+        "target=%s tick-calls=%llu last-delta=%.4f",
+        generator == g_loadingAmbient ? "loading" : "local",
         now - g_traceStart, FullName(generator).c_str(), stateRaw, static_cast<unsigned>(startedRaw),
         finalSample ? "trace-off" : "tick", compare(worldReadable, world, generator),
         compare(localReadable, local, generator), compare(worldReadable && localReadable, world, local),
-        actorTick.c_str(), caller.c_str());
-    g_ambientLastState = stateRaw;
-    g_ambientLastStarted = startedRaw;
-    g_ambientLastSample = now;
-    g_ambientHasSample = true;
+        actorTick.c_str(), caller.c_str(), target, static_cast<unsigned long long>(sample.calls), sample.lastDelta);
+    sample.state = stateRaw;
+    sample.started = startedRaw;
+    sample.sampledAt = now;
+    sample.hasSample = true;
 }
 
 void HookedAmbientTick(UObject* generator, float delta) {
+    double enteredAt = g_tracing ? Seconds() - g_traceStart : 0;
+    auto worldSlot = g_tracing && CheckedCode(kControllerSingletonWriterRva, kControllerSingletonWriter,
+                                               sizeof kControllerSingletonWriter)
+                         ? reinterpret_cast<UObject**>(g.imageBase + kControllerSingletonRva) : nullptr;
+    UObject* worldBefore = nullptr;
+    bool beforeReadable = worldSlot && ReadableMemory(worldSlot, sizeof *worldSlot);
+    if (beforeReadable) std::memcpy(&worldBefore, worldSlot, sizeof worldBefore);
     auto previous = g_activeAmbientTick;
     g_activeAmbientTick = generator;
     g_ambientTickOriginal(generator, delta);
     g_activeAmbientTick = previous;
-    if (g_tracing && generator == g_loadingAmbient) TraceAmbientState(generator, false);
+    if (!g_tracing || (generator != g_localAmbient && generator != g_loadingAmbient)) return;
+    auto& sample = g_ambientSamples[generator];
+    ++sample.calls;
+    sample.lastDelta = delta;
+    const char* target = generator == g_localAmbient && generator == g_loadingAmbient
+                             ? "local+loading"
+                             : (generator == g_localAmbient ? "local" : "loading");
+    if (generator == g_loadingAmbient && sample.calls <= kAmbientTickLogLimit) {
+        double exitedAt = Seconds() - g_traceStart;
+        UObject* worldAfter = nullptr;
+        bool afterReadable = worldSlot && ReadableMemory(worldSlot, sizeof *worldSlot);
+        if (afterReadable) std::memcpy(&worldAfter, worldSlot, sizeof worldAfter);
+        auto association = [generator](bool readable, UObject* world) {
+            return !readable ? "unavailable" : (!world ? "null" : (world == generator ? "same" : "other"));
+        };
+        auto caller = ExeStack();
+        Log("research: ambient loading tick generator=[%s] call=%llu enter=+%.6fs exit=+%.6fs "
+            "world-enter=%s world-exit=%s caller:%s",
+            (IsLive(generator) ? FullName(generator) : std::string("<stale>")).c_str(),
+            static_cast<unsigned long long>(sample.calls), enteredAt, exitedAt,
+            association(beforeReadable, worldBefore), association(afterReadable, worldAfter), caller.c_str());
+    } else if (generator == g_loadingAmbient && sample.calls == kAmbientTickLogLimit + 1) {
+        Log("research: ambient loading tick log limit reached; later calls are not logged");
+    }
+    TraceAmbientState(generator, sample, target, false);
 }
 
-bool InstallAmbientTrace() {
-    if (g_ambientTickVtable) {
-        if (ReadableMemory(g_ambientTickVtable + kAmbientTickSlot, sizeof(void*)) &&
-            g_ambientTickVtable[kAmbientTickSlot] == reinterpret_cast<void*>(&HookedAmbientTick))
-            return true;
-        Log("research: ambient trace unavailable: previously hooked slot changed");
+bool InstallAmbientTrace(UObject* generator) {
+    auto cls = FindClass("BendAmbientGenerator");
+    if (!IsLive(generator) || !cls || !IsA(generator, cls) || !generator->vtable ||
+        !ReadableMemory(generator->vtable + kAmbientTickSlot, sizeof(void*))) {
+        Log("research: ambient trace unavailable: generator or vtable is invalid");
         return false;
     }
+    auto vtable = generator->vtable;
+    g_ambientTraceAttemptedVtables.insert(vtable);
     if (!CheckedCode(kAmbientTickRva, kAmbientTickPrologue, sizeof kAmbientTickPrologue)) {
         Log("research: ambient trace unavailable: Tick prologue mismatch");
         return false;
     }
+    for (const auto& hook : g_ambientTickHooks) {
+        if (hook.vtable == vtable) {
+            if (ReadableMemory(vtable + kAmbientTickSlot, sizeof(void*)) &&
+                vtable[kAmbientTickSlot] == reinterpret_cast<void*>(&HookedAmbientTick))
+                return true;
+            Log("research: ambient trace unavailable: previously hooked slot changed");
+            return false;
+        }
+    }
+    if (vtable[kAmbientTickSlot] == reinterpret_cast<void*>(&HookedAmbientTick)) {
+        Log("research: ambient trace unavailable: Tick slot is hooked but not owned by this trace");
+        return false;
+    }
+    if (reinterpret_cast<uintptr_t>(vtable[kAmbientTickSlot]) != g.imageBase + kAmbientTickRva) {
+        Log("research: ambient trace unavailable: Tick slot mismatch");
+        return false;
+    }
+    auto original = reinterpret_cast<AmbientTickFn>(vtable[kAmbientTickSlot]);
+    if (g_ambientTickOriginal && g_ambientTickOriginal != original) {
+        Log("research: ambient trace unavailable: generator Tick targets differ");
+        return false;
+    }
+    bool setOriginal = !g_ambientTickOriginal;
+    if (setOriginal) g_ambientTickOriginal = original;
+    if (!PatchSlot(vtable, kAmbientTickSlot, reinterpret_cast<void*>(&HookedAmbientTick))) {
+        if (setOriginal) g_ambientTickOriginal = nullptr;
+        Log("research: ambient trace unavailable: could not patch Tick slot");
+        return false;
+    }
+    g_ambientTickHooks.push_back({vtable, original});
+    Log("research: ambient trace installed on %s", FullName(generator).c_str());
+    return true;
+}
+
+bool InstallAmbientTrace() {
     auto pc = LocalController();
     auto field = pc ? reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(pc) + kControllerSingletonOffset) : nullptr;
     if (!pc || !ReadableMemory(field, sizeof *field)) {
@@ -2638,41 +2725,36 @@ bool InstallAmbientTrace() {
         return false;
     }
     auto generator = *field;
-    auto cls = FindClass("BendAmbientGenerator");
-    if (!IsLive(generator) || !cls || !IsA(generator, cls) || !generator->vtable ||
-        !ReadableMemory(generator->vtable + kAmbientTickSlot, sizeof(void*))) {
-        Log("research: ambient trace unavailable: local generator or vtable is invalid");
+    if (!IsLive(generator)) {
+        Log("research: ambient trace unavailable: local generator is invalid");
         return false;
     }
-    auto vtable = generator->vtable;
-    if (reinterpret_cast<uintptr_t>(vtable[kAmbientTickSlot]) != g.imageBase + kAmbientTickRva) {
-        Log("research: ambient trace unavailable: Tick slot mismatch");
-        return false;
-    }
-    g_ambientTickOriginal = reinterpret_cast<AmbientTickFn>(vtable[kAmbientTickSlot]);
-    if (!PatchSlot(vtable, kAmbientTickSlot, reinterpret_cast<void*>(&HookedAmbientTick))) {
-        Log("research: ambient trace unavailable: could not patch Tick slot");
-        return false;
-    }
-    g_ambientTickVtable = vtable;
-    Log("research: ambient trace installed on %s", FullName(generator).c_str());
-    return true;
+    g_localAmbient = generator;
+    g_ambientSamples.try_emplace(generator);
+    return InstallAmbientTrace(generator);
 }
 
 bool RemoveAmbientTrace() {
-    if (!g_ambientTickVtable) return true;
-    if (!ReadableMemory(g_ambientTickVtable + kAmbientTickSlot, sizeof(void*)) ||
-        g_ambientTickVtable[kAmbientTickSlot] != reinterpret_cast<void*>(&HookedAmbientTick)) {
-        Log("research: ambient trace could not be removed: Tick slot changed");
-        return false;
+    bool restored = true;
+    for (auto hook = g_ambientTickHooks.begin(); hook != g_ambientTickHooks.end();) {
+        if (!ReadableMemory(hook->vtable + kAmbientTickSlot, sizeof(void*)) ||
+            hook->vtable[kAmbientTickSlot] != reinterpret_cast<void*>(&HookedAmbientTick)) {
+            Log("research: ambient trace could not be removed: Tick slot changed");
+            restored = false;
+            ++hook;
+            continue;
+        }
+        if (!PatchSlot(hook->vtable, kAmbientTickSlot, reinterpret_cast<void*>(hook->original))) {
+            Log("research: ambient trace could not be removed: Tick slot is not writable");
+            restored = false;
+            ++hook;
+            continue;
+        }
+        Log("research: ambient trace removed");
+        hook = g_ambientTickHooks.erase(hook);
     }
-    if (!PatchSlot(g_ambientTickVtable, kAmbientTickSlot, reinterpret_cast<void*>(g_ambientTickOriginal))) {
-        Log("research: ambient trace could not be removed: Tick slot is not writable");
-        return false;
-    }
-    g_ambientTickVtable = nullptr;
-    Log("research: ambient trace removed");
-    return true;
+    if (g_ambientTickHooks.empty()) g_ambientTickOriginal = nullptr;
+    return restored && g_ambientTickHooks.empty();
 }
 
 } // namespace
@@ -2681,9 +2763,10 @@ void TraceStart() {
     g_trace.clear();
     g_traceFunctions.clear();
     g_loadingTraceCount = 0;
+    g_localAmbient = nullptr;
     g_loadingAmbient = nullptr;
-    g_ambientHasSample = false;
-    g_ambientReadFailure = false;
+    g_ambientSamples.clear();
+    g_ambientTraceAttemptedVtables.clear();
     g_traceStart = Seconds();
     g_tracing = true;
     InstallAmbientTrace();
@@ -2736,8 +2819,10 @@ void TraceLoadingEvent(UObject* obj, UObject* fn, void* parms, detail::LoadingTr
     if (g_activeAmbientTick) {
         std::string generator = Describe(g_activeAmbientTick), controller = "?", connection = "?";
         if (IsLive(g_activeAmbientTick)) {
-            if (kind == detail::LoadingTraceKind::construct && !g_loadingAmbient)
+            if (kind == detail::LoadingTraceKind::construct && !g_loadingAmbient) {
                 g_loadingAmbient = g_activeAmbientTick;
+                g_ambientSamples.try_emplace(g_loadingAmbient);
+            }
             auto field = reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(g_activeAmbientTick) + 0xcf0);
             if (ReadableMemory(field, sizeof *field)) {
                 auto pc = *field;
@@ -2760,6 +2845,10 @@ void TraceLoadingEvent(UObject* obj, UObject* fn, void* parms, detail::LoadingTr
 void TraceEvent(UObject* obj, UObject* fn, void* parms) {
     if (!g_tracing || !obj || !fn) return;
     WatchJoinedController();
+    static UObject* ambientClass = FindClass("BendAmbientGenerator");
+    if (IsLive(obj) && ambientClass && IsA(obj, ambientClass) && obj->vtable &&
+        !g_ambientTraceAttemptedVtables.contains(obj->vtable))
+        InstallAmbientTrace(obj);
     if (g_trace.size() >= 200000) return;
     auto [function, inserted] = g_traceFunctions.try_emplace(fn);
     if (inserted && IsLive(fn)) {
@@ -2796,7 +2885,12 @@ bool TraceStop(const std::wstring& path, std::string& summary) {
         summary = "no trace is running; send trace-on first";
         return false;
     }
-    TraceAmbientState(g_loadingAmbient, true);
+    for (auto& [generator, sample] : g_ambientSamples) {
+        const char* target = generator == g_localAmbient && generator == g_loadingAmbient
+                                 ? "local+loading"
+                                 : (generator == g_localAmbient ? "local" : "loading");
+        TraceAmbientState(generator, sample, target, true);
+    }
     g_tracing = false;
     bool ambientRestored = RemoveAmbientTrace();
     FILE* file = _wfopen(path.c_str(), L"w");
@@ -2869,7 +2963,7 @@ bool IsMissionToken(int32_t nameIndex) {
     if (!inserted) return it->second;
     std::string lower = NameString(nameIndex);
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    for (const char* token : {"job", "mission", "objective", "checkpoint", "quest", "story"})
+    for (const char* token : {"job", "mission", "objective", "checkpoint", "quest", "story", "tutorial"})
         if (lower.find(token) != std::string::npos) return it->second = true;
     return false;
 }
@@ -6034,6 +6128,56 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, WorldTrac
     summary = "GenerateCrowdMember called " + std::to_string(called) + " of " + std::to_string(count) + " times on " +
               FullName(generator);
     return called > 0;
+}
+
+bool ShowTutorialProbe(UObject* pawn, std::string& summary) {
+    auto library = FindDefaultObject("BendLib_UI_FunctionLibrary_C");
+    auto cls = FindClass("BendTutorialMultiData");
+    auto asset = cls ? FindLoadedObject(
+        "/Game/Libraries/Blueprints/Missions/Tutorials/MultiPanel/Tutorial_HordeBehavior.Tutorial_HordeBehavior",
+        cls) : nullptr;
+    if (!IsLive(pawn) || !IsLive(library) || !IsLive(asset)) {
+        summary = "player, tutorial library or loaded horde tutorial asset unavailable";
+        return false;
+    }
+    Call display(library, "DisplayTutorialMulti");
+    if (!display.set("DataAsset", asset).setBool("HiddenTutorial", false).set("__WorldContext", pawn).invoke()) {
+        summary = "native tutorial display call failed";
+        return false;
+    }
+    auto widget = display.get<UObject*>("Widget");
+    Call visible(widget, "IsVisible");
+    if (!IsLive(widget) || !visible.invoke() || !visible.get<bool>("ReturnValue")) {
+        summary = "native tutorial display returned no visible widget";
+        return false;
+    }
+    summary = "opened " + FullName(asset) + " using " + FullName(widget);
+    return true;
+}
+
+bool ShowSimpleTutorialProbe(UObject* pawn, std::string& summary) {
+    auto library = FindDefaultObject("BendLib_UI_FunctionLibrary_C");
+    auto cls = FindClass("BendTutorialSimpleData");
+    auto asset = cls ? FindLoadedObject(
+        "/Game/Libraries/Blueprints/Missions/Tutorials/Simple/Tutorial_Melee.Tutorial_Melee", cls) : nullptr;
+    if (!IsLive(pawn) || !IsLive(library) || !IsLive(asset)) {
+        summary = "player, tutorial library or loaded melee tutorial asset unavailable";
+        return false;
+    }
+    Call display(library, "DisplayTutorialSimpleByName");
+    if (!display.set("TutorialName", asset->name).setBool("HiddenTutorial", false)
+             .set("__WorldContext", pawn).invoke()) {
+        summary = "native simple-tutorial display call failed";
+        return false;
+    }
+    auto widget = display.get<UObject*>("Widget");
+    Call visible(widget, "IsVisible");
+    if (!IsLive(widget) || !visible.invoke() || !visible.get<bool>("ReturnValue")) {
+        summary = "native simple-tutorial display returned no visible widget";
+        return false;
+    }
+    summary = "opened " + FullName(asset) + " using " + FullName(widget);
+    return true;
 }
 
 // The tutorial panel (UI_TutorialPanel_C) closes through its Continue handler; the HUD's CloseTutorial interface

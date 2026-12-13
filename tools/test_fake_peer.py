@@ -63,6 +63,8 @@ class ProtocolTest(unittest.TestCase):
         self.assertTrue(fake_peer.decode(host)['flags'] & fake_peer.HOST_SAVE)
         pawns = data[:6] + struct.pack('<H', fake_peer.PAWN_ENEMIES) + data[8:]
         self.assertTrue(fake_peer.decode(pawns)['flags'] & fake_peer.PAWN_ENEMIES)
+        crowd = data[:-1] + bytes([fake_peer.CROWD_DISPLAY])
+        self.assertTrue(fake_peer.decode(crowd)['extra'] & fake_peer.CROWD_DISPLAY)
 
     def test_round_trip(self):
         data = fake_peer.encode(7, 1234, (1.0, -2.0, 3.5), 90.0, -5.0, (10.0, 0.0, -1.0), 'Boozer')
