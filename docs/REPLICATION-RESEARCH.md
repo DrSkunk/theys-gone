@@ -8698,3 +8698,21 @@ separate-PC behavior.
   is diagnosed or a new test hypothesis is recorded. First restore a safe,
   responsive lab state; then verify the native driver-entry probe before
   attempting guest seating.
+
+### Lab state and two-PC baseline setup (2026-12-13)
+
+- **Lab:** `labctl preflight` reported IDLE. The black-screen host clone from
+  `passenger-pair-20261207T230733` was no longer running, so no process was
+  stopped.
+- **Two-PC hypothesis:** over Steam with protocol v16, a CO-OP menu join and
+  host-save transfer complete with no Steam send failures, and both PCs'
+  files restore hash-identical.
+- **Observed:** `twopc prep` backed up both PCs (host 57 save files, guest
+  85) and installed ASI SHA-256
+  `793a84f320ad16ee945b3fdd1d7242eeac24787b0fd527917104c69d464b80e0`.
+  `launch` reported that Days Gone did not start on the host (a Steam Deck)
+  within 60 s. A screenshot showed another game in the foreground, so the run
+  was stopped before any input was sent. `twopc restore` restored both PCs;
+  every save, ASI and INI hash matched the backup.
+- **Result:** not run; no gameplay evidence. Item 2 remains untested on two
+  PCs. Rerun only when both PCs are confirmed idle.
