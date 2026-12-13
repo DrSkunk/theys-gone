@@ -3524,5 +3524,30 @@ class UseSaveTests(unittest.TestCase):
                 self.assertEqual((folder / "profile.sav").read_bytes(), b"old")
 
 
+class EnterStartupStallTests(unittest.TestCase):
+    NETWORK = "[16:42:30.798] network: UDP port 27777 open\n"
+
+    def enter(self, log: str, stall: str, timeout: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as tmp:
+            win64 = Path(tmp) / "host" / "game" / "BendGame" / "Binaries" / "Win64"
+            win64.mkdir(parents=True)
+            (win64 / "TheysGone.log").write_text(log)
+            env = {**os.environ, "THEYS_GONE_LAB": tmp, "THEYS_GONE_LAB_STALL": stall}
+            return subprocess.run(["bash", str(scenario.LAB_SH), "enter", "host", timeout], env=env,
+                                  capture_output=True, text=True, timeout=30)
+
+    def test_network_without_a_plugin_tick_is_a_startup_stall(self):
+        result = self.enter(self.NETWORK, stall="0", timeout="60")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("startup stall", result.stderr)
+        self.assertIn("startup stall", scenario.command_output(result))
+
+    def test_a_ticking_plugin_is_not_a_stall(self):
+        result = self.enter(self.NETWORK + "[16:42:35.538] perf: updates=3.9/s\n", stall="0", timeout="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("startup stall", result.stderr)
+        self.assertIn("did not load", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

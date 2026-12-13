@@ -441,12 +441,23 @@ cmd_log() {
 
 # Passes the title splash and loads the newest save; waits until the player has health.
 cmd_enter() {
-    local name="${1:?instance name}" log timeout="${2:-600}" start
+    local name="${1:?instance name}" log timeout="${2:-600}" start ready="" stall="${THEYS_GONE_LAB_STALL:-120}"
     log="$(win64 "$name")/TheysGone.log"
     start=$SECONDS
     # The world and player controller load behind the title splash.
     until grep -q "local controller:" "$log" 2>/dev/null; do
         [ $((SECONDS - start)) -lt "$timeout" ] || die "$name: the game did not load after ${timeout}s"
+        # Known lab hang: the plugin log stops after network startup and the first plugin tick (perf,
+        # normally ~5 s later) never comes. The plugin truncates its log at startup, so the timer restarts
+        # whenever the network line is absent.
+        if grep -qE "network: (Steam ready|UDP port [0-9]+ open)" "$log" 2>/dev/null; then
+            ready="${ready:-$SECONDS}"
+            if ! grep -q "\] perf: " "$log" && [ $((SECONDS - ready)) -ge "$stall" ]; then
+                die "$name: startup stall: network ready but no plugin tick after ${stall}s; game left running"
+            fi
+        else
+            ready=""
+        fi
         sleep 3
     done
     until cmd_debug "$name" continue-title 2>/dev/null | grep -q '^ok'; do

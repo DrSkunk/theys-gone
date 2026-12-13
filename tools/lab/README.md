@@ -98,6 +98,11 @@ $L stop guest; $L stop host; $L destroy guest; $L destroy host
 invokes Continue when it is available, then waits until the player has health.
 With `HostSave=1` the guest then downloads the host's save and reloads into
 it. Both `enter` and `debug` require `DebugTools=1` in the disposable instance.
+`enter` fails early with `startup stall` when the plugin logged network
+startup but no first tick (`perf:`) within `THEYS_GONE_LAB_STALL` seconds
+(default 120; healthy startups tick about 5 s later). This is the known lab
+hang with a black screen. The game is left running for a menu exit or an
+authorized stop.
 The `key`, `hold` and `focus` helpers use the active Xwayland authorization
 path from the systemd user environment.
 

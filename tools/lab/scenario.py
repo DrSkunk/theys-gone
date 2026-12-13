@@ -789,6 +789,11 @@ def check_recovered_story(lab: Lab, checks: Checks, guest: str, original: tuple[
                  f"before {original}, after {actual}")
 
 
+def command_output(result: subprocess.CompletedProcess, limit: int = 200) -> str:
+    """The tail of a lab command's output, including its stderr error (such as an `enter` startup stall)."""
+    return f"{result.stdout.strip()} {(getattr(result, 'stderr', None) or '').strip()}".strip()[-limit:]
+
+
 def start_host(lab: Lab, checks: Checks, name: str = "host", save: Path | None = None) -> bool:
     if lab.transport == "steam":
         lab.lobby = start_steam_host(lab, checks, name, save)
@@ -798,7 +803,7 @@ def start_host(lab: Lab, checks: Checks, name: str = "host", save: Path | None =
         lab.use_save(name, save)
     lab.sh("start", name)
     entered = lab.sh("enter", name, "600", check=False)
-    return checks.check(f"{name} reaches gameplay", entered.returncode == 0, entered.stdout.strip()[-200:])
+    return checks.check(f"{name} reaches gameplay", entered.returncode == 0, command_output(entered))
 
 
 def start_guest_from_title(lab: Lab, checks: Checks, name: str = "guest", port: int = HOST_PORT + 1,
@@ -1155,7 +1160,7 @@ def scenario_native_listener(lab: Lab, checks: Checks, *, drop_streaming: bool =
     lab.sh("config", "host", f"Research.DropStreamingStatus={drops}", f"Research.DropLevelVisibility={drops}")
     lab.sh("start", "host")
     entered = lab.sh("enter", "host", "600", check=False)
-    if not checks.check("host starts its own gameplay", entered.returncode == 0, entered.stdout.strip()[-200:]):
+    if not checks.check("host starts its own gameplay", entered.returncode == 0, command_output(entered)):
         return
     lab.settle_saves("host")
     ok, text = lab.debug("host", "begin")
@@ -1233,7 +1238,7 @@ def start_steam_host(lab: Lab, checks: Checks, name: str = "host", save: Path | 
         lab.use_save(name, save)
     lab.sh("start", name)
     entered = lab.sh("enter", name, "600", check=False)
-    if not checks.check(f"{name} reaches gameplay", entered.returncode == 0, entered.stdout.strip()[-200:]):
+    if not checks.check(f"{name} reaches gameplay", entered.returncode == 0, command_output(entered)):
         return 0
     return open_steam_lobby(lab, checks, name)
 
@@ -1306,7 +1311,7 @@ def scenario_native_readiness(lab: Lab, checks: Checks) -> None:
             lab.sh("start", name)
         entered = lab.sh("enter", name, "600", check=False)
         if not checks.check(f"{name} starts its own gameplay", entered.returncode == 0,
-                            entered.stdout.strip()[-200:]):
+                            command_output(entered)):
             return
     lab.settle_saves("guest")
 
@@ -1693,7 +1698,7 @@ def scenario_native_join(lab: Lab, checks: Checks, *, combat: bool = False, pres
             lab.sh("start", name)
         entered = lab.sh("enter", name, "600", check=False)
         if not checks.check(f"{name} starts its own gameplay", entered.returncode == 0,
-                            entered.stdout.strip()[-200:]):
+                            command_output(entered)):
             return
         if presentation and name == "host":
             native_presentation_stage(lab, checks, "solo")
@@ -2384,7 +2389,7 @@ def scenario_saveguard(lab: Lab, checks: Checks) -> None:
     if not checks.check("guest closes the title CO-OP menu", closed is not None):
         return
     entered = lab.sh("enter", "guest", "600", check=False)
-    if checks.check("guest can continue its own save", entered.returncode == 0, entered.stdout.strip()[-200:]):
+    if checks.check("guest can continue its own save", entered.returncode == 0, command_output(entered)):
         state = lab.snapshot("guest") or {}
         checks.check("the warning clears in solo gameplay",
                      state.get("pawn") is True and state.get("titleWarningActive") is False
@@ -2429,7 +2434,7 @@ def scenario_guard_burst(lab: Lab, checks: Checks) -> None:
                PlayerName="Guest", DebugFailSaveGuard="1")
     lab.sh("start", "guest", "--steam-home", str(SECOND_STEAM))
     entered = lab.sh("enter", "guest", "600", check=False)
-    if not checks.check("guest starts its own save", entered.returncode == 0, entered.stdout.strip()[-200:]):
+    if not checks.check("guest starts its own save", entered.returncode == 0, command_output(entered)):
         return
     lab.settle_saves("guest")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
@@ -2516,7 +2521,7 @@ def scenario_guard_filesystem(lab: Lab, checks: Checks) -> None:
             return
         lab.sh("start", "guest", "--steam-home", str(SECOND_STEAM))
         entered = lab.sh("enter", "guest", "600", check=False)
-        if not checks.check("guest starts its own save", entered.returncode == 0, entered.stdout.strip()[-200:]):
+        if not checks.check("guest starts its own save", entered.returncode == 0, command_output(entered)):
             return
         lab.settle_saves("guest")
         lab.guard_saves("guest")
@@ -2633,7 +2638,7 @@ def check_failed_adoption(lab: Lab, checks: Checks, *, hotjoin: bool, guest: str
         if lab.check_saves(checks, guest, "guest's own saves remain unchanged before solo play"):
             entered = lab.sh("enter", guest, "600", check=False)
             if checks.check("guest can continue its own save after the failure", entered.returncode == 0,
-                            entered.stdout.strip()[-200:]):
+                            command_output(entered)):
                 own = lab.wait_for(guest, solo_gameplay, timeout=120, interval=3)
                 if checks.check("guest continues alone without the sandbox", own is not None) and original is not None:
                     check_recovered_story(lab, checks, guest, original)
@@ -2654,7 +2659,7 @@ def scenario_guard_adopt_hotjoin(lab: Lab, checks: Checks) -> None:
     lab.sh("start", "guest", "--steam-home", str(SECOND_STEAM))
     entered = lab.sh("enter", "guest", "600", check=False)
     if not checks.check("guest starts its own save before hot-joining", entered.returncode == 0,
-                        entered.stdout.strip()[-200:]):
+                        command_output(entered)):
         return
     lab.settle_saves("guest")
     initial = lab.wait_for("guest", lambda s: solo_gameplay(s) and story_identity(s) is not None, timeout=60)
@@ -2700,7 +2705,7 @@ def check_successful_solo_adoption(lab: Lab, checks: Checks, guest: str,
         return
     entered = lab.sh("enter", guest, "600", check=False)
     if not checks.check("guest can continue its own save after leaving", entered.returncode == 0,
-                        entered.stdout.strip()[-200:]):
+                        command_output(entered)):
         return
     check_recovered_story(lab, checks, guest, original)
 
@@ -2715,7 +2720,7 @@ def run_guard_solo(lab: Lab, checks: Checks, *, fail_adoption: bool, later_story
     lab.sh("start", guest)
     entered = lab.sh("enter", guest, "600", check=False)
     if not checks.check("guest starts its own save before hot-joining", entered.returncode == 0,
-                        entered.stdout.strip()[-200:]):
+                        command_output(entered)):
         return
     lab.settle_saves(guest)
     initial = lab.wait_for(guest, lambda s: solo_gameplay(s) and story_identity(s) is not None, timeout=60)
@@ -2810,7 +2815,7 @@ def return_to_own_save(lab: Lab, checks: Checks, guest: str = "guest", why: str 
     if not lab.check_saves(checks, guest, f"guest's own saves untouched by the session{why}"):
         return {}
     entered = lab.sh("enter", guest, "600", check=False)
-    if not checks.check(f"guest continues its own save{why}", entered.returncode == 0, entered.stdout.strip()[-200:]):
+    if not checks.check(f"guest continues its own save{why}", entered.returncode == 0, command_output(entered)):
         return {}
     own = lab.wait_for(guest, solo_gameplay, timeout=120, interval=3)
     if not checks.check(f"guest plays its own save outside the session{why}",
@@ -2887,7 +2892,7 @@ def crash_host_and_recover(lab: Lab, checks: Checks, guest: str = "guest") -> No
     lab.sh("start", "host")
     entered = lab.sh("enter", "host", "600", check=False)
     if not checks.check("crashed host continues its own save", entered.returncode == 0,
-                        entered.stdout.strip()[-200:]):
+                        command_output(entered)):
         return
     resumed = lab.wait_for("host", lambda s: s.get("pawn") is True and (s.get("story") or {}).get("valid") is True,
                            timeout=120, interval=3)
@@ -2938,7 +2943,7 @@ def scenario_save_recovery(lab: Lab, checks: Checks) -> None:
     lab.sh("start", "guest", "--steam-home", str(SECOND_STEAM))
     entered = lab.sh("enter", "guest", "600", check=False)
     if not checks.check("guest starts its own save before joining", entered.returncode == 0,
-                        entered.stdout.strip()[-200:]):
+                        command_output(entered)):
         return
     lab.settle_saves("guest")
     original = lab.wait_for("guest", lambda s: solo_gameplay(s) and story_identity(s) is not None, timeout=60)
@@ -3301,7 +3306,7 @@ def scenario_save_recovery_autolan(lab: Lab, checks: Checks) -> None:
     lab.sh("start", guest, "--steam-home", str(SECOND_STEAM))
     entered = lab.sh("enter", guest, "600", check=False)
     if not checks.check("automatic LAN guest starts its own save while the host is offline",
-                        entered.returncode == 0, entered.stdout.strip()[-200:]):
+                        entered.returncode == 0, command_output(entered)):
         return
     lab.settle_saves(guest)
     initial = lab.wait_for(guest, lambda s: s.get("kind") == "lan-join" and s.get("connected") is False
@@ -3350,7 +3355,7 @@ def scenario_save_recovery_autolan(lab: Lab, checks: Checks) -> None:
         return
     entered = lab.sh("enter", guest, "600", check=False)
     if not checks.check("automatic LAN guest continues its own save", entered.returncode == 0,
-                        entered.stdout.strip()[-200:]):
+                        command_output(entered)):
         return
     check_recovered_story(lab, checks, guest, original)
 
