@@ -8716,3 +8716,37 @@ separate-PC behavior.
   every save, ASI and INI hash matched the backup.
 - **Result:** not run; no gameplay evidence. Item 2 remains untested on two
   PCs. Rerun only when both PCs are confirmed idle.
+
+### Two-PC Steam baseline of the core loop (2026-12-13, two PCs, Steam)
+
+- **Setup:** host on a Steam Deck, guest on a Linux/Proton PC, with two
+  separate Steam accounts. Protocol v16, ASI SHA-256
+  `793a84f320ad16ee945b3fdd1d7242eeac24787b0fd527917104c69d464b80e0`,
+  no INI (`DebugTools` off). `twopc prep` label `20261213b-steam`.
+- **Hypothesis:** over Steam, a CO-OP menu join and host-save transfer
+  finish with no send failures, both avatars appear, time and weather
+  follow the host, and both PCs' files restore hash-identical. A send
+  failure or a missing avatar would put two-PC networking ahead of the
+  native-replication spike.
+- **Observed, per step:**
+  - Join through the title CO-OP menu (JOIN GAME → the host's friends
+    lobby): **PASS**.
+  - Host-save transfer: **PASS**. Snapshot of 7,437,970 bytes received in
+    51.4 s (pull window 63 chunks), installed, and the host-progress hash
+    verified; **0** send-failure lines on either PC (before the pacing fix:
+    about 36 s with about 1,300 failures).
+  - Avatars: **PASS**. Each screen showed the partner next to the local
+    player. The guest logged `visible=1` with streamed animation and bike,
+    about 120 pose packets/s (about 91 kB/s), and 0 rejected packets.
+  - Time and weather: **PASS**. The guest logged `world sync: time
+    11.811 -> 13.402` to the host's clock.
+  - Performance: guest tick mean about 1.4 ms (peak about 6 ms), 30 sends/s
+    each way, buffer about 115 ms.
+  - Menu quit on both PCs: **PASS** (both processes exited). `twopc restore`:
+    **PASS**; every save, ASI and INI hash matched the backup on both PCs, so
+    the guest save sandbox left the guest's own 85 save files untouched.
+- **Untested:** flashlight, debug enemies (they need `DebugTools=1`), leave
+  and rejoin, story catch-up after a host save, reloading the guest's own
+  save in a later session, and sleep.
+- **Minor:** the host showed the stock title logo because `twopc prep`
+  installs only the ASI, not the branding pak.

@@ -19,9 +19,9 @@ QA levels are defined in [DEVELOPMENT.md](DEVELOPMENT.md#qa-levels-and-evidence)
 
 | Area | One-PC lab | Two PCs / Steam | State |
 |---|---|---|---|
-| Join from title, hot join, leave, rejoin | Automated: `pair`, `dropinout`, `coop`; over Steam between two accounts: `steam-pair`, `steam-dropinout`, `steam-coop`, `steam-catchup`, `steam-midjoin` (all passed; 1 earlier guest load fault, 1 Steam lobby loss) | 2026-11-06 Steam join worked with the old menu; the drop-in CO-OP menu is untested on two PCs | Works on one PC; [Steam lab evidence](REPLICATION-RESEARCH.md#steam-drop-inout-crash-recovery-and-save-transfer-pacing-2026-12-03-one-pc-two-games-steam-and-lan) |
+| Join from title, hot join, leave, rejoin | Automated: `pair`, `dropinout`, `coop`; over Steam between two accounts: `steam-pair`, `steam-dropinout`, `steam-coop`, `steam-catchup`, `steam-midjoin` (all passed; 1 earlier guest load fault, 1 Steam lobby loss) | CO-OP menu join PASS over Steam on two PCs (2026-12-13); leave and rejoin untested | Works on one PC; [Steam lab evidence](REPLICATION-RESEARCH.md#steam-drop-inout-crash-recovery-and-save-transfer-pacing-2026-12-03-one-pc-two-games-steam-and-lan) |
 | Guest or host crash, then recovery | Automated in `dropinout` and `steam-dropinout`: either game is killed, the other keeps playing or returns to its own save, both rejoin with matching story | Untested | Works on one PC |
-| Host-save transfer | Automated; 7.7 MB in 51–53 s over Steam with no send failures after the adaptive pull window ([evidence](REPLICATION-RESEARCH.md#steam-drop-inout-crash-recovery-and-save-transfer-pacing-2026-12-03-one-pc-two-games-steam-and-lan)) | 7.5 MB in about 36 s with ~1,300 Steam send failures (before the fix) | Works on one PC; pacing fix untested on two PCs |
+| Host-save transfer | Automated; 7.7 MB in 51–53 s over Steam with no send failures after the adaptive pull window ([evidence](REPLICATION-RESEARCH.md#steam-drop-inout-crash-recovery-and-save-transfer-pacing-2026-12-03-one-pc-two-games-steam-and-lan)) | 7.4 MB in 51 s with 0 send failures (2026-12-13, [evidence](REPLICATION-RESEARCH.md#two-pc-steam-baseline-of-the-core-loop-2026-12-13-two-pcs-steam)) | Works |
 | Guest save safety (sandbox, recovery) | Automated: `saveguard`, `save-recovery`, `save-recovery-autolan`, `guard-*` | Not rerun since the recovery rework | Works on one PC; pause-menu return on a borrowed save is unvalidated |
 | Avatars, animation, items, appearance, flashlight | Automated (`coop`) | Two-PC tested (no flashlight) | Works |
 | Time, weather, shared sleep | Automated (`coop`, `sleep`) | Time/weather two-PC tested; sleep untested | Works |
@@ -166,7 +166,11 @@ adding a readiness guard. If the fault recurs with `asset-loaded=yes`, test
    guest's own save afterwards. Save-transfer pulls now adapt to the link
    and logged no Steam send failures in the one-PC lab
    ([evidence](REPLICATION-RESEARCH.md#steam-drop-inout-crash-recovery-and-save-transfer-pacing-2026-12-03-one-pc-two-games-steam-and-lan));
-   confirm on two PCs.
+   confirm on two PCs. **2026-12-13:** join, transfer (0 send failures),
+   avatars, time/weather and menu quit PASS
+   ([evidence](REPLICATION-RESEARCH.md#two-pc-steam-baseline-of-the-core-loop-2026-12-13-two-pcs-steam)).
+   Remaining: flashlight, debug enemies (`DebugTools=1`), leave and rejoin,
+   story catch-up, the guest's own save in a later session.
    *Start:* `src/coop/steam.cpp`, `save_transfer.cpp`, `savesync.hpp`.
    *Done when:* each step has a PASS/FAIL entry in the research log and the
    transfer logs no send failures. Needs a second PC and a second Steam
