@@ -84,10 +84,29 @@ investigations are in the [research log](REPLICATION-RESEARCH.md).
   apart, but still only one Tick callback; after the pin, the world pointer
   matched the local generator. This is consistent with redirected singleton
   dispatch, not proof of cause. Keep the pin because it protects teardown.
-  Stop repeating the same spawn request; trace calls to both the loading and
-  local generators while leaving the pin enabled, and separately test an
-  unobstructed input path. Do not suppress the widget without establishing
-  why loading persists. The observed
+  The opt-in `trace-on`/`trace-off` diagnostic now tracks the local generator
+  and the generator correlated with loading-widget construction separately.
+  Its state samples include cumulative Tick-call counts and the last delta;
+  the final sample reports counts even when state did not change. The trace
+  attempts to hook each distinct ambient-generator vtable it encounters
+  through ProcessEvent, reports validation failures, and restores successful
+  hooks at trace-off. The 2026-12-07 trace after sandbox sign-in recorded
+  continued local-generator calls on both games. The loading-generator count
+  remained 1 on the guest, while the host's increased from 1 to 43; the
+  samples do not establish when the host's additional calls occurred
+  relative to the pin
+  ([evidence](REPLICATION-RESEARCH.md#native-loading-generator-tick-comparison-2026-12-07-one-pc-two-games-steam)).
+  A subsequent per-call trace recorded one host and nine guest loading
+  generator calls, all before the pin, followed by local-generator calls.
+  The guest's first call stack contained an actor dispatch return address,
+  and its next eight contained a singleton dispatch return address; this
+  agrees with the observed singleton associations. Stack candidates and
+  recorded calls do not prove complete dispatch coverage or why loading
+  persists, and this run cannot time the earlier host calls
+  ([evidence](REPLICATION-RESEARCH.md#native-loading-per-call-dispatch-trace-2026-12-07-one-pc-two-games-steam)).
+  Identify a teardown-safe test for continued loading-generator dispatch,
+  and separately test an unobstructed input path. Do not suppress the widget without
+  establishing why loading persists. The observed
   teardown needed four fixes in `research.cpp`:
   - `net-disconnect` keeps the guest's world for the `?closed` travel and
     only calls `UEngine::ShutdownWorldNetDriver` (`exe+0x2c0d870`); stock

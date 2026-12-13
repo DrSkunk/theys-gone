@@ -31,6 +31,7 @@ Sections are not in chronological order. Index by date:
 | 2026-12-01 | Split gameplay/shutdown verdicts; Startup-hang recovery; Broad co-op regression; Targeted human-NPC replica rebuild regression; Native listener readiness and teardown; Native host listener without streaming-RPC drops; Mid-mission LAN join regression; Guest fault after story catch-up; Companion-suppression control; Complete companion mesh control; Matched native-listener filter controls; Complete companion mesh catch-up rerun; Broad co-op feature check and cleanup timeout; Drop-in/out and own-save rejoin; Story save ownership and mission isolation; Joining during PBC2 |
 | 2026-12-03 | Distinct Steam users in the one-PC lab; Steam lobby co-op between two accounts on one PC; Steam drop-in/out, crash recovery and save transfer pacing |
 | 2026-12-04 | Crash baseline and native Steam join; Guarded native combat attempts; Native presentation stage control; Native host input and focus control; Native loading join trace; Ordered native loading caller trace; Ambient generator loading attribution; Ambient loading completion trace; Native loading pause control; Native loading singleton association |
+| 2026-12-07 | Native loading trace blocked by Steam identity; Native loading generator Tick comparison; Companion skin-cache setting and per-LOD path; Native loading per-call dispatch trace |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -7857,6 +7858,66 @@ separate-PC behavior.
   before and after the singleton changes; do not infer a fix from a true
   actor-tick flag or remove the teardown safety pin.
 
+### Native loading trace blocked by Steam identity (2026-12-07, one PC, two games)
+
+- **Hypothesis:** with the local-generator pin enabled, the local generator
+  continues receiving Tick calls after a native join while the loading
+  generator stops. The new trace samples both targets and their call counts.
+- **Run:** `native-loading-trace-20261207T135328`, game build 19221447,
+  ASI SHA-256 `19330f01ec22c2b08ab2030527650b307baddbdc72cdad6464cda6bad33ca075`.
+  The isolated-lab preflight was idle; the earlier stopped clones were
+  preserved before this run. Both games reached solo gameplay, but both
+  reported the same initialized Steam user. The distinct-user check failed
+  before either native listener or trace was started. No observation from
+  this run answers the Tick hypothesis.
+- **Cleanup and QA:** gameplay **FAIL**, shutdown **KNOWN**. Both games
+  exited via their menus; the host had the known Steam-thread SIGSEGV and
+  the guest's clean shutdown remains unverified. The isolated base save
+  hashes matched after exit; the stopped clones were retained, and the
+  post-run idle preflight passed. This is one-PC evidence, not a joined
+  session or a two-PC test.
+- **Next:** restore and verify a distinct authenticated sandbox Steam user
+  before another native trace. The same reported identity alone does not
+  establish why the sandbox Steam client did not provide a distinct user.
+
+### Native loading generator Tick comparison (2026-12-07, one PC, two games, Steam)
+
+- **Question:** with the singleton safety pin enabled, does the local
+  generator keep receiving Tick calls while the loading generator stops?
+  After the sandbox Steam user signed in, the protected
+  `native-loading-trace-20261207T144409` used the same ASI as the preceding
+  attempt and verified distinct Steam users at runtime.
+- **Observed:** the native Steam join succeeded, but both joined games showed
+  loading tips and the gameplay verdict was **FAIL**. Both trace hooks were
+  installed and removed. On the host, the loading generator's first sampled
+  Tick was before the pin; its count was 1 then and 43 at trace-off 32.9 s
+  later. On the guest it was 1 before the pin and still 1 at trace-off
+  32.2 s later. At trace-off the local generator's cumulative counts were
+  2,239 on the host and 2,198 on the guest. The post-pin local samples'
+  caller stacks included `exe+0x294eaf1`, while the first loading samples
+  included `exe+0x262372d`. Both loading generators still reported
+  `actor-tick=true` and raw state 3 at trace-off.
+- **Derived and unknown:** the local Tick hook continued firing after the
+  pin on both games. The guest loading hook recorded no further calls after
+  its first pre-pin sample. The host received 42 more calls, but the
+  five-second sample interval does not show when they occurred relative to
+  the pin. The hook does not prove complete dispatch coverage, and the
+  measurements do not establish why loading persisted or whether the pin
+  caused it. No generator behavior was changed.
+- **Cleanup and QA:** scripted menu cleanup failed with both games still on
+  loading screens, so the recorded shutdown verdict is **UNVERIFIED**.
+  After verifying the screens, normal window-close requests stopped both
+  games. Post-exit hashes matched all 37 host, 48 guest and 26 base-copy
+  baseline files; both supervisors reported zero, while the host had the
+  known Steam-thread SIGSEGV and the guest had no OS crash record. These
+  observations do not prove clean native shutdown. Post-exit evidence and
+  stopped clones were archived intact; the lab preflight was idle.
+  This is one-PC evidence, not two-PC gameplay.
+- **Next:** capture the loading generator's per-call timing and dispatch
+  around the pin, particularly the host's additional 42 calls, before
+  changing generator behavior. Keep the pin and do not rerun without a
+  specific new hypothesis.
+
 ### Companion resource trace and catch-up verification (2026-12-04, one PC, two games, LAN)
 
 - **Question and method:** capture the ownership/liveness of Skizzo's
@@ -8157,3 +8218,483 @@ separate-PC behavior.
 - **Archives:** `~/TheysGone-lab/archive/midjoin-20261204T184249/` and
   `~/TheysGone-lab/archive/catchup-20261204T185257/`; retained clones are
   under the matching `-clones/` directories.
+
+### Companion skin-cache setting and per-LOD path (2026-12-07, one PC, two games, LAN)
+
+- **Hypothesis and run:** in the guarded catch-up setup, the guest reports
+  `r.SkinCaching=1`. `catchup-20261207T170214`, ASI SHA-256
+  `19330f01ec22c2b08ab2030527650b307baddbdc72cdad6464cda6bad33ca075`,
+  passed gameplay; shutdown was KNOWN. This was an isolated one-PC LAN run.
+- **Observed:** the guest reported `r.SkinCaching=1`; 13/13 companion
+  component assignments reported `asset-loaded=yes`. A head-only replica
+  appeared while async loading was active and was rebuilt with the other
+  parts about three seconds later. There was no `stage=loading` record or
+  logged guest exception. The host had the known `IPC:CSteamEngin` shutdown
+  crash; guest clean teardown remains unverified despite a zero Windows exit
+  code. Guest and base saves matched their baselines after exit. The setting
+  in this run does not establish its value during the earlier fault, and the
+  passing run does not establish GPU readiness or prove the guard fixes it.
+- **Offline analysis (derived, build 19221447):** `0x2b91770` selects a
+  `0xd0`-stride per-LOD record using the index at native-object
+  `+0xc0 -> +0x60` and passes a section factory from that record's `+0x78`
+  array to skin-cache routine `0x28d61f0`. On one factory construction path,
+  `0x2b88ba0` passes a pointer to the selected mesh LOD's `+0x90` resource;
+  `0x2b82440` builds and copies its vertex descriptor, and virtual method
+  `0x28ce3e0` inserts descriptor streams into the factory through
+  `0x1d0b5b0`/`0x1cf4a40`. The skin-cache routine reads the first stream's
+  buffer and then its `+0x30` RHI pointer. The factory initialization and
+  release helpers dispatch through virtual slots `+0x28` and `+0x30`; the
+  corresponding methods set and clear a factory `+0x28` lifecycle byte.
+  On this path the first stream is constructed from that LOD `+0x90`
+  resource. Mesh-resource routine `0x2b078f0` schedules initialization for
+  each LOD's `+0x90` through `0x1e11c50`; `0x2b0bf30` schedules release
+  through `0x1e11dc0`. The resource's constructor installs vtable
+  `0x43cbdf0`: its RHI-init method `0x2b077c0` creates and stores the
+  resource's `+0x30` RHI pointer only when its data size is nonzero; its
+  release method `0x1d2b640` clears that pointer. Scheduling initialization
+  or observing the factory lifecycle byte does not prove that the buffer's
+  RHI is ready.
+- **Unknown / next:** the original fault did not record the selected mesh,
+  factory, or buffer lifecycle, so neither the construction path nor an
+  initialization-versus-release race is established for it. Establish the
+  faulting resource's lifetime and render-thread ordering before considering
+  any production readiness guard; retain `r.SkinCaching 0` only as a
+  diagnostic control if the fault recurs.
+- **Archive:** `~/TheysGone-lab/archive/catchup-20261207T170214/`; stopped
+  clones are retained in the matching `-clones/` directory.
+
+### Native loading per-call dispatch trace (2026-12-07, one PC, two games, Steam)
+
+- **Build and hypothesis:** working tree based on `ea2c171`, ASI SHA-256
+  `affdf790147838af77e710db5c2fa8cec58c4a2e51ead83d80b6344a86b7f04a`;
+  isolated two-account Steam lab, native loading trace, save protection and
+  singleton teardown pin enabled. A bounded per-call trace was intended to
+  determine whether loading-generator calls occurred before or after the
+  pin, including their singleton associations and candidate callers.
+- **Result:** `native-loading-trace-20261207T171219` reported gameplay
+  **FAIL**, shutdown **UNVERIFIED**. Both joined screenshots showed loading
+  tips and automated cleanup could not reach either title menu. The timing
+  checks passed for the recorded calls: host 1 before, 0 overlapping or
+  after; guest 9 before, 0 overlapping or after. These are not the previous
+  run's 43 host calls and cannot establish their timing.
+- **Observed:** the host call completed at trace +5.143052 s before the pin
+  at +5.148091 s; the guest's ninth completed at +5.147192 s before its pin
+  at +5.148322 s. The loading generator matched the singleton at each
+  recorded entry and exit. At trace-off, the loading counts remained 1 and
+  9 while the local generator had 2,281 and 2,191 calls respectively; the
+  singleton matched the local generator. Trace hooks were removed. Both
+  final loading samples had raw state 3; the available samples do not
+  establish the path that wrote it or its significance.
+- **Derived:** candidate return address `exe+0x262372d` follows a virtual
+  `+0x460` call in the actor dispatch path. Guest calls 2 through 9 instead
+  contain `exe+0x294eaf1`, immediately following a `+0x460` call using the
+  singleton at `exe+0x4d4b028`; later local-generator samples contain the
+  same candidate. This is consistent with the pin redirecting that
+  singleton dispatch to the local generator, not proof that redirecting it
+  causes persistent loading. Stack scanning yields candidates, not a
+  verified complete call chain. Calls completed before identification of
+  the loading generator and any unhooked dispatches are not counted.
+- **Cleanup and QA:** after automated cleanup failed, both isolated games
+  exited following normal Alt+F4 window-close requests. The original
+  automated verdict and skipped post-exit checks remain unchanged. A
+  separate post-exit comparison under the deployment lock found zero
+  changes in the 37 host, 48 guest and 26 base baseline files. Both Windows
+  supervisors reported zero; the host had the known `IPC:CSteamEngin`
+  SIGSEGV and guest clean native teardown remains unverified. Idle preflight
+  passed and both stopped clones were archived intact. This is one-PC
+  evidence only; loading persistence, safe continued dispatch, combat and
+  two-PC behavior remain unproven.
+- **Archive:** `~/TheysGone-lab/archive/native-loading-trace-20261207T171219/`
+  contains the original results, final diagnostics, save comparison and
+  manual cleanup screenshots; stopped clones are in the matching
+  `-clones/` directory.
+
+### Experimental horde display (2026-12-07, one PC, two games, LAN)
+
+- **Setup and hypothesis:** isolated host and guest clones, research-only
+  `CrowdDisplay=1` on both, protocol v16, ASI SHA-256
+  `e09ab0bc5399be810e8f1caddd218b7a915c77e1420b1e911a3eacea08772e5a`.
+  Can a host crowd be sampled and represented by guest mesh actors, with at
+  least 100 matching positions within 2 m of the recorded host snapshot?
+- **Result:** `horde-display-20261207T175734`: gameplay **FAIL**, shutdown
+  **FAIL**. The host woke 120 visible crowd components; one complete
+  snapshot matched 120 guest actor positions with a maximum sample-relative
+  difference of 7.5 cm. The guest screenshot shows a dense group of
+  freakers, but a still image does not establish animation or simultaneous
+  movement accuracy. Animation and visibility were scored SKIP, as were
+  crowd combat and unseen-enemy damage. The replicas are independently
+  animated, not proven to use a shared animation instance.
+- **Observed:** the host selected different crowd mesh variants six times in
+  roughly 25 seconds, causing guest replicas to be rebuilt. The guest logged
+  120 of 120 replicas and an update peak of 8.87 ms; host sampling peaked at
+  6.41 ms. Host stream counters increased by 34,880 bytes in approximately
+  10.25 seconds while sending 120 members, or about 3.4 kB/s of datagram
+  payload. These are local instrumentation, not complete frame-time,
+  animation or network overhead measurements; host sampling excludes the
+  per-member diagnostic logging.
+- **Fault:** immediately after the host debug session ended, the host recorded
+  an access violation in `BlockGuestMissionStart`'s function-name
+  `unordered_map` lookup. The unstripped reproduction's `.text` matched the
+  tested ASI byte-for-byte, allowing the faulting instruction to be mapped.
+  The map node pointer was invalid; its corruption source and any connection
+  to the crowd experiment are unknown. The host did not respond to cleanup,
+  and its supervisor reported nonzero exit `0xffff7001`. The guest exited
+  through the native menu with the known `IPC:CSteamEngin` shutdown crash.
+- **Cleanup and QA:** the automated host/base save checks remained SKIP.
+  After both processes were independently confirmed stopped, a locked
+  post-exit comparison found zero changes in the 48 guest and 26 base
+  baseline files; no comparable host baseline was recorded. The stopped
+  clones were archived intact. The original verdict is unchanged. This is
+  one-PC research evidence, not proof of safe horde play or two-PC behavior.
+- **Next:** investigate the invalid map node and avoid repeated mesh swaps;
+  test actor lifecycle, actual animation, current-host position error,
+  authoritative hits, damage safety and full frame-time cost separately.
+- **Archive:** `~/TheysGone-lab/archive/horde-display-20261207T175734/`
+  contains the original results, logs, screenshots, post-exit comparison
+  and both retained clones.
+
+### Horde display stability follow-up (2026-12-07, one PC, two games, LAN)
+
+- **Setup and hypothesis:** same isolated LAN experiment after changing
+  asset selection to retain a still-visible compatible mesh and animation.
+  The host also skips the guest-only mission-start cache while no host save
+  is adopted. ASI SHA-256
+  `f7c78c64ae8d85c59c029bfc006c06f3643f3238d9286179b21c2d60902048ec`.
+  The test asks whether the churn stops and whether the fault recurs; a
+  clean run would not establish the original corruption's cause.
+- **Result:** `horde-display-20261207T181131`: gameplay **FAIL**, shutdown
+  **FAIL**. Host 120, one complete sample matched 120 guest positions with
+  a maximum sample-relative difference of 7.5 cm. The host retained the
+  same mesh and animation throughout the recorded horde period. Animation,
+  actual simultaneous error, combat and unseen-damage safety remain
+  unverified. The guest logged up to 120 replicas and an update peak of
+  14.13 ms; host sampling peaked at 3.76 ms. The latter excludes diagnostic
+  logging, and neither metric is a full frame-time measurement.
+- **Fault:** 0.238 s after the host ended its debug session, another
+  access violation occurred in an `unordered_map` lookup, this time in
+  `ObserveSaveEvent`, not the mission-start cache. The debug-symbol build's
+  `.text` matched the tested ASI. Both faults followed disabling god mode
+  amid the horde and involved invalid map-node pointers, but do not identify
+  what corrupted them or whether the display stream caused it. Do not mask
+  or declare the corruption fixed; the diagnostic cache bypass was removed
+  after this run. Investigate before another live run.
+- **Offline symbol follow-up:** the first fault resolves to
+  `BlockGuestMissionStart` looking up `fn->name.index` in its `kinds` cache;
+  the second resolves to `ObserveSaveEvent` looking up the same key type in
+  its separate `saveNames` cache. Both fault inside `unordered_map::find`
+  while traversing/comparing a node. This rules out one shared cache as the
+  common failing object, but does not identify a shared heap-corruption
+  source. No corrective change is justified by these call sites alone.
+- **Damage limitation:** the host logged proxy health losses forwarded while
+  the horde was active. The generic health-loss fallback only checks that
+  *some* streamed enemy targets the proxy; it does not identify which actor
+  caused that particular loss or establish that the guest displayed it.
+  The run used god mode and does not prove actual unseen damage, but this
+  check cannot establish the roadmap's damage-safety criterion.
+- **Cleanup and QA:** the host supervisor reported `0xffff7001`; the guest
+  exited via the menu with the known `IPC:CSteamEngin` SIGSEGV. The
+  automated host/base save checks remained SKIP. A separate locked post-exit
+  comparison found zero changes in the 48 guest and 26 base baseline files;
+  no comparable host baseline was recorded. Both stopped clones were
+  archived intact. The original verdict is unchanged; this is one-PC
+  research evidence only.
+- **Archive:** `~/TheysGone-lab/archive/horde-display-20261207T181131/`
+  contains the original results, logs, screenshots, post-exit comparison
+  and both retained clones.
+
+### Pose alignment sanitizer check (offline)
+
+- **Observed:** running the C++ protocol suite under AddressSanitizer and
+  UndefinedBehaviorSanitizer reported misaligned references to packed pose
+  bone names when the pose buffer accessed its translation map.
+- **Change and verification:** copy each packed name into an aligned local
+  before using it as a map key. The existing protocol suite then completed
+  with both sanitizers and `UBSAN_OPTIONS=halt_on_error=1`.
+- **Unknown:** this observation does not identify the source of either
+  horde fault or establish that the change prevents a live crash.
+
+### Tutorial trigger trace (2026-12-07, one PC, two games, LAN)
+
+- **Hypothesis:** a protected host test-pack spawn triggers the previously
+  observed "Fight or flight" popup, exposing its native display call and
+  tutorial identifier while the guest remains unpaused.
+- **Result:** `tutorial-trace-20261207T194605` gameplay **FAIL**, shutdown
+  **KNOWN**. Both players joined and opened protected debug sessions.
+  Baseline and post-spawn probes reported `paused=0` and global dilation
+  `1.0000` on both games. The host screenshot showed the spawned enemies
+  without a popup; `close-tutorial` reported zero of zero panels closed.
+  No matching tutorial display invocation was logged. Both debug sessions
+  restored their original damage and saving state.
+- **Derived:** this spawn on this base save did not reproduce a visible
+  tutorial; the trace cannot identify a popup or demonstrate pause,
+  dismissal or mirroring. Missing events do not prove the tracing hook
+  could observe every possible invocation. Do not repeat this trigger
+  without a changed approach.
+- **Cleanup and QA:** both games exited through verified native menus; the
+  host matched the known lab shutdown SIGSEGV and guest clean teardown was
+  unverified. Guest own-save and base hashes matched their baselines. Both
+  stopped clones were archived intact. The scorer was subsequently changed
+  to mark pause and resume checks SKIP when no visible dismissal occurs;
+  the original failed verdict is unchanged. This is one-PC evidence only.
+- **Next:** identify a reproducible tutorial using reflected tutorial
+  manager data and a safe, protected diagnostic, then trace its display and
+  dismissal before implementing shared behavior.
+- **Archive:** `~/TheysGone-lab/archive/tutorial-trace-20261207T194605/`
+  and the adjacent `tutorial-trace-20261207T194605-clones/`.
+
+### Tutorial asset census (2026-12-07, one PC, LAN)
+
+- **Hypothesis:** the base-save world has loaded multi-page tutorial assets
+  that can inform a repeatable protected display experiment.
+- **Result:** `tutorial-census-20261207T195711` gameplay **INCOMPLETE**,
+  shutdown **KNOWN**. The read-only object census listed four live
+  `BendTutorialMultiData` assets: `Tutorial_Melee_wpnbreak1`,
+  `Tutorial_SaveGame`, `Tutorial_HordeBehavior` and `Tutorial_Sleeping`.
+  Popup display and pause were SKIP.
+- **Derived:** these are candidate loaded assets, not proof of any tutorial's
+  text, display behavior, save effects or relation to "Fight or flight".
+  Reflection exposes `DisplayTutorialMulti(DataAsset, HiddenTutorial,
+  __WorldContext, Widget)`; a protected diagnostic can test one explicitly.
+- **Cleanup and QA:** the host quit through its native menu, matching the
+  known lab shutdown SIGSEGV. Base save hashes matched; the stopped clone
+  was archived intact. This is one-PC evidence only.
+- **Archive:** `~/TheysGone-lab/archive/tutorial-census-20261207T195711/`
+  and the adjacent `tutorial-census-20261207T195711-clones/`.
+
+### Native tutorial display control (2026-12-07, one PC, two games, LAN)
+
+- **Hypothesis:** requesting the loaded `Tutorial_HordeBehavior` asset
+  through the native UI on a protected host opens a visible popup and pauses
+  only that host; dismissal resumes it.
+- **Result:** `tutorial-display-20261207T200507` gameplay **FAIL**, shutdown
+  **KNOWN**. Both players joined, entered protected debug sessions and were
+  initially unpaused. The reflected `DisplayTutorialMulti` call returned a
+  visible `UI_TutorialPanel_C`; the host screenshot showed "Horde strategy"
+  and the guest screenshot showed no popup. Host `paused=1` and guest
+  `paused=0`; after one panel was dismissed both reported `paused=0`.
+  The host trace recorded `RequestClose`, `OnWidgetClosed` and `Destruct`.
+  Natural triggering and shared display were SKIP.
+- **Derived:** this diagnostic supplies a repeatable native popup for later
+  synchronization experiments. It does not show how a naturally triggered
+  popup is intercepted, whether the guest can display the same asset, or
+  whether either dismissal order keeps both games paused.
+- **Cleanup and QA:** both debug sessions restored damage and saving; both
+  games exited through verified native menus. Host shutdown matched the
+  known lab SIGSEGV; guest clean teardown was unverified. Guest own-save and
+  base hashes matched. Both stopped clones were archived intact. The failed
+  one-PC result is not two-PC evidence.
+- **Next:** verify the same asset can be displayed on the guest and establish
+  natural display interception and ownership-safe pause/dismissal handling.
+- **Archive:** `~/TheysGone-lab/archive/tutorial-display-20261207T200507/`
+  and the adjacent `tutorial-display-20261207T200507-clones/`.
+
+### Paired native tutorial control (2026-12-07, one PC, two games, LAN)
+
+- **Hypothesis:** both protected games can explicitly open the same native
+  tutorial, but each resumes on its own dismissal.
+- **Result:** `tutorial-pair-20261207T201426` gameplay **FAIL**, shutdown
+  **KNOWN**. Both games displayed the horde tutorial and reported `paused=1`.
+  With guest-first dismissal, the guest reported `paused=0` while the host
+  stayed at `paused=1`; with host-first dismissal the reverse occurred.
+  Both reported `paused=0` after the second dismissal in each order.
+  Screenshots show the matching popup on each game. Automatic mirroring was
+  SKIP: the diagnostic opened both independently.
+- **Derived:** this asset and native display function work on both lab
+  games, and a shared barrier must hold the first dismissing world paused.
+  This does not establish natural triggering, asset transfer, synchronization
+  under packet loss, or two-PC behavior.
+- **Cleanup and QA:** both debug sessions restored damage and saving; both
+  games exited through verified native menus. Host shutdown matched the
+  known lab SIGSEGV; guest clean teardown was unverified. Guest own-save and
+  base hashes matched. Both stopped clones were archived intact.
+- **Archive:** `~/TheysGone-lab/archive/tutorial-pair-20261207T201426/`
+  and the adjacent `tutorial-pair-20261207T201426-clones/`.
+
+### Tutorial synchronization and pause barrier (2026-12-07, one PC, two games, LAN)
+
+- **Hypothesis:** opening the protected host's loaded horde-behavior tutorial
+  once synchronizes the native panel to the guest and keeps both worlds paused
+  until each player dismisses their local panel, in either order.
+- **Result:** `tutorial-pair-20261207T204256` passed gameplay; the host opened
+  one panel and the guest logged `peer opened`, `local opened` and `mirrored`.
+  Both screenshots showed the panel, and both pause probes reported
+  `paused=1`. Guest-first and host-first dismissal each kept both games paused
+  after the first dismissal and resumed both after the second. The same
+  scenario passed again with the version-2 tutorial datagram as
+  `tutorial-pair-20261207T205546`. A launch attempt
+  `tutorial-pair-20261207T205306` did not start a game because the prior
+  stopped clones still occupied the `host` and `guest` names; they were moved
+  intact to their run-specific archive before the v2 run.
+- **Derived:** one-PC LAN synchronization and the dismissal barrier work for
+  this loaded multi-page tutorial through the protected diagnostic. This does
+  not establish interception of natural mission triggers, simple-tutorial
+  display, packet-loss or reconnect behavior, Steam transport, or two-PC play.
+- **Cleanup and QA:** each completed run restored both protected debug
+  sessions and exited through native menus. Host shutdown matched the known
+  lab SIGSEGV; guest clean teardown remained unverified. Guest own-save and
+  isolated base-copy hashes matched. Both runs' clones were retained intact.
+- **Archive:** `~/TheysGone-lab/archive/tutorial-pair-20261207T204256/`,
+  `~/TheysGone-lab/archive/tutorial-pair-20261207T204256-clones/`,
+  `~/TheysGone-lab/archive/tutorial-pair-20261207T205546/`, and
+  `~/TheysGone-lab/archive/tutorial-pair-20261207T205546-clones/`.
+
+### Simple tutorial pause failure (2026-12-07, one PC, two games, LAN)
+
+- **Run:** `tutorial-simple-pair-20261207T210821`, gameplay **FAIL**,
+  shutdown **UNVERIFIED**. The protected host displayed the simple
+  `Tutorial_Melee` hint; the guest mirrored it. Both games began unpaused
+  and then reported `paused=1` while the hint was open.
+- **Observed:** guest-first dismissal left both games paused, and the host's
+  second dismissal also left both paused. The close commands each reported
+  one panel closed, but neither log recorded `tutorial sync: local closed`.
+  The second attempt to display the same simple tutorial returned no visible
+  widget. Screenshots showed a one-line "SURVIVAL HINT" rather than the
+  multi-page modal. This suggests `TutorialWidget.IsVisible` is not a
+  reliable dismissal signal for this simple hint; the test does not establish
+  whether simple hints should use a shared pause barrier.
+- **Cleanup and QA:** the runner could not return either game to the title.
+  Both processes remained running on black world screens, so preflight was
+  blocked and the clones were retained. Shutdown, guest-save and base-save
+  checks remain unverified. A later normal window-close request did not stop
+  the host. No new scenario should run until both games exit through a
+  supported menu flow or are otherwise safely recovered.
+- **Change under test:** simple hints are now treated as non-modal for pause
+  control, while multi-page tutorials retain the shared barrier. The
+  `OnTutorialClosedPressed` event is treated as definitive local dismissal
+  rather than requiring `IsVisible` to already be false. The revised
+  one-PC scenario checks mirroring and that both worlds remain unpaused; this
+  behavior awaits a live retest.
+- **Scope and next:** this is one-PC evidence only. Natural tutorial
+  triggers, packet-loss/reconnect, Steam transport and two-PC behavior remain
+  unverified. First recover and archive both retained clones; then run the
+  revised simple-hint hypothesis once and update the status from its evidence.
+- **Archive:** `~/TheysGone-lab/archive/tutorial-simple-pair-20261207T210821/`.
+
+### Simple tutorial hint pause retest (2026-12-07, one PC, two games, LAN)
+
+- **Run:** `tutorial-simple-pair-20261207T214525`, gameplay **PASS**,
+  shutdown **KNOWN**. The revised hypothesis was that a simple hint mirrors
+  to the guest without pausing either world.
+- **Observed:** the host displayed the simple hint and the guest mirrored it.
+  Both games reported `paused=0, global=1.0000` before and while it was
+  visible; screenshots were captured on both. The run did not test dismissing
+  the hint itself.
+- **Cleanup and QA:** the lab input helpers now supply the active Xwayland
+  authorization path from the systemd user environment. Both menu-quit
+  requests stopped their games. The host then had the known lab SIGSEGV on
+  `IPC:CSteamEngin`; the guest's clean exit remains unverified because no
+  exit-supervision evidence was available. The guest own-save guard and
+  isolated base-copy save hashes both passed. The post-run lab preflight was
+  idle, and both stopped clones were archived intact.
+- **Scope and next:** this is one-PC LAN evidence only. Natural tutorial
+  triggers, hint dismissal semantics, packet-loss/reconnect, Steam transport
+  and two-PC behavior remain unverified.
+- **Archive:** `~/TheysGone-lab/archive/tutorial-simple-pair-20261207T214525/`
+  and the adjacent
+  `~/TheysGone-lab/archive/tutorial-simple-pair-20261207T214525-clones/`.
+
+### Tutorial synchronization over one-PC Steam (2026-12-07)
+
+- **Runs:** `steam-tutorial-simple-pair-20261207T215550` and
+  `steam-tutorial-pair-20261207T220343`; both gameplay **PASS**, shutdown
+  **KNOWN**. These paired tests use two isolated Steam accounts on one PC.
+- **Observed:** the simple hint mirrored to the guest and both worlds remained
+  unpaused. The multi-page tutorial mirrored to the guest, paused both worlds,
+  kept both paused after the first dismissal in either order, then resumed
+  both after the second dismissal. Both games reported Steam membership in
+  the same session.
+- **Cleanup and QA:** protected debug state was restored and both games were
+  asked to quit through their menus. The host had the known lab shutdown
+  SIGSEGV in both runs; the simple-hint guest had the same known crash, while
+  clean exit for the multi-page guest remained unverified. Guest own-save and
+  isolated base-copy hash checks passed in both runs. The post-run lab was
+  idle and both stopped pairs were archived intact.
+- **Scope and next:** this verifies Steam transport between two accounts on
+  one PC, not separate-PC networking. Natural tutorial triggers, hint
+  dismissal semantics, packet-loss/reconnect and two-PC behavior remain
+  unverified.
+- **Archives:** `~/TheysGone-lab/archive/steam-tutorial-simple-pair-20261207T215550/`,
+  its adjacent `steam-tutorial-simple-pair-20261207T215550-clones/`,
+  `~/TheysGone-lab/archive/steam-tutorial-pair-20261207T220343/`, and its
+  adjacent `steam-tutorial-pair-20261207T220343-clones/`.
+
+### Passenger seat fixture probe (2026-12-07, one PC, two games, LAN)
+
+- **Runs:** `passenger-pair-20261207T222155` gameplay **FAIL**,
+  shutdown **UNVERIFIED**; `passenger-pair-20261207T223208` failed during
+  setup before gameplay; `passenger-pair-20261207T224257` gameplay
+  **INCOMPLETE**, shutdown **KNOWN**; `passenger-pair-20261207T225150`
+  gameplay **FAIL**, shutdown **KNOWN**.
+- **Observed:** In the first run, join, shared story and avatar checks passed,
+  but host E produced `input=True, peer_flags=0x0`; no passenger offer or
+  boarding occurred. The default save was still in the opening Boozer sequence.
+  The second attempt took 0 seconds: clone creation refused to overwrite the
+  retained `host` directory, so no game launched. In the third run, the
+  isolated day-823 save reached free roam. `vehicle-probe` logged a
+  `BP_bike04Drifter_C` actor 1 m away with a bike chassis, but no `(local bike)`
+  marker. Its `GetDriverOrIncomingDriver` call failed, so `driver none` did not
+  establish that the bike was unoccupied. The scenario stopped before sending
+  E or starting the guest; it tested no passenger behavior. In the fourth run,
+  host and guest joined, rendered each other and matched story progress. The
+  host's pawn and GameMode lookup both resolved its `BP_bike04Drifter_C_0` as
+  the local bike, 1 m away, but the host remained on foot after E. The guest
+  snapshot reported peer flags `0x73e5`: `Alive` and `AcceptPassengers` were
+  set, while `InVehicle` was clear; the guest log independently recorded
+  `passenger: partner offers the passenger seat`. The scenario's
+  `peer_flags=0x0` detail was its fallback after the composite wait timed out,
+  not the observed packet flags. The pre-mount screenshot showed no obvious E
+  prompt. Host status reported no story mission, while the screenshot showed
+  `Drive to location` and `Don't get caught`; whether that objective affected
+  mounting is unknown.
+- **Cleanup and QA:** The first run's guest saves and isolated base-copy save
+  hashes were unchanged; the third run's isolated base-copy save hashes were
+  unchanged; the fourth run's guest and base-copy save hashes were unchanged.
+  The first run's host and guest quit requests were sent, but both exits were
+  UNVERIFIED. The third and fourth hosts quit through the menu and stopped;
+  both OS records showed the known `IPC:CSteamEngin` SIGSEGV. The fourth guest
+  stopped after its menu quit, but clean exit evidence was unavailable. The
+  retained clones were archived intact, and post-run preflight was IDLE.
+- **Derived and unknown:** The default opening save is unsuitable for a
+  passenger test. In the fourth run the configured bike was local and the seat
+  offer was advertised, but the host never entered the bike. The
+  `peer_flags=0x0` result field must not be read as the actual received flags.
+  The host's unoccupied-seat state remains unknown because that run used the
+  build that called `GetDriverOrIncomingDriver` on the bike actor instead of
+  its `BendVehicleSeatsComponent`. The objective shown on screen may matter,
+  but its relationship to the failed E interaction is untested. The next build
+  reads the driver from the seats component and uses a test-only
+  `TryEnterVehicle` call on the verified available driver seat; that native
+  entry probe remains untested: run `230733` failed before gameplay.
+- **Scope and next:** One-PC LAN setup evidence only; E was pressed but native
+  host entry was not verified. Passenger boarding, prompt, dismount, attack
+  suppression, weapon placement and label rendering were not tested. Two-PC
+  passenger behavior remains at its earlier custom-attachment state with
+  known defects; native seating is unverified.
+- **Archives:** `~/TheysGone-lab/archive/passenger-pair-20261207T222155/` and
+  its adjacent `passenger-pair-20261207T222155-clones/`;
+  `~/TheysGone-lab/archive/passenger-pair-20261207T223208/`;
+  `~/TheysGone-lab/archive/passenger-pair-20261207T224257/` and its adjacent
+  `passenger-pair-20261207T224257-clones/`; `~/TheysGone-lab/archive/passenger-pair-20261207T225150/`
+  and `~/TheysGone-lab/archive/passenger-pair-20261207T225150-clones/`.
+
+### Passenger native-entry setup blocked by startup (2026-12-07, one PC)
+
+- **Run:** `passenger-pair-20261207T230733`; gameplay **FAIL**, shutdown
+  **UNVERIFIED**. The host clone received ASI SHA-256
+  `793a84f320ad16ee945b3fdd1d7242eeac24787b0fd527917104c69d464b80e0`.
+- **Observed:** The isolated host reached mod initialization and Steam
+  networking readiness, but never logged a local controller. The screen stayed
+  black for the 600-second `enter host` timeout and after one Escape input.
+  The debug snapshot received no acknowledgement. The scenario failed before
+  starting the guest, so native driver entry and passenger behavior were not
+  exercised.
+- **Cleanup and QA:** The lab refused to stop the host because its game process
+  was still running. No process was killed; the host clone remains at
+  `~/TheysGone-lab/host`. Clean shutdown and save-integrity checks are
+  **UNVERIFIED**. Run logs are in
+  `~/TheysGone-lab/archive/passenger-pair-20261207T230733/`.
+- **Derived and next:** This is a lab startup blocker, not evidence for or
+  against native vehicle entry. Do not repeat the same scenario until startup
+  is diagnosed or a new test hypothesis is recorded. First restore a safe,
+  responsive lab state; then verify the native driver-entry probe before
+  attempting guest seating.

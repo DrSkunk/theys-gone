@@ -28,14 +28,14 @@ QA levels are defined in [DEVELOPMENT.md](DEVELOPMENT.md#qa-levels-and-evidence)
 | Story signature, catch-up, joining mid-mission | Latest traced `catchup` passed save adoption and scripted PBC2-to-PBC3 checks; companion setter/vtable captured; shutdown KNOWN, guest teardown unverified | One debug-driven job catch-up | **Intermittent failure**; original guest fault remains unexplained; mission participation and long campaign runs untested |
 | Debug-spawned enemies (stand-ins, hits, kills) | Automated (`coop`, `standin`) | Up to 21 stand-ins over Steam (2026-11-08) | Works |
 | Natural enemies (swarms) | Partial: 5 horde-class pawn replicas per `horde` run | 2026-11-06: none streamed, guest hurt by unseen enemies; fix untested on two PCs | **Unproven** |
-| Natural hordes (crowd members) | 13 `horde` runs: host 120, guest 0 | Untested | **Broken** |
+| Natural hordes (crowd members) | Research-only display: 120 sampled positions matched twice; host faulted in both runs | Untested | **Broken**; [latest evidence](REPLICATION-RESEARCH.md#horde-display-stability-follow-up-2026-12-07-one-pc-two-games-lan) |
 | Distance, checkpoint reload, teleports, fast-travel regroup | Automated (`coop`, `travel`) | Untested | Works on one PC; map fast travel untested |
-| Shared menu pause, weapon wheel | Paired-lab | Partial | Works; tutorial popups pause one player only (**broken**) |
-| Passenger riding | — | Two-PC: works with defects (attack, weapon, prompt, label) | Defective |
+| Shared menu pause, weapon wheel | LAN and one-PC Steam; modal barrier, both dismissal orders and simple-hint nonpause pass | One-PC Steam passed; separate PCs untested | Partial: natural triggers, dismissal semantics and packet-loss/reconnect remain unverified ([LAN evidence](REPLICATION-RESEARCH.md#simple-tutorial-hint-pause-retest-2026-12-07-one-pc-two-games-lan), [Steam evidence](REPLICATION-RESEARCH.md#tutorial-synchronization-over-one-pc-steam-2026-12-07)) |
+| Passenger riding | `225150` showed the host on foot with the seat offer but no in-vehicle flag; native-entry attempt `230733` never reached gameplay because the host stayed at a black screen ([evidence](REPLICATION-RESEARCH.md#passenger-native-entry-setup-blocked-by-startup-2026-12-07-one-pc)) | Earlier two-PC custom attachment worked with attack, weapon, prompt and label defects; native seating unverified | Defective |
 | Game shutdown in the lab | Both games SIGSEGV on menu quit, also without the co-op ASI; now scored `KNOWN`, separately from gameplay | Not observed | Lab environment issue; cause unknown |
 | Native engine replication | `native-join` passed its scripted checks twice: Steam join, pawn takeover, a 10-minute hold with intermittent walking, nearby proxy movement and a proxy death state, disconnect and both menu quits. The nearby proxy had no skeletal mesh or animation ([evidence](REPLICATION-RESEARCH.md#crash-baseline-and-native-steam-join-2026-12-04-one-pc-two-games-steam)) | Historical movement and enemy replication experiments were partial | **Partial one-PC evidence**; enemy presentation is broken, combat and clean shutdown unverified |
 | Host stability with far-region enemy replicas | 2 host access violations in 9 comparable `coop` runs; latest fault followed 14 enemy-replica mesh rebuilds after a guest checkpoint reload | Untested | **Unexplained**; [latest fault](REPLICATION-RESEARCH.md#standard-co-op-regression-after-guest-checkpoint-reload-2026-12-01-one-pc-two-games-lan), [focused test](REPLICATION-RESEARCH.md#targeted-human-npc-replica-rebuild-regression-2026-12-01-one-pc-two-games-lan) |
-| Lab game startup | 2 hosts stuck on a black screen before the first plugin tick; recovered by reboot or targeted SIGTERM | Not observed | Intermittent; cause unknown |
+| Lab game startup | 3 hosts stalled at a black screen before gameplay; the latest clone remains retained because no safe menu exit was possible ([evidence](REPLICATION-RESEARCH.md#passenger-native-entry-setup-blocked-by-startup-2026-12-07-one-pc)) | Not observed | Intermittent; cause unknown |
 | More than two players | — | — | Not supported: the protocol and session model are two-peer |
 
 The `coop-20261201T185857` rerun passed initial co-op checks but lost the
@@ -113,16 +113,19 @@ mid-join and catch-up runs both passed without `stage=loading` or a guest
 fault; both still built a head-only replica while the other mesh parts were
 missing, then rebuilt it after they loaded. These runs show that the head
 itself was fully post-loaded, not that its GPU buffer was ready, and do not
-demonstrate the guard prevents the fault. Next, map the per-LOD vertex-buffer
-initialization/release and establish whether `r.SkinCaching` is enabled on
-the guest. If the fault recurs with `asset-loaded=yes`, test `r.SkinCaching 0`
-as a diagnostic
+demonstrate the guard prevents the fault. A later guest catch-up reported
+`r.SkinCaching=1`; offline analysis traced the selected per-LOD section
+factory to a mesh-buffer initialization/release path, but not the original
+fault's resource lifetime or render-thread ordering. Establish those before
+adding a readiness guard. If the fault recurs with `asset-loaded=yes`, test
+`r.SkinCaching 0` as a diagnostic
 ([fault](REPLICATION-RESEARCH.md#guest-fault-after-story-catch-up-2026-12-01-one-pc-two-games),
 [complete-mesh control](REPLICATION-RESEARCH.md#complete-companion-mesh-control-2026-12-01-one-pc-two-games),
 [resource trace](REPLICATION-RESEARCH.md#companion-resource-trace-and-catch-up-verification-2026-12-04-one-pc-two-games-lan),
 [active vtable](REPLICATION-RESEARCH.md#companion-active-vtable-and-native-callbacks-2026-12-04-one-pc-two-games-lan),
 [PostLoad guard](REPLICATION-RESEARCH.md#companion-fault-path-and-postload-guard-2026-12-04-one-pc-two-games-lan),
-[follow-up runs](REPLICATION-RESEARCH.md#postload-guard-midjoin-and-catch-up-follow-up-2026-12-04-one-pc-two-games-lan)).
+[follow-up runs](REPLICATION-RESEARCH.md#postload-guard-midjoin-and-catch-up-follow-up-2026-12-04-one-pc-two-games-lan),
+[skin-cache path](REPLICATION-RESEARCH.md#companion-skin-cache-setting-and-per-lod-path-2026-12-07-one-pc-two-games-lan)).
 
 1. **Make lab verdicts meaningful again.** Report the gameplay verdict
    separately from a shutdown result, and mark a shutdown crash that matches
@@ -227,9 +230,19 @@ as a diagnostic
    singleton dispatch, not proof of cause; the pin remains necessary for safe
    teardown
    ([evidence](REPLICATION-RESEARCH.md#native-loading-actor-tick-status-2026-12-04-one-pc-two-games-steam)).
-   *Next:* trace Tick calls to both generators while keeping the pin enabled;
-   distinguish world-singleton dispatch from actor dispatch before changing
-   generator behavior.
+   The 2026-12-07 trace after sandbox sign-in recorded continued local
+   generator Tick calls on both games. The loading generator's count stayed
+   at 1 on the guest but rose from 1 to 43 on the host; the sampled host
+   calls do not show when the additional 42 occurred relative to the pin
+   ([evidence](REPLICATION-RESEARCH.md#native-loading-generator-tick-comparison-2026-12-07-one-pc-two-games-steam)).
+   The next trace recorded one host and nine guest loading-generator calls,
+   all before the pin; it cannot time the previous run's 42 additional host
+   calls or prove complete dispatch coverage. The observed paths are
+   consistent with actor dispatch followed by singleton dispatch on the
+   guest, but do not establish why loading persists
+   ([evidence](REPLICATION-RESEARCH.md#native-loading-per-call-dispatch-trace-2026-12-07-one-pc-two-games-steam)).
+   *Next:* identify a teardown-safe way to test whether the loading
+   generator needs continued dispatch; keep the singleton pin enabled.
    Separately distinguish blocked input from an obstructed movement path.
    Investigate targeting, damage and appearance only after the setup shows
    an active AI and protection is verified.
@@ -254,23 +267,44 @@ as a diagnostic
      animation, not native crowd members. Guest hits on a replica go to the
      host by crowd handle. Budget about 8–12 bytes per member at a reduced
      rate for distant members.
+     Two display-only experiments matched 120 sampled positions; stable asset
+     selection stopped the observed mesh churn, but the host faulted in both
+     ([evidence](REPLICATION-RESEARCH.md#horde-display-stability-follow-up-2026-12-07-one-pc-two-games-lan)).
+     Investigate the fault before another run; animation, combat and
+     simultaneous accuracy remain unverified.
    *Start:* `FinishEnemyScan` and `SharedEnemy` in `coop.cpp`,
    `src/coop/enemy.hpp`, the `HordeMembers` probe in `research.cpp`.
    *Done when:* a one-PC run shows 100+ host horde members on the guest
    within 2 m of their host positions, frame time and bandwidth are
    recorded, guest damage only comes from shown enemies, then one two-PC run.
-5. **Pause both games for tutorial popups.** A popup that pauses one player
-   (such as "Fight or flight") shows on both and play resumes once both
-   dismissed it.
+5. **Synchronize tutorials and pause modal popups.** A multi-page popup that
+   pauses one player (such as "Fight or flight") shows on both and play
+   resumes once both dismiss it. Simple tutorial hints mirror without pausing
+   either world.
    *Start:* the tutorial widget in the reflection dump, `kMenuPause` and
    `UpdateMenuPause` in `coop.cpp`.
-   *Done when:* a lab and a two-PC run show both worlds paused until the
-   second dismissal, in either order.
+   *Status:* the protected host's loaded multi-page tutorial mirrors to the
+   guest, and both worlds stay paused through either dismissal order on one-PC
+   LAN and Steam. Simple hints mirror without pausing on both transports.
+   Natural mission-trigger interception, hint dismissal semantics,
+   packet-loss/reconnect behavior and two-PC behavior remain unverified
+   ([earlier evidence](REPLICATION-RESEARCH.md#tutorial-synchronization-and-pause-barrier-2026-12-07-one-pc-two-games-lan),
+   [simple-hint retest](REPLICATION-RESEARCH.md#simple-tutorial-hint-pause-retest-2026-12-07-one-pc-two-games-lan),
+   [Steam runs](REPLICATION-RESEARCH.md#tutorial-synchronization-over-one-pc-steam-2026-12-07)).
+   *Done when:* a lab and a two-PC run show modal tutorials paused until the
+   second dismissal, in either order, and simple hints mirrored without
+   pausing either world.
 6. **Ride on the native passenger seat.** Seat the guest on a local bike
    actor that follows the host's stream, using `TryEnterVehicle` /
    `TryExitVehicle` and the passenger camera; otherwise block attacks,
    holster the weapon, show **Get off** and fix the label size.
    *Start:* passenger code and `ride_prompt.cpp`.
+   *Status:* The current ride is a socket-aligned display body while the
+   guest pawn's movement and collision are disabled; it is not a native
+   vehicle-seat ride. The `230733` native-entry attempt never reached gameplay
+   because the lab host stayed at a black screen. Restore a safe, responsive
+   lab state, verify native driver entry, then replace the guest's display
+   attachment with native seat entry and exit.
    *Done when:* lab and two-PC runs show native seating, no attack input, a
    visible prompt and an uncropped label.
 7. **Follow the host through the campaign.** Several consecutive host story

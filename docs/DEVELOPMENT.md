@@ -270,7 +270,7 @@ never read from disk.
 | `Discovery`, `MissionDiscovery`, `MenuDiscovery` | `0` | Read-only reverse-engineering logs |
 | `MissionDiscoveryTokens` | empty | Extra comma-separated name fragments for `MissionDiscovery` to trace (for example `Boundary,OutOfBounds`); the trace stops after 512 unique signatures |
 
-"Host decides" options travel in the host's state packets (protocol v15
+"Host decides" options travel in the host's state packets (protocol v16
 flags `kHostSave`, `kObjectiveSync`, `kFreeRoam`); a guest ignores its own
 values for them. `[Research]` keys are listed under the native-replication
 experiments below.
@@ -322,6 +322,7 @@ poetry run python tools/debug_control.py --game-dir "/path/to/BendGame/Binaries/
 | `level-probe` | Read-only: with `--arg "<text>"`, write the streaming levels whose package name contains the text, with their load and visibility state, to `TheysGone-levels.txt` |
 | `material-probe` | Log the materials of the host's companion meshes and of the guest's companion replicas |
 | `vehicle-probe` | Log every live vehicle: class, distance, driver, and its mesh components with their attachment |
+| `vehicle-enter` | Test-only: request native `TryEnterVehicle` on the local bike's available driver seat |
 | `spawn-actor` | Spawn `--arg <class path or name>` 6 m ahead of the player with physics off; loads the class first if needed (repeat the command) |
 | `spawn-types` | Research: list the live ambient spawn types (`BendAmbientSpawnType`) by owner and pawn class |
 | `spawn-horde` | Research: `--arg "MODE PAWN COUNT"` spawns through the world's ambient generator with a copy of a live spawn type of class `PAWN_C`: `arcade` (20 m ahead), `horde` (into a live crowd group), `scream` (`ScreamerSpawn`) or `escalate` (combat escalation, no type); only `arcade` with the world's own type and `escalate` have spawned anything so far |
@@ -332,7 +333,9 @@ poetry run python tools/debug_control.py --game-dir "/path/to/BendGame/Binaries/
 | `teleport` | Run the CO-OP menu's teleport to the partner |
 | `main-menu` | Return to the title menu through `BendGameMode.GoToMainMenu`, as a guest does after its session ends |
 | `save-probe` | Log `SaveSlotExists`, `IsSaveGameCorrupted` and the file name of slots 0–6, the player profile, and the next 80 save-file calls the guard sees |
-| `close-tutorial` | Closes an open tutorial popup, which pauses the game (the "Fight or flight" one appears in the base save); lab scripts call it after each spawn |
+| `close-tutorial` | Closes an open tutorial popup; the "Fight or flight" popup appeared in an earlier lab save but did not recur on a later pack spawn |
+| `show-tutorial` | Research, disposable clones only: in a protected debug session with saving blocked, request the loaded horde-behavior tutorial through the native UI library; fails if no visible widget is returned. Tutorial state may still be saved after the debug session ends |
+| `show-simple-tutorial` | Research, disposable clones only: in a protected debug session with saving blocked, request the loaded simple melee tutorial through the native UI library; fails if no visible widget is returned |
 | `crowd-probe` | Log crowd actors and components by class with their distance (components at their own location) and how many within 80 m are visible, samples of visible crowd meshes nearby with owner and mesh asset, every AI pawn with its controller and the enemy-scan rule that takes or rejects it, and horde positions as `move-by` offsets |
 | `asset-refs` | Research: `--arg NAME` logs every live object of that name (full path, flags, outers) and every object whose reflected fields or array elements point to it |
 | `anim-mirror-on` / `-bare` / `-nodes` / `-pawn` / `-off` | Research: clone the nearest live AI pawn (within 30 m) 3 m away and compare it with the source. `on`, `bare` and `nodes` use a pawnless mesh running the same anim class: `on` copies the anim instance's variables every frame, `nodes` also its anim-graph node state (crashes the game), `bare` nothing (control). `pawn` spawns a real pawn of the source's class without AI and feeds it the source's position, velocity and movement mode; `--arg` adds comma-separated options: `move-request` (the movement component's AI move request), `intent` (that plus anim intent variables), `state` (forward the Bend anim state; PerformAction is skipped), `attack-data`, `start-attack`, `play-oneshot` (replay attack and grapple animations as `FullBody` slot montages), `copy-vars`, `keep-controller`, `move-tick`, `ai` (keep the clone's AI, no feeding), `heal` (hold the player's health at 1000), `keep-claws` (leave the clone's weapon collision on), `no-offset` (put the clone on the source), `mute-notifies` (swallow all of the clone's anim notifies), `mute-gameplay` (only its damage, counter and grapple notifies), `counter-for-target` (with `mute-gameplay`: let counter notifies through when the source's target is the local player), `pretend-other-target` (treat every attack as aimed elsewhere), `auto-counter` (call `TryToCounterAttack` when a counter window opens), `counter-key` (press `F` with `SendInput` instead), `counter-click` (click the left mouse button instead), `watch-counter` (log counter, melee and player anim notify events without pressing), `watch-death` (log damage and death events on the source and the clone), `kill-clone` (kill the clone 12 s in with `ForceKill`), `loop-oneshot` (replay a one-shot whose montage ended while the source still plays it), `mute-source-counter`, `dump-input` (log the action mappings). The clone's weapons get collision turned off. Twice a second it logs bone error, the dominant body animation of both and diagnostics, and it logs every damage event on the player with its attributed source; `off` destroys the clone and logs medians, the action match, damage per source and both meshes' anim notifies |
@@ -349,8 +352,8 @@ poetry run python tools/debug_control.py --game-dir "/path/to/BendGame/Binaries/
 | `net-nudge` | Experimental, guest: call `AddYawInput(30)` on the local controller to test input without the viewport |
 | `net-input` | Experimental: first run wraps `PlayerController` InputKey/InputAxis, UpdateRotation, AddYawInput, ProcessPlayerInput, the player pawn look handlers and the camera's rotation input; later runs log and reset per-controller counts, rotations, the static input stack and camera manager state |
 | `net-walk` | Experimental: feed `AddMovementInput` to the local controller's pawn every frame for 3 s and log the distance moved plus movement telemetry (velocity, acceleration, desiredSpeed, root motion) every 0.5 s. With `[Research] WalkTarget=remote` the host walks the pawn of the remote guest's controller instead |
-| `trace-on` / `trace-off` | Record distinct ProcessEvent calls with sample parameters within the reflected buffer to `TheysGone-trace.txt` (`OnRep_*`, `ReceiveBeginPlay` and `ClientRestart` are counted per object). Up to 32 selected loading-related events are also logged in order with native executable caller stacks; filtered events and Blueprint-internal calls may not appear. When the verified ambient-generator Tick slot is available, a temporary forwarding hook identifies the generator and controller surrounding those events and samples raw initialization fields for the generator that triggered widget construction; installation or removal failures are logged |
-| `mission-watch-on` / `mission-watch-off` | Mission lab: log mission/job ProcessEvent calls with parameter values, poll job state (done, active, state, objective index, tracked job, episode) every 0.5 s and log each change; `off` prints per-function call counts |
+| `trace-on` / `trace-off` | Record distinct ProcessEvent calls with sample parameters within the reflected buffer to `TheysGone-trace.txt` (`OnRep_*`, `ReceiveBeginPlay` and `ClientRestart` are counted per object). Up to 32 selected loading-related events are also logged in order with native executable caller stacks; filtered events and Blueprint-internal calls may not appear. When the verified ambient-generator Tick slot is available, temporary forwarding hooks identify the generator and controller surrounding those events and sample raw initialization fields plus cumulative Tick-call counts and the last delta for the local and loading generators. Up to 512 loading-generator calls have entry/exit times, world-singleton associations and caller stacks; calls completed before the loading generator was identified are not counted. Pin writes have their own time interval. Each encountered generator vtable is validated, and installation, removal and log-limit failures are logged |
+| `mission-watch-on` / `mission-watch-off` | Mission lab: log mission/job and tutorial ProcessEvent calls with parameter values, poll job state (done, active, state, objective index, tracked job, episode) every 0.5 s and log each change; `off` prints per-function call counts |
 | `mission-state` | Read-only mission lab: write every job and mission row, the tracked job, the episode and active job objects to `TheysGone-missions.txt`; objective arrays include reflected struct fields and values. A catalog section lists every job (row name, display name, act, objective texts) and every story mission from `BendGameMission.GetMissionDataFromIDNew` (display name, act, map, prerequisites, objectives), plus the chapter names. Does not require a gameplay pawn if the job manager is loaded |
 | `mission-act` | Mission lab, **changes the story**: call one mission function from `--arg "<Function> [ObjectName\|-] [Param=Value ...]"` and log the return value and the immediate state change. Use `Class.Function` when targeting a class. Requires `[Research] MissionActions=1`; back up saves first, because the game may autosave the result |
 | `stream-focus` | Free roam: with `--arg "<east m> <north m>"`, add a debug second streaming focus at that offset from the local pawn (more than 150 m away); `--arg off` clears it. Needs `FreeRoam=1` at launch and the streaming hook installed |
@@ -395,13 +398,20 @@ The experimental `net-*` path reads these `[Research]` options from
 | `WalkTarget=remote` | host | `net-walk` drives the remote guest's pawn |
 | `WalkConsume=1` | any | `net-walk` consumes the movement input itself after each step |
 
-`[Research] PawnEnemies=1` (both sides, read at startup, needs protocol v15 on
+`[Research] PawnEnemies=1` (both sides, read at startup, needs protocol v16 on
 both) is not part of the `net-*` path. It shows the owner's enemies as pawn
 stand-ins: a pawn of the enemy's own class without AI or collision, fed the
 movement, AI move request and anim state (`DMMO`, 15 Hz) and the one-shot,
 class and death events (`DMEV`). The owner still sends bone poses as well, for
 a receiver that cannot load the class. The `perf: stand-ins` log line counts
 motions, events, one-shots played and stand-ins spawned.
+
+`[Research] CrowdDisplay=1` requires `DebugTools=1` on both games. It is a
+display-only horde prototype: it samples at most 256 body indices,
+uses one loaded mesh and looping animation for all replicas, and does not
+forward crowd hits or establish protection from unseen damage. Use only in
+isolated lab clones; it is not a playable horde implementation. The host
+faulted in both recorded horde runs; the corruption source remains unknown.
 
 Debug sessions block saving and change damage, so they normally refuse to start,
 and end, during missions and cinematics: a mission's checkpoint saves and save

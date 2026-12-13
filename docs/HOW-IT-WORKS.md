@@ -274,14 +274,14 @@ Steamworks SDK code is bundled or linked:
   If the original owner leaves, the session ends instead of adopting Steam's
   replacement owner. In LAN mode, the player who chose Host is the host.
 
-### 4.2 State packet (protocol v15)
+### 4.2 State packet (protocol v16)
 
 [`protocol.hpp`](../src/coop/protocol.hpp) defines a fixed 146-byte
 little-endian packet, sent at 30 Hz:
 
 | Field | Type | Notes |
 |---|---|---|
-| magic, version | u32, u16 | `"DGCO"`, 15 |
+| magic, version | u32, u16 | `"DGCO"`, 16 |
 | flags | u16 | HasPawn, InVehicle, HasBike, Passenger, FriendlyFire, AcceptPassengers, Alive, SyncBikes, WorldState, SyncEnemies, Separated (host only: free roam split enemy ownership by region), MenuPause (sender's native pause/map/inventory menu is open), HostSave, ObjectiveSync, FreeRoam (host only: the session options; the guest follows them and ignores its own values), PawnEnemies (sender runs `[Research] PawnEnemies`; enemies use pawn stand-ins only when both set it) |
 | seq, timeMs | u32 each | wrapping sequence; sender's frame clock |
 | pos[3], yaw, pitch, vel[3] | f32 | finite, within ±1e8 |
@@ -294,7 +294,7 @@ little-endian packet, sent at 30 Hz:
 | actions, weaponType, shotSequence | u8, u8, u32 | aiming/crouch/reload, weapon category, shots |
 | worldTimeOfDay, worldRelativeTime, worldWeather, worldTransitionRate | f32, f32, u8, u8 | host world state; a sleeping guest sends its own time of day here (extra Sleeping) |
 | storyMission | u8 | `MissionID` of the story mission the sender's game runs, 0 for none |
-| extra | u8 | Leaving (goodbye: set with no other flags, sent three times when the sender ends or leaves the session), Flashlight (the sender's flashlight is on), Sleeping (guest only: its bed is fast-forwarding its clock; never with WorldState) |
+| extra | u8 | Leaving (goodbye: set with no other flags, sent three times when the sender ends or leaves the session), Flashlight (the sender's flashlight is on), Sleeping (guest only: its bed is fast-forwarding its clock; never with WorldState), CrowdDisplay (both peers opted into the debug-only crowd display experiment) |
 
 Decoding rejects a packet with the wrong size, magic, version or flags, or
 with non-finite or out-of-range values. Each frame processes at most 64
@@ -310,6 +310,7 @@ The same socket carries more types, each identified by its own magic:
 | `DPOS` | Compressed skeleton pose: body, bike or enemy | body and bike 20 Hz (`PoseRate`); enemies 15 Hz |
 | `DMGR` | Held item: mesh asset path, socket and offset | on change and every 0.5 s |
 | `DMEN` | Enemy or companion appearance (v2): up to four mesh asset paths, friendly flag | every 1 s per enemy |
+| `DRCW` | Research-only crowd display (v1): bounded, numbered snapshots of up to 256 handles, compressed transforms, mesh and animation paths; incomplete snapshots are discarded | 2 Hz when both peers opt in |
 | `DMVH` | Other vehicle near the host (companion bike, mission truck): blueprint class, position, rotation | 15 Hz per vehicle |
 | `DMMT` | Companion materials: one mesh's slot material assets and up to two runtime scalar overrides per slot | every 2 s per companion mesh |
 | `DGSV` | Save transfer: request, offer, chunk pull, 1 KB chunk | only while a guest downloads the host's save |
@@ -317,6 +318,15 @@ The same socket carries more types, each identified by its own magic:
 | `DMOB` | Completed objective: job, objective and sequence | every 3 s when the host's objective sync is on (default) |
 | `DMEH` | Hit on the other player's enemy: entity, damage, shot or melee | per hit, sent twice |
 | `DMPX` | Enemy strike on the other player: damage | per hit, sent twice |
+| `DUTY` | Tutorial panel kind, stable asset path, session and wrapping state sequence (version 2) | 2 Hz while connected |
+
+The receiver resolves the tutorial path against its own loaded multi-page or
+simple tutorial assets, then uses the game's native UI to mirror the panel.
+Multi-page tutorials participate in the shared pause barrier; simple tutorial
+hints are mirrored without pausing either world. The multi-page horde tutorial
+passed both dismissal orders in the protected one-PC LAN lab. The simple hint's
+mirror and non-pausing behavior still need a corrected live-lab run; natural
+mission triggers, Steam transport and two-PC behavior remain unverified.
 
 A pose datagram (version 2) carries up to 64 bones, so it never exceeds
 1,132 bytes. Each bone has a 32-bit hash of its name (bones are matched by
@@ -406,7 +416,9 @@ Passenger mode reads the socket of the first non-driver seat from the bike's
 body's hips/pelvis bone with that socket and moves the hidden local character
 with it, for the camera and health systems. On the driver's machine the
 passenger body is anchored to the driver's own bike socket, to avoid a second
-network delay. The passenger boards through a native interact prompt: a
+network delay. This is a visual attachment, not native vehicle-seat occupancy
+through `TryEnterVehicle` / `TryExitVehicle`. The passenger boards through a
+native interact prompt: a
 `BP_BasicInteractBase_C` actor, the same class the game uses for its own
 "hold to interact" prompts, kept at the partner's bike and labelled **Ride with
 &lt;partner&gt;** (or **Get off**). Its completion event is caught in the
@@ -479,7 +491,10 @@ packet. While connected, a menu pauses its world only when the partner also
 has such a menu open. Closing either player's menu resumes both worlds after
 the next state update. Transport polling and state packets continue during a
 shared pause. Disconnecting restores native single-player pause behavior.
-Only these menu pauses are controlled; unrelated scripted/cinematic pauses are not blanket-reset.
+Native multi-page tutorial panels use the separate `DUTY` datagram and remain
+paused until both players dismiss their own panel. Simple tutorial hints are
+mirrored without participating in pause control. Unrelated
+scripted/cinematic pauses are not blanket-reset.
 
 ### 5.6 Friendly fire
 
