@@ -49,10 +49,23 @@ $T quit-wait both
 $T restore both "$LABEL"                # fails loudly if any hash differs
 ```
 
+For a run with debug tools, write the INI after `prep` and before `launch`,
+then send commands and read the plugin's output files:
+
+```sh
+$T ini both '[Coop]' DebugTools=1       # replaces the INI; restore puts the original back
+$T debug guest snapshot                 # any tools/debug_control.py command: COMMAND [ARG] [TIMEOUT]
+$T cat guest TheysGone-snapshot.json
+```
+
+`restore` moves `TheysGone-*` files that the run created (mailbox, snapshot,
+dumps) into the backup's `after/` folder.
+
 `PC` is `host`, `guest` or `both`. `keys` takes `vkey.py` steps: key names
 (`up`, `down`, `left`, `right`, `enter`, `esc`, `space`, `tab`, `a`–`z`,
 `0`–`9`, `f1`–`f12`), `KEY:MS` to hold a key, and `sleep:MS` to wait. Menus
-drop taps that come too quickly, so `vkey.py` leaves 0.35 s between taps.
+drop taps that come too quickly, so `vkey.py` leaves 0.35 s between taps. `click`
+presses the left mouse button where the pointer is; untested on a PC so far.
 Check a screenshot before any confirming key: a menu that opened with a
 different row selected turns `enter` into another action.
 
@@ -79,7 +92,8 @@ different row selected turns `enter` into another action.
   (`steam://rungameid/1259420`) and waits up to 60 s for its process.
 - **`quit-wait`** waits for the game to exit after you quit it through its
   menu. Quit through the menu rather than killing the process, so no save is
-  cut off mid-write.
+  cut off mid-write. The one exception is a crash-recovery test: the owner
+  allowed killing the game for it, between `prep` and `restore` only.
 
 "Running" means the real install's `DaysGone.exe` only; headless lab clones
 on the same PC are ignored.

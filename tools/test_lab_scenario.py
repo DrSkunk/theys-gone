@@ -1747,6 +1747,24 @@ class NativeListenerTests(unittest.TestCase):
         self.assertLess(lab.method_calls.index(checked), lab.method_calls.index(ended))
 
 
+class NativeLoadingSuppressionTests(unittest.TestCase):
+    def test_uses_the_latest_trace_summary(self):
+        log = (
+            "research: native loading request summary calls=0 suppressed=0\n"
+            "research: native loading request summary calls=3 suppressed=2\n"
+        )
+        self.assertEqual(scenario.native_loading_suppression_counts(log), (3, 2))
+        self.assertIsNone(scenario.native_loading_suppression_counts(""))
+
+    def test_reads_departed_controller_cleanup_summary(self):
+        log = (
+            "research: native lifecycle: departed controller <destroyed> generators=0 destroy-requests=0 reaped=0\n"
+            "research: native lifecycle: departed controller <destroyed> generators=1 destroy-requests=1 reaped=1\n"
+        )
+        self.assertEqual(scenario.native_remote_cleanup_summary(log), (1, 1))
+        self.assertIsNone(scenario.native_remote_cleanup_summary(""))
+
+
 class ReplicaRebuildTests(unittest.TestCase):
     def test_only_partial_human_npc_replica_rebuilds_match(self):
         log = "\n".join((

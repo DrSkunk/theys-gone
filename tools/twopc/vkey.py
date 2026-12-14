@@ -5,6 +5,7 @@ Usage: vkey.py STEP [STEP ...]
   KEY          tap a key (esc, enter, up, down, left, right, space, tab, a-z, 0-9, f1-f12)
   KEY:MS       hold the key for MS milliseconds
   sleep:MS     wait MS milliseconds
+  click        left mouse click where the pointer is (gives a full-screen game the keyboard focus)
 
 The device exists only while the command runs, so no key can stay pressed afterwards. Needs
 python-evdev and write access to /dev/uinput (the logged-in seat user normally has it). Input goes
@@ -45,6 +46,11 @@ def parse_steps(args: list[str]) -> list[tuple[str, str, int]]:
         word, sep, value = arg.partition(":")
         if sep and not value.isdigit():
             raise ValueError(f"bad duration in {arg}")
+        if word.lower() == "click":
+            if sep:
+                raise ValueError("click takes no duration")
+            steps.append(("click", "", DEFAULT_HOLD_MS))
+            continue
         if word.lower() == "sleep":
             ms = int(value) if sep else 0
             if not 0 < ms <= MAX_SLEEP_MS:
@@ -62,14 +68,18 @@ def run(steps: list[tuple[str, str, int]]) -> None:
     from evdev import UInput, ecodes  # imported here so parsing works without evdev
 
     codes = sorted({getattr(ecodes, "KEY_" + name) for kind, name, _ in steps if kind == "key"})
-    device = UInput({ecodes.EV_KEY: codes}, name="theys-gone-vkey")
+    capabilities = {ecodes.EV_KEY: codes}
+    if any(kind == "click" for kind, _, _ in steps):
+        # A device with a button and relative axes is taken as a mouse.
+        capabilities = {ecodes.EV_KEY: codes + [ecodes.BTN_LEFT], ecodes.EV_REL: [ecodes.REL_X, ecodes.REL_Y]}
+    device = UInput(capabilities, name="theys-gone-vkey")
     try:
         time.sleep(1.0)  # let the compositor pick the new device up
         for kind, name, ms in steps:
             if kind == "sleep":
                 time.sleep(ms / 1000)
                 continue
-            code = getattr(ecodes, "KEY_" + name)
+            code = ecodes.BTN_LEFT if kind == "click" else getattr(ecodes, "KEY_" + name)
             device.write(ecodes.EV_KEY, code, 1)
             device.syn()
             try:

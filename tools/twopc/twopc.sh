@@ -13,6 +13,10 @@
 #   shot PC OUT.png          screenshot the PC's screen into a local file
 #   log PC [REGEX [N]]       last N (20) TheysGone.log lines, optionally filtered
 #   quit-wait PC [SECONDS]   wait until the game has exited
+#   ini PC LINE...           write TheysGone.ini for this run (after prep), e.g. '[Coop]' DebugTools=1
+#   debug PC COMMAND [ARG] [TIMEOUT]   send a debug command (needs DebugTools=1) and print the reply
+#   cat PC FILE              print a plugin output file, e.g. TheysGone-snapshot.json
+#   wait-log PC REGEX [SECONDS]   wait until the log has a matching line
 #
 # THEYS_GONE_SSH overrides the ssh command (default: ssh); it must accept the same arguments.
 set -euo pipefail
@@ -33,14 +37,14 @@ pcs() { if [ "$1" = both ]; then echo host guest; else target "$1" >/dev/null; e
 quote() { printf '%q ' "$@"; }
 remote() { local pc="$1"; shift; $SSH "$(target "$pc")" "bash $REMOTE_DIR/remote.sh $(quote "$@")"; }
 
-[ $# -ge 2 ] || { sed -n '2,19p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,23p' "$0"; exit 2; }
 cmd="$1"; which="$2"; shift 2
 for pc in $(pcs "$which"); do
     [ "$which" = both ] && echo "== $pc"
     case "$cmd" in
     setup)
         $SSH "$(target "$pc")" "mkdir -p $REMOTE_DIR"
-        $SCP -q "$HERE/remote.sh" "$HERE/vkey.py" "$(target "$pc"):$REMOTE_DIR/"
+        $SCP -q "$HERE/remote.sh" "$HERE/vkey.py" "$HERE/../debug_control.py" "$(target "$pc"):$REMOTE_DIR/"
         echo "installed the helpers in ~/$REMOTE_DIR"
         ;;
     prep)
@@ -55,7 +59,7 @@ for pc in $(pcs "$which"); do
         $SCP -q "$(target "$pc"):/tmp/theys-gone-shot.png" "$out"
         echo "$out"
         ;;
-    status|restore|launch|keys|log|quit-wait)
+    status|restore|launch|keys|log|quit-wait|ini|debug|cat|wait-log)
         remote "$pc" "$cmd" "$@"
         ;;
     *) die "unknown command '$cmd'" ;;

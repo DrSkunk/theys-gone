@@ -1509,10 +1509,18 @@ def native_diag(lab: Lab, name: str) -> list[dict]:
     return native_diag_pawns(lab.log_text(name)[before:]) if ok else []
 
 
-def start_native_trace(lab: Lab, checks: Checks, label: str, *, name: str = "host") -> bool:
+def start_native_trace(lab: Lab, checks: Checks, label: str, *, name: str = "host",
+                       suppress_loading: bool = False) -> bool:
     (lab.win64(name) / "TheysGone-trace.txt").unlink(missing_ok=True)
+    if not suppress_loading:
+        ok, detail = lab.debug(name, "trace-on")
+        return checks.check(f"{name} {label} trace starts", ok, detail)
+    mark = len(lab.log_text(name))
     ok, detail = lab.debug(name, "trace-on")
-    return checks.check(f"{name} {label} trace starts", ok, detail)
+    recent = lab.log_text(name)[mark:]
+    armed = "native loading suppression hook installed" in recent
+    return checks.check(f"{name} {label} trace starts", ok and (not suppress_loading or armed),
+                        detail if not suppress_loading or armed else "suppression hook was not installed")
 
 
 def finish_native_trace(lab: Lab, checks: Checks, label: str, *, name: str = "host") -> bool:
@@ -1666,6 +1674,17 @@ def native_pause_sample(lab: Lab, checks: Checks, name: str, stage: str) -> bool
     return paused == "1"
 
 
+def native_loading_suppression_counts(log: str) -> tuple[int, int] | None:
+    summaries = re.findall(r"research: native loading request summary calls=(\d+) suppressed=(\d+)", log)
+    return tuple(map(int, summaries[-1])) if summaries else None
+
+
+def native_remote_cleanup_summary(log: str) -> tuple[int, int] | None:
+    summaries = re.findall(
+        r"research: native lifecycle: departed controller .* generators=(\d+) destroy-requests=\d+ reaped=(\d+)", log)
+    return tuple(map(int, summaries[-1])) if summaries else None
+
+
 def native_positions(lab: Lab) -> tuple[dict | None, dict | None]:
     return native_remote_pawn(native_diag(lab, "host")), native_driven_pawn(native_diag(lab, "guest"))
 
@@ -1686,11 +1705,15 @@ def native_revert(lab: Lab) -> tuple[bool, str]:
 
 
 def scenario_native_join(lab: Lab, checks: Checks, *, combat: bool = False, presentation: bool = False,
-                         trace_join: bool = False) -> None:
+                         trace_join: bool = False, suppress_loading: bool = False,
+                         disconnect_cleanup_probe: bool = False) -> None:
     """Hypothesis: the guest joins the host through SteamNetDriver with the Run G pipeline, drives its own
     pawn beside the host for 10 minutes while a host enemy's proxy has a mesh and animation and receives
     movement and death state, then returns to its title without taking the host down."""
-    for name, config in (("host", NATIVE_HOST_CONFIG), ("guest", NATIVE_GUEST_CONFIG)):
+    for name, base_config in (("host", NATIVE_HOST_CONFIG), ("guest", NATIVE_GUEST_CONFIG)):
+        config = dict(base_config)
+        if suppress_loading:
+            config["Research.SuppressConnectedLoading"] = "1"
         lab.create(name, **config)
         if name == "guest":
             lab.sh("start", name, "--steam-home", str(SECOND_STEAM))
@@ -1734,20 +1757,26 @@ def scenario_native_join(lab: Lab, checks: Checks, *, combat: bool = False, pres
         if trace_join:
             baseline_pause = {name: native_pause_sample(lab, checks, name, "listener")
                               for name in ("host", "guest")}
-            if not start_native_trace(lab, checks, "listener"):
+            baseline_started = (start_native_trace(lab, checks, "listener", suppress_loading=True)
+                                if suppress_loading else start_native_trace(lab, checks, "listener"))
+            if not baseline_started:
                 return
             try:
                 time.sleep(10)
             finally:
                 baseline_trace = finish_native_trace(lab, checks, "listener")
-            if not baseline_trace or not start_native_trace(lab, checks, "join"):
+            join_started = (start_native_trace(lab, checks, "join", suppress_loading=True)
+                            if suppress_loading else start_native_trace(lab, checks, "join"))
+            if not baseline_trace or not join_started:
                 return
         join_trace = True
         guest_trace = True
         guest_trace_started = False
         try:
             if trace_join:
-                guest_trace_started = start_native_trace(lab, checks, "join", name="guest")
+                guest_trace_started = (start_native_trace(
+                    lab, checks, "join", name="guest", suppress_loading=True) if suppress_loading
+                    else start_native_trace(lab, checks, "join", name="guest"))
                 if not guest_trace_started:
                     return
             native_connect_requested = True
@@ -1776,6 +1805,12 @@ def scenario_native_join(lab: Lab, checks: Checks, *, combat: bool = False, pres
                 check_native_loading_state_samples(lab, checks, name)
                 check_native_loading_tick_context(lab, checks, name)
                 check_native_loading_tick_timing(lab, checks, name)
+                if suppress_loading:
+                    summary = native_loading_suppression_counts(lab.log_text(name))
+                    calls, suppressed = summary if summary else (0, 0)
+                    checks.check(f"{name} suppresses the connected ambient loading request",
+                                 calls > 0 and suppressed > 0,
+                                 f"calls={calls}, suppressed={suppressed}")
                 joined_pause = native_pause_sample(lab, checks, name, "joined")
                 label = f"{name} remains unpaused after native join"
                 if baseline_pause[name] is None or joined_pause is None:
@@ -1895,6 +1930,31 @@ def scenario_native_join(lab: Lab, checks: Checks, *, combat: bool = False, pres
             if native_connect_requested:
                 safe = not taken_over and disconnect_native_during_cleanup(
                     lab, checks, join_observed=native_join_observed)
+                if safe and disconnect_cleanup_probe:
+                    summary = lab_wait(lambda: native_remote_cleanup_summary(lab.log_text("host")),
+                                       timeout=20, interval=1)
+                    checks.check("host reaps the departed controller's ambient generator",
+                                 summary is not None and summary[0] > 0 and summary[1] > 0,
+                                 f"generators={summary[0]} reaped={summary[1]}" if summary else
+                                 "no cleanup summary recorded")
+                    guest_state = lab.snapshot("guest") or {}
+                    checks.check("guest retains a world after native disconnect",
+                                 guest_state.get("world", {}).get("valid") is True
+                                 and guest_state.get("black") is False,
+                                 f"world.valid={guest_state.get('world', {}).get('valid')} "
+                                 f"black={guest_state.get('black')}")
+                    if guest_state.get("world", {}).get("valid") is not True or guest_state.get("black") is True:
+                        lab.quit_blocked["guest"] = (
+                            "guest world is unavailable after native disconnect; retain it without retrying menu cleanup")
+                    host_survived = True
+                    for _ in range(10):
+                        host_state = lab.snapshot("host")
+                        if not host_state or host_state.get("pawn") is not True or host_state.get("health", 0) <= 0:
+                            host_survived = False
+                            break
+                        time.sleep(5)
+                    checks.check("host remains in gameplay for 50 seconds after disconnect cleanup",
+                                 host_survived)
             else:
                 safe = not taken_over
         finally:
@@ -1927,6 +1987,16 @@ def scenario_native_presentation(lab: Lab, checks: Checks) -> None:
 def scenario_native_loading_trace(lab: Lab, checks: Checks) -> None:
     """Compare host ProcessEvent calls before and during the guest join, then probe reverse input."""
     scenario_native_join(lab, checks, presentation=True, trace_join=True)
+
+
+def scenario_native_loading_suppress(lab: Lab, checks: Checks) -> None:
+    """Test whether suppressing both connected generators' loading-screen requests clears loading."""
+    scenario_native_join(lab, checks, presentation=True, trace_join=True, suppress_loading=True)
+
+
+def scenario_native_disconnect_cleanup(lab: Lab, checks: Checks) -> None:
+    """Test whether reaping a departed remote controller's ambient generator prevents the host fault."""
+    scenario_native_join(lab, checks, trace_join=True, suppress_loading=True, disconnect_cleanup_probe=True)
 
 
 def lab_wait(probe: Callable[[], object], timeout: float, interval: float = 5) -> object | None:
@@ -4075,6 +4145,68 @@ def scenario_standin(lab: Lab, checks: Checks) -> None:
         checks.check("host debug session ends and saving is restored", ok, text)
 
 
+def scenario_pool_enemies(lab: Lab, checks: Checks) -> None:
+    """Enemies from the game's own spawn pool are shown whole on the guest; the screenshots need a human look."""
+    stand_ins = "Research.PawnEnemies=1" in EXTRA_CONFIG
+    if not start_host(lab, checks) or not start_guest(lab, checks):
+        return
+    if not check_joined(lab, checks, "host", "guest", "join"):
+        return
+    ok, text = lab.debug("host", "begin")
+    if not checks.check("host opens a debug session", ok, text):
+        return
+    try:
+        ok, text = lab.debug("host", "god-on")
+        checks.check("host turns on god mode", ok, text)
+        # Two-PC session 2026-12-13: a guest that joined through the menu did not react to gameplay keys.
+        for name in ("host", "guest"):
+            before = (lab.snapshot(name) or {}).get("pos", [0, 0])[:2]
+            lab.sh("hold", name, "w", "1.5", check=False)
+            time.sleep(1)
+            after = (lab.snapshot(name) or {}).get("pos", [0, 0])[:2]
+            moved = math.dist(before, after)
+            checks.check(f"{name} walks with its own W key", moved > 100, f"moved {moved:.0f} cm")
+        host_mark, guest_mark = len(lab.log_text("host")), len(lab.log_text("guest"))
+        guest_debug, _ = lab.debug("guest", "begin")
+        if guest_debug:
+            lab.debug("guest", "god-on")
+        ok, text = lab.debug("host", "spawn-horde", "arcade SwarmerPawn 10", timeout=40)
+        checks.check("the spawn pool accepts ten Swarmers",
+                     ok and spawn_horde_accepted(lab.log_text("host")[host_mark:], 10), text)
+        # Unprovoked pool Swarmers go back to the pool within seconds (lab, 2026-12-14); escalation keeps them.
+        lab.debug("host", "spawn-horde", "escalate", timeout=40)
+        shown = lab.wait_for("guest", lambda s: s.get("enemies", {}).get("replicas", 0) >= 8, timeout=40, interval=2)
+        checks.check("guest shows at least eight of them", shown is not None,
+                     f"replicas {(lab.snapshot('guest') or {}).get('enemies', {}).get('replicas')}")
+        # Escalated Swarmers close in on the players; no camera move is needed (placing the guest by a replica
+        # dropped it through a slope, 2026-12-14).
+        time.sleep(6)
+        lab.shot("guest", "pool-enemies")
+        lab.shot("host", "pool-enemies")
+        time.sleep(10)
+        lab.shot("guest", "pool-enemies-late")
+        host_log, guest_log = lab.log_text("host")[host_mark:], lab.log_text("guest")[guest_mark:]
+        if stand_ins:
+            spawned = len(re.findall(r"enemies: stand-in \d+ is a SwarmerPawn_C", guest_log))
+            looks = len(re.findall(r"enemies: stand-in \d+ look \S+ set", guest_log))
+            checks.check("guest spawns Swarmer stand-ins", spawned >= 8, f"{spawned} stand-ins")
+            checks.check("every Swarmer stand-in gets the owner's look", spawned > 0 and looks >= spawned,
+                         f"{looks} looks for {spawned} stand-ins")
+        else:
+            applied = len(re.findall(r"enemies: enemy replica materials applied", guest_log))
+            checks.check("guest applies the owner's materials to enemy replicas", applied >= 8, f"{applied} replicas")
+        faults = [line for line in (host_log + guest_log).splitlines() if "fault:" in line]
+        checks.check("no fault on either game", not faults, faults[0] if faults else "none")
+        guest = lab.snapshot("guest") or {}
+        checks.check("guest stays connected", connected(guest), f"health {guest.get('health')}")
+    finally:
+        lab.debug("guest", "god-off")
+        lab.debug("guest", "end", timeout=40)
+        lab.debug("host", "god-off")
+        ok, text = lab.debug("host", "end", timeout=40)
+        checks.check("host debug session ends and saving is restored", ok, text)
+
+
 def crowd_member_count(log: str) -> int:
     counts = re.findall(r"horde-members: (\d+) visible crowd members; manager lists \d+", log)
     return int(counts[-1]) if counts else 0
@@ -4389,6 +4521,7 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "horde": scenario_horde,
     "horde-display": scenario_horde_display,
     "standin": scenario_standin,
+    "pool-enemies": scenario_pool_enemies,
     "pair": scenario_pair,
     "passenger-pair": scenario_passenger_pair,
     "steam-pair": scenario_steam_pair,
@@ -4399,6 +4532,8 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "native-combat": scenario_native_combat,
     "native-presentation": scenario_native_presentation,
     "native-loading-trace": scenario_native_loading_trace,
+    "native-loading-suppress": scenario_native_loading_suppress,
+    "native-disconnect-cleanup": scenario_native_disconnect_cleanup,
     "saveguard": scenario_saveguard,
     "guard-burst": scenario_guard_burst,
     "guard-filesystem": scenario_guard_filesystem,

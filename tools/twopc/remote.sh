@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs on a Linux/Proton test PC; twopc.sh copies it there and calls it over ssh.
 # Commands: prep LABEL ASI | restore LABEL | launch | quit-wait [SECONDS] | keys STEP... |
-#           shot OUT.png | log [REGEX] | status
+#           shot OUT.png | log [REGEX] | status | ini LINE... | debug COMMAND [ARG] [TIMEOUT] | cat FILE | wait-log REGEX [SECONDS]
 set -euo pipefail
 APP=1259420
 STEAM_ROOT="${THEYS_GONE_STEAM_ROOT:-$HOME/.local/share/Steam}"
@@ -50,6 +50,7 @@ prep)
     [ -f "$GAME/TheysGone.log" ] && mv "$GAME/TheysGone.log" "$B/TheysGone.log.before"
     tar -C "$(dirname "$SAVED")" -cf "$B/Saved.tar" Saved
     hash_saves > "$B/saved.sha256"
+    (cd "$GAME" && ls -1 TheysGone-* 2>/dev/null || true) > "$B/extras.before"
     files=(TheysGone.asi); [ -f "$B/TheysGone.ini" ] && files+=(TheysGone.ini)
     (cd "$B" && sha256sum "${files[@]}") > "$B/files.sha256"
     cp "$asi" "$GAME/.TheysGone.asi.new" && mv "$GAME/.TheysGone.asi.new" "$GAME/TheysGone.asi"
@@ -70,6 +71,13 @@ restore)
     cp "$B/TheysGone.asi" "$GAME/.TheysGone.asi.new" && mv "$GAME/.TheysGone.asi.new" "$GAME/TheysGone.asi"
     if [ -f "$B/TheysGone.ini" ]; then cp -a "$B/TheysGone.ini" "$GAME/"; else rm -f "$GAME/TheysGone.ini"; fi
     if [ -f "$B/TheysGone.log.before" ]; then cp -a "$B/TheysGone.log.before" "$GAME/TheysGone.log"; fi
+    # Files only a debug run writes: keep them with the post-test state, leave none in the install.
+    if [ -f "$B/extras.before" ]; then
+        for extra in "$GAME"/TheysGone-*; do
+            [ -f "$extra" ] || continue
+            grep -qxF "$(basename "$extra")" "$B/extras.before" || mv "$extra" "$B/after/"
+        done
+    fi
     rm -rf "$SAVED"
     tar -C "$(dirname "$SAVED")" -xf "$B/Saved.tar"
     hash_saves > "$B/saved-restored.sha256"
@@ -114,11 +122,40 @@ log)
     if [ $# -ge 1 ]; then grep -E "$1" "$GAME/TheysGone.log" | tail -n "${2:-20}" || true
     else tail -n 20 "$GAME/TheysGone.log"; fi
     ;;
+ini)
+    # Write the run's INI after prep (which removed it); restore puts the original back.
+    [ $# -ge 1 ] || die "usage: ini '[Section]' KEY=VALUE ..."
+    running && die "the game is running; the INI is read at startup"
+    printf '%s\r\n' "$@" > "$GAME/TheysGone.ini"
+    echo "wrote $# INI lines"
+    ;;
+debug)
+    # Needs DebugTools=1 in the INI. Prints the plugin's reply; fails if the command failed.
+    [ $# -ge 1 ] || die "usage: debug COMMAND [ARG] [TIMEOUT]"
+    running || die "the game is not running"
+    python3 "$HERE/debug_control.py" --game-dir "$GAME" --timeout "${3:-20}" --arg "${2:-}" "$1"
+    ;;
+cat)
+    # Only the plugin's own output files next to the ASI.
+    case "${1:-}" in TheysGone-*|TheysGone.log) ;; *) die "usage: cat TheysGone-<file>" ;; esac
+    case "$1" in */*) die "no paths" ;; esac
+    cat "$GAME/$1"
+    ;;
+wait-log)
+    # Poll the log until a line matches, e.g. to know a menu or the world is ready before sending a key.
+    [ $# -ge 1 ] || die "usage: wait-log REGEX [SECONDS]"
+    for _ in $(seq 1 "${2:-60}"); do
+        if [ -f "$GAME/TheysGone.log" ] && grep -E "$1" "$GAME/TheysGone.log" | tail -n 1 | grep .; then exit 0; fi
+        sleep 1
+    done
+    die "no log line matched '$1' within ${2:-60} s"
+    ;;
 status)
     running && echo "game: running" || echo "game: not running"
     [ -f "$GAME/TheysGone.asi" ] && echo "asi: $(sha256sum "$GAME/TheysGone.asi" | cut -c1-16)"
     [ -f "$GAME/TheysGone.ini" ] && echo "ini: present" || echo "ini: none"
-    [ -f "$GAME/TheysGone.log" ] && head -n 1 "$GAME/TheysGone.log"
+    # The log is from the last game start, which may predate the installed ASI.
+    [ -f "$GAME/TheysGone.log" ] && echo "last log: $(head -n 1 "$GAME/TheysGone.log")"
     echo "capture: $(capture_backend)"
     # Steam's "Enable Shader Pre-Caching" off writes this key; on, a launch can stop at "Processing Vulkan shaders".
     if grep -q '"DisableShaderCache"[[:space:]]*"1"' "$STEAM_ROOT/config/config.vdf" 2>/dev/null; then
