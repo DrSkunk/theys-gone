@@ -28,8 +28,9 @@ log, and the whole page stays under 300 lines.
   2026-11-06). Pawn stand-ins with the corrected pool rule are the default
   since 2026-12-14: thirteen spawn-pool Swarmers showed whole and dressed
   on two PCs and every hit on the guest had a visible attacker
-  ([session I](REPLICATION-RESEARCH.md#two-pc-steam-session-stand-ins-dressed-as-the-owners-enemies-2026-12-14-two-pcs-steam)). A natural swarm has not been retested. Hordes are
-  not shown at all.
+  ([session I](REPLICATION-RESEARCH.md#two-pc-steam-session-stand-ins-dressed-as-the-owners-enemies-2026-12-14-two-pcs-steam)). In a woken horde the guest showed the horde's
+  pawns and was hurt only by them (two PCs, session J). The horde's crowd
+  members are not shown at all.
 - **Not safe yet:** two intermittent crashes are unexplained (see
   [open crashes](#open-crashes)).
 - **Not built:** live mission state beyond completed objectives, loot,
@@ -105,7 +106,7 @@ It is regression evidence, not proof of two PCs or real network timing.
 | Time, weather, shared sleep | Automated (`coop`, `sleep`) | Time and weather PASS; sleep untested | Works |
 | Story signature, catch-up, mid-mission join | Automated (`catchup`, `midjoin`, `story`), one guest fault | One debug-driven job catch-up | Lab only; intermittent guest fault (C2) |
 | Debug-spawned enemies | Automated (`coop`, `standin`) | 8 pose replicas with guest hits (default) | Works; a killed pose replica was not seen dying on the guest |
-| Natural swarms | Partial: about 5 promoted horde pawns per `horde` run; `pool-enemies` | **FAIL** 2026-11-06: invisible, guest hurt. 2026-12-14, 13 pool-spawned enemies: 13 spawn-pool stand-ins whole, dressed, hits attributed | Spawn-pool enemies work with the new default; **natural swarm not retested** |
+| Natural swarms | `horde-pawns` PASS 2026-12-14: guest hurt only by the 5 horde pawns it shows; `pool-enemies` | **FAIL** 2026-11-06: invisible, guest hurt. 2026-12-14, 13 pool-spawned enemies: 13 spawn-pool stand-ins whole, dressed, hits attributed | Pool enemies and horde pawns show and are the only source of guest damage; dead enemies and armed humans unchecked |
 | Natural hordes | Display-only prototype matched 120 positions; host fault fixed, one clean run | Untested | **Not shown** in normal play; prototype behind `CrowdDisplay=1` |
 | Ranged enemies, real guest shots and melee | Untested | Untested | Unknown |
 | Regroup, checkpoint reload, teleports | Automated (`coop`, `travel`) | Teleport PASS 2026-11-06 | Lab only; map fast travel untested |
@@ -152,26 +153,20 @@ PCs restore hash-identical. A FAIL becomes the next item.
 
 ### 2. Make natural enemies visible to the guest (L1)
 
-This is the largest gap for a player. Normal play still uses the old scan
-rule that skips controller-less horde pawns.
+This is the largest gap for a player.
 *Hypothesis:* every natural enemy that attacks near the guest is in the
 enemy stream, as a stand-in, before its first hit lands.
-*Status (2026-12-14, two PCs):* stand-ins are the default. Thirteen
-spawn-pool Swarmers render whole with the owner's looks and materials at
-18 kB/s, no refused sends, and four of four hits on the guest came from a
-named, streamed enemy ([session I](REPLICATION-RESEARCH.md#two-pc-steam-session-stand-ins-dressed-as-the-owners-enemies-2026-12-14-two-pcs-steam)). Pose replicas for a dozen
-enemies cost 280 to 390 kB/s and Steam refuses them ([session H](REPLICATION-RESEARCH.md#two-pc-steam-session-grey-heads-persist-steam-refuses-the-pose-stream-2026-12-14-two-pcs-steam)).
-*Steps:*
-1. Lab: stand next to a natural swarm, or the promoted pawns of the woken
-   Westfir horde on the day-823 save, god mode off for the guest. Score:
-   each guest damage event has a streamed enemy; none from an unshown one.
-2. Two PCs: the same swarm, default settings, no research key.
-3. What a dead stand-in looks like on the guest (not identified in two
-   sessions).
+*Status (2026-12-14, two PCs):* stand-ins are the default. Thirteen pool
+Swarmers whole and dressed at 18 kB/s ([session I](REPLICATION-RESEARCH.md#two-pc-steam-session-stand-ins-dressed-as-the-owners-enemies-2026-12-14-two-pcs-steam)). In a woken
+horde the guest showed 7 horde pawns and took 30 of 30 hits from them, 59
+crowd hits withheld, no refused sends ([session J](REPLICATION-RESEARCH.md#two-pc-steam-session-guest-without-god-mode-in-a-woken-horde-2026-12-14-two-pcs-steam)).
+*Steps left:*
+1. What a dead stand-in looks like on the guest (not identified yet).
+2. Ranged damage from armed humans under the new forwarding rule.
+3. Remove the README warning once the fixes are released.
 *Start:* `ParkedPawn`, `SharedEnemy`, `FinishEnemyScan` and
 `UpdatePartnerProxy` in `coop.cpp`; `enemy.hpp`; `standin.cpp`.
-*Done when:* steps 1 and 2 pass and the README warning about invisible
-enemies is removed.
+*Done when:* steps 1 to 3 are done.
 
 ### 3. Close C1 and C2 before more enemy load
 

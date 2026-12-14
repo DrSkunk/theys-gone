@@ -33,7 +33,7 @@ Sections are not in chronological order. Index by date:
 | 2026-12-04 | Crash baseline and native Steam join; Guarded native combat attempts; Native presentation stage control; Native host input and focus control; Native loading join trace; Ordered native loading caller trace; Ambient generator loading attribution; Ambient loading completion trace; Native loading pause control; Native loading singleton association |
 | 2026-12-07 | Native loading trace blocked by Steam identity; Native loading generator Tick comparison; Companion skin-cache setting and per-LOD path; Native loading per-call dispatch trace |
 | 2026-12-13 | Lab state and two-PC baseline setup; Two-PC Steam baseline of the core loop; Native connected-loading suppression; Native teardown fault analysis; Native disconnect cleanup; Evidence review and roadmap rewrite; Two-PC Steam baseline, second session with debug tools; Horde-display host fault: cause found and fixed; Host fault at exe+0x2b954fe: offline analysis and readiness guard; Two-PC Steam session: guest keys and natural-pool enemies in both pipelines |
-| 2026-12-14 | Mesh readiness guard: regression run; Enemy looks and materials: lab runs with pool-spawned Swarmers; Two-PC Steam session: enemy looks and materials; Two-PC Steam session: guest keys after a click, grey heads, crash tests; Grey enemy heads: cause found in the lab; Two-PC Steam session, roles swapped: crash recovery, debug walk, guest keys; Two-PC Steam session: grey heads persist; Steam refuses the pose stream; Stand-ins with the owner's materials: lab regression; Two-PC Steam session: stand-ins dressed as the owner's enemies; Stand-ins as the default: `coop` regression |
+| 2026-12-14 | Mesh readiness guard: regression run; Enemy looks and materials: lab runs with pool-spawned Swarmers; Two-PC Steam session: enemy looks and materials; Two-PC Steam session: guest keys after a click, grey heads, crash tests; Grey enemy heads: cause found in the lab; Two-PC Steam session, roles swapped: crash recovery, debug walk, guest keys; Two-PC Steam session: grey heads persist; Steam refuses the pose stream; Stand-ins with the owner's materials: lab regression; Two-PC Steam session: stand-ins dressed as the owner's enemies; Stand-ins as the default: `coop` regression; Guest without god mode in a woken horde; Two-PC Steam session: guest without god mode in a woken horde |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -9496,3 +9496,99 @@ separate-PC behavior.
   800 m the host showed 14 of the guest's 14 enemies; the checkpoint
   reload came at the next walk. No `fault:` line.
 - **Unknown:** what made the reload come early in run 1.
+
+### Guest without god mode in a woken horde (2026-12-14, one PC, two games, LAN)
+
+- **Question:** roadmap item 2, step 1. With stand-ins as the default, does
+  every hit on a guest standing in a woken horde come from an enemy the
+  guest shows?
+- **Scenario:** new `horde-pawns`: later free-roam save, host in god mode
+  wakes the Westfir horde (120 crowd members), the guest teleports to the
+  host with god mode off until it has lost about 55 health. No research
+  key.
+- **Run 1, `horde-pawns-20261214T163854`, build `ed12007be60c6ab0`:**
+  **FAIL.** The host streamed no horde enemy; the guest showed none. 95
+  health-loss events on the partner stand-in (1.0 to 109.8, attacker not
+  recorded), none forwarded; guest health 169 -> 169.
+- **Finding:** every earlier `horde` run (old scan rule) streamed 5 to 8
+  `HordeSwarmerPawn_C` with a `HordeSwarmerController_C`. The new default
+  rule did not, so the default flip regressed them.
+- **Run 2, `…T165145`, build `e6433499c3ad1b1a`** (scan diagnostic added):
+  the host logged `parked pawn: HordeSwarmerPawn_C hidden controller
+  HordeSwarmerController_C`, with neither pool flag set. Every ambient
+  pool pawn logged `hidden … pooled`; the horde's own pool logged `hidden
+  no controller`.
+- **Change 1:** `ParkedPawn` no longer parks a pawn for being hidden when
+  it has a controller; pool flags and a missing controller still park.
+- **Run 3, `…T182430`, build `391e30c9232842cf`:** **FAIL.** Five horde
+  pawns, a Screamer and a wolf became stand-ins on the guest. In the
+  second after they entered the stream the host forwarded 24 health-loss
+  events with no recorded attacker (15 to 20 each, about ten per second)
+  and the guest died, twice. Three swings were forwarded by name.
+- **Derived:** horde crowd members damage the partner stand-in directly
+  and leave `LastHitBy` empty. The old guard let that damage through as
+  soon as any streamed enemy targeted the stand-in. This is the shape of
+  the 2026-11-06 two-PC failure and of the 2026-11-29 lab death.
+- **Change 2:** health lost by the partner stand-in is forwarded only
+  when the engine names a streamed enemy as the attacker, or when no
+  attacker is recorded and a streamed non-freaker targets the stand-in.
+  Freaker melee keeps arriving through the swing notify.
+- **Run 4, `…T205908`, build `4dab5f5092af978d`:** hit check **PASS**: 7
+  forwarded swings, 7 hits on the guest, all from stand-ins the guest
+  already had, health 169 -> 85 (7 x 12), 37 crowd hits withheld. One
+  check **FAIL**: at least 5 swings by streamed horde pawns were dropped as "not
+  in the enemy stream".
+- **Finding:** the swing gate required enemy info sent within 2 s, but
+  an acknowledged stand-in gets info every 5 s.
+- **Change 3:** the freshness window is the stand-in info interval plus
+  2 s.
+- **Run 5, `…T210904`, build `764cb9c81be1ce78`:** gameplay **PASS**,
+  shutdown KNOWN. Five horde pawns shown as stand-ins; 8 forwarded
+  swings, 8 hits on the guest, each from a stand-in it already had; no
+  swing dropped; health 169 -> 73 (8 x 12); 15 crowd hits withheld.
+- **Derived:** in the lab, a guest in a woken horde is now hurt only by
+  horde pawns it shows. One passing run.
+- **Not tested:** ranged damage from human enemies with the new
+  forwarding rule (no lab scenario has an armed human shoot the guest's
+  stand-in); two PCs; what the guest sees of the 120 crowd members
+  (nothing: hordes are roadmap item 4).
+- **Cleanup:** retained clones moved intact to
+  `<archive>/retained-horde-pawns-{host,guest}-<run>`; saves unchanged in
+  every run; no `fault:` line in any run.
+
+### Two-PC Steam session: guest without god mode in a woken horde (2026-12-14, two PCs, Steam)
+
+- **Hypothesis:** over Steam with default settings, the guest shows the
+  woken horde's pawns as stand-ins, every hit on the guest is a named
+  swing from one of them, and crowd hits stay withheld. A guest death, a
+  hit without a shown attacker or no horde pawn in the stream would
+  change the plan.
+- **Setup:** session `20261214j-steam`, build `764cb9c81be1ce78`, Steam
+  Deck host on its late free-roam save, desktop guest, INI `[Coop]
+  DebugTools=1` only. Host in god mode woke the horde (60 members; the
+  second generator call added none); the guest teleported in with god
+  mode off and got it back at health 49.9.
+- **Result: PASS.**
+  - Host: one `streaming 7 local AI pawns`. Guest: 7 `stand-in N is a
+    HordeSwarmerPawn_C`, 17 `stand-in materials applied`.
+  - 30 host swings, all `forwarded 12` with an enemy id (six of the seven
+    enemies); 30 `partner enemy hit you for 12.0` on the guest. None
+    dropped, none without a controller.
+  - Guest health 121.9 -> 37.9 in 12-point steps; the guest did not die.
+  - 59 health-loss events on the partner stand-in (0.4 to 39.2, attacker
+    not recorded): none forwarded.
+  - 0 `steam: send failed` and no `fault:` line on either PC.
+  - Guest screenshots (viewed): three to four horde Swarmers around the
+    two avatars, whole and textured. Host screenshots: a crowd of 15 or
+    more, most of which the guest does not see.
+- **Deviations:** the host's world was paused behind the horde tutorial
+  until held keys closed it; the first observation window therefore saw
+  nothing and was repeated. The last `god-off` on the host returned
+  `Send begin before using test tools`; the game was then quit and the
+  saves restored.
+- **Derived:** the lab result holds on two PCs: with default settings a
+  guest in a woken horde is hurt only by enemies it shows.
+- **Unknown:** what a dead stand-in looks like; the horde's crowd members
+  remain invisible to the guest (roadmap item 4).
+- **Cleanup:** menu quit; `restore` matched 57 and 85 save files, ASI and
+  INI; `status both` shows the original ASI and no game running.
