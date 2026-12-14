@@ -2920,7 +2920,11 @@ void UpdateDebugTools(double now) {
             success = research::ProbeNetwork(g_basePath + L"-net.txt", IsLive(g_pawn) ? g_pawn : nullptr, summary);
         else if (command == DebugCommand::skinCacheState)
             success = research::SkinCacheState(summary);
-        else if (command == DebugCommand::traceOn) research::TraceStart();
+        else if (command == DebugCommand::traceOn) {
+            bool suppressConnectedLoading =
+                GetPrivateProfileIntW(L"Research", L"SuppressConnectedLoading", 0, (g_basePath + L".ini").c_str()) != 0;
+            success = research::TraceStart(suppressConnectedLoading, summary);
+        }
         else success = research::TraceStop(g_basePath + L"-trace.txt", summary);
         Log("research: %s: %s", text.c_str(), summary.c_str());
         if (!success) DebugError(summary.c_str());
@@ -3768,6 +3772,7 @@ struct EnemySource {
     double lastInfo = -10;
     double onGuest = -1e9; // last time it targeted the partner or the local proxy for them
     double lastMaterials = -10;
+    int materialSends = 0;
     bool friendly = false; // a story companion (BendBuddyController): streamed for display only
     standin::Reader standIn; // [Research] PawnEnemies: movement, state and one-shots for the peer's stand-in
     bool wasAlive = true;
@@ -3803,6 +3808,8 @@ struct EnemyReplica {
     FVector at{}; // feet, in local engine coordinates
     // [Research] PawnEnemies: a pawn of the owner's class replaces the poseable mesh once the class is loaded.
     std::string pawnClass;
+    std::string look; // the owner's look asset; empty when its mesh has none
+    bool lookLogged = false;
     EnemyMotionBuffer motions;
     standin::StandIn standIn;
     double lastStandInAttempt = -10, lastStandInAck = -10;
@@ -5086,12 +5093,16 @@ void SendEnemy(EnemySource& e, const FVector& origin, uint32_t timeMs, double no
             static_cast<int>(names.size()));
     }
     if (e.subset.empty()) return;
-    if (e.friendly && now - e.lastMaterials >= 2.0) {
-        e.lastMaterials = now;
-        SendCompanionMaterials(e);
-    }
     bool standIn = PawnEnemiesActive() && !e.friendly;
     bool acknowledged = standIn && e.wasAlive && now - e.standInAck < kStandInAckTimeout;
+    // An enemy's head and parts get their materials at spawn, so its meshes alone render with the engine's
+    // default material. Enemies repeat less often than companions: each mesh is one 1.4 kB packet. A replica
+    // rebuilt on the other machine has lost its list; at 15 s one head stayed grey (two PCs, 2026-12-14).
+    if (!acknowledged && now - e.lastMaterials >= (e.friendly || e.materialSends < 3 ? 2.0 : 5.0)) {
+        e.lastMaterials = now;
+        ++e.materialSends;
+        SendCompanionMaterials(e);
+    }
     if (now - e.lastInfo >= (acknowledged ? kStandInInfoInterval : kEnemyInfoInterval)) {
         EnemyInfoPacket info;
         if (EncodeEnemyInfo(g_session, e.entity, e.paths, info, e.friendly ? kEnemyInfoFriendly : 0)) {
@@ -5213,12 +5224,11 @@ void SendCrowd(UObject* pawn, double now) {
     std::vector<CrowdMember> members;
     std::unordered_set<uint16_t> seen;
     for (int body = 0; body < static_cast<int>(kCrowdMaxMembers); ++body) {
-        Call get(library, "GetCrowdMemberHandle");
-        if (!get.set("BodyIndex", body).invoke()) {
+        uint16_t handle = kInvalidCrowdHandle;
+        if (!CrowdMemberHandle(library, body, handle)) {
             Log("research: crowd display could not read body index %d; snapshot discarded", body);
             return;
         }
-        uint16_t handle = get.get<uint16_t>("ReturnValue");
         if (handle == kInvalidCrowdHandle || !seen.insert(handle).second) continue;
         Call alive(library, "IsCrowdMemberAlive");
         if (!alive.set("Handle", handle).invoke()) {
@@ -5501,7 +5511,7 @@ void RequestAssetLoad(const std::string& path) {
     Log("assets: requested %s (%s)", path.c_str(), ok && load.get<bool>("ReturnValue") ? "loading" : "not started");
 }
 
-// Host: each streamed mesh of a companion with the asset material of every slot.
+// Owner: each streamed mesh of a companion or enemy with the asset material of every slot.
 void SendCompanionMaterials(const EnemySource& e) {
     Call parts(e.pawn, "GetComponentsByClass");
     if (!IsLive(e.pawn) || !parts.set("ComponentClass", C.skelMeshComponent).invoke()) return;
@@ -5592,7 +5602,8 @@ void ApplyReplicaMaterials(EnemyReplica& r) {
         }
     }
     if (r.materialsPending && !pending)
-        Log("enemies: companion replica materials applied (%d meshes)", static_cast<int>(r.materials.size()));
+        Log("enemies: %s replica materials applied (%d meshes)", r.friendly ? "companion" : "enemy",
+            static_cast<int>(r.materials.size()));
     r.materialsPending = pending;
 }
 
@@ -6002,6 +6013,9 @@ void SendStandIn(EnemySource& e, const FVector& origin, uint32_t timeMs, double 
     ++g_standInStats.motions;
     g_enemyStats.bytes += sizeof m;
     if (now - e.lastInfo < 0.01) { // with each EnemyInfo, about once a second
+        // The look goes first: the receiver spawns once it has the class.
+        auto look = AssetPath(Prop(Prop(e.pawn, "Mesh"), "Look"));
+        if (!look.empty() && look.size() < kEnemyPathLength) SendEnemyEvent(e.entity, kEnemyEventLook, look, false);
         auto path = AssetPath(e.pawn->cls);
         if (!path.empty()) SendEnemyEvent(e.entity, kEnemyEventClass, path, false);
     }
@@ -6049,6 +6063,13 @@ void ReceiveEnemyEvent(const char* data, int len, double now) {
         if (auto replica = ReplicaFor(event.entity); replica && replica->pawnClass != event.path) {
             replica->pawnClass = event.path;
             replica->standInLogged = false;
+        }
+        return;
+    }
+    if (event.kind == kEnemyEventLook) {
+        if (auto replica = ReplicaFor(event.entity); replica && replica->look != event.path) {
+            replica->look = event.path;
+            replica->lookLogged = false;
         }
         return;
     }
@@ -6118,6 +6139,15 @@ bool UpdateStandIn(UObject* pawn, uint32_t entity, EnemyReplica& r, const FVecto
         }
         ++g_standInStats.spawned;
         Log("enemies: stand-in %u is a %s", entity, Name(cls).c_str());
+    }
+    // A pawn spawned from its class alone has only its main mesh (a Swarmer's head); the look adds the rest.
+    if (!r.standIn.lookSet && !r.look.empty()) {
+        auto look = FindLoadedObject(r.look.c_str());
+        if (!look) RequestAssetLoad(r.look);
+        bool set = look && IsFullyLoaded(look) && standin::SetLook(r.standIn, look);
+        if (!r.lookLogged && (set || look))
+            Log("enemies: stand-in %u look %s %s", entity, r.look.c_str(), set ? "set" : "could not be set");
+        if (set || look) r.lookLogged = true;
     }
     {
         PeakTimer timer{g_standInStats.feedPeakMs};

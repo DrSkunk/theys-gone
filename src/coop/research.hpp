@@ -36,6 +36,11 @@ inline bool LoadingTraceMatches(LoadingTraceKind kind, std::string_view cls) {
     return false;
 }
 
+inline bool SuppressConnectedLoadingScreen(bool enabled, bool show, bool activeAmbientContext,
+                                           bool connectedController) {
+    return enabled && show && activeAmbientContext && connectedController;
+}
+
 struct LifetimeProperty {
     uint16_t index;
     uint16_t padding;
@@ -138,7 +143,7 @@ bool NetWalk(bool remote, bool consume, std::string& summary);
 bool NetConnect(const std::string& host, std::string& summary);
 // Runs the engine's own `disconnect` console command on a native client.
 bool NetDisconnect(std::string& summary);
-void TraceStart();
+bool TraceStart(bool suppressConnectedLoading, std::string& summary);
 bool TraceStop(const std::wstring& path, std::string& summary);
 bool Tracing();
 bool SkinCacheState(std::string& summary);

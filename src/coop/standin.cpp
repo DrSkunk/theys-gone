@@ -247,6 +247,19 @@ bool Spawn(UObject* context, UObject* pawnClass, UObject* bodyMesh, const FVecto
     return true;
 }
 
+bool SetLook(StandIn& s, UObject* look) {
+    if (!IsLive(s.mesh) || !IsLive(look) ||
+        !Call(s.mesh, "SetLook").set("NewLook", look).setBool("bNeedsToWorkWithRagdoll", false).invoke())
+        return false;
+    s.lookSet = true;
+    // A new look can replace the anim instance.
+    if (auto anim = AnimOf(s.pawn); IsLive(anim) && anim != s.anim) {
+        s.anim = anim;
+        s.slot = LayoutOf(anim->cls).slot;
+    }
+    return true;
+}
+
 void Feed(StandIn& s, const EnemyMotionPacket& m, const FVector& at, double now, bool verifyWeapons) {
     if (!IsLive(s.pawn) || !IsLive(s.move)) return;
     if (s.spawnedAt == 0) s.spawnedAt = now;

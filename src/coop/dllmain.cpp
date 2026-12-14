@@ -43,14 +43,18 @@ LONG CALLBACK LogFatalException(EXCEPTION_POINTERS* info) {
                       static_cast<unsigned long long>(info->ExceptionRecord->ExceptionInformation[1]));
         detail = text;
     }
-    char registers[320] = "";
+    char registers[480] = "";
     if (code == EXCEPTION_ACCESS_VIOLATION) {
         const auto& context = *info->ContextRecord;
         std::snprintf(registers, sizeof registers,
-                      "; regs rip=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx "
+                      "; regs rip=0x%llx rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx rsi=0x%llx rdi=0x%llx "
+                      "rbp=0x%llx rsp=0x%llx r8=0x%llx r9=0x%llx "
                       "r10=0x%llx r11=0x%llx r12=0x%llx r13=0x%llx r14=0x%llx r15=0x%llx",
                       static_cast<unsigned long long>(context.Rip), static_cast<unsigned long long>(context.Rax),
+                      static_cast<unsigned long long>(context.Rbx),
                       static_cast<unsigned long long>(context.Rcx), static_cast<unsigned long long>(context.Rdx),
+                      static_cast<unsigned long long>(context.Rsi), static_cast<unsigned long long>(context.Rdi),
+                      static_cast<unsigned long long>(context.Rbp), static_cast<unsigned long long>(context.Rsp),
                       static_cast<unsigned long long>(context.R8), static_cast<unsigned long long>(context.R9),
                       static_cast<unsigned long long>(context.R10), static_cast<unsigned long long>(context.R11),
                       static_cast<unsigned long long>(context.R12), static_cast<unsigned long long>(context.R13),

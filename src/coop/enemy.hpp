@@ -310,7 +310,7 @@ private:
 };
 
 constexpr uint32_t kEnemyEventMagic = 0x56454D44; // "DMEV"
-constexpr uint16_t kEnemyEventVersion = 1;
+constexpr uint16_t kEnemyEventVersion = 2;
 
 enum EnemyEventKind : uint8_t {
     kEnemyEventClass = 1,   // path: the pawn's Blueprint class ("/Game/....SwarmerPawn_C")
@@ -318,6 +318,7 @@ enum EnemyEventKind : uint8_t {
     kEnemyEventDied = 3,    // no path
     kEnemyEventStandIn = 4, // receiver to owner, about once a second: it shows this entity as a stand-in, so the
                             // owner stops sending its bone poses while it lives; no path
+    kEnemyEventLook = 5,    // path: the look asset on the pawn's mesh, which names its body parts and materials
 };
 constexpr uint8_t kEnemyEventAtReceiver = 1; // a one-shot aimed at the receiving player (counter prompts are theirs)
 
@@ -335,11 +336,11 @@ inline bool DecodeEnemyEvent(const char* data, int len, EnemyEventPacket& out) {
     if (len != static_cast<int>(sizeof(EnemyEventPacket))) return false;
     std::memcpy(&out, data, sizeof out);
     if (out.magic != kEnemyEventMagic || out.version != kEnemyEventVersion || !out.session || !out.entity ||
-        !out.sequence || out.kind < kEnemyEventClass || out.kind > kEnemyEventStandIn)
+        !out.sequence || out.kind < kEnemyEventClass || out.kind > kEnemyEventLook)
         return false;
     if (out.flags & ~kEnemyEventAtReceiver) return false;
     if (out.flags && out.kind != kEnemyEventOneShot) return false;
-    bool named = out.kind == kEnemyEventClass || out.kind == kEnemyEventOneShot;
+    bool named = out.kind == kEnemyEventClass || out.kind == kEnemyEventOneShot || out.kind == kEnemyEventLook;
     if (!ValidObjectPath(out.path, kEnemyPathLength, !named)) return false;
     if (!named && out.path[0]) return false;
     // Unused path bytes stay zero, so a packet has one encoding.

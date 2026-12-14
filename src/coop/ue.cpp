@@ -293,7 +293,24 @@ UObject* FindObject(const char* name, const UObject* cls) {
 }
 
 bool IsFullyLoaded(const UObject* obj) {
-    return IsLive(obj) && (obj->flags & (RF_NeedLoad | RF_NeedPostLoad)) == 0;
+    if (!IsLive(obj) || (obj->flags & (RF_NeedLoad | RF_NeedPostLoad)) != 0) return false;
+    // The engine clears RF_NeedPostLoad before PostLoad runs. A skeletal mesh whose inverse reference matrices
+    // (filled last, by exe+0x2afc420) are still empty makes the skinned-mesh render update read a null matrix
+    // array: the host fault at exe+0x2b954fe (research log, 2026-12-13). Offsets are for build 19221447.
+    constexpr size_t kRefBoneCount = 0x208, kInvRefMatrixCount = 0x2d8;
+    static const UObject* meshClass = FindClass("SkeletalMesh");
+    if (!meshClass || !IsA(obj, meshClass)) return true;
+    auto raw = reinterpret_cast<const uint8_t*>(obj);
+    if (!Readable(raw, kInvRefMatrixCount + sizeof(int32_t))) return false;
+    int32_t bones = 0, inverse = 0;
+    std::memcpy(&bones, raw + kRefBoneCount, sizeof bones);
+    std::memcpy(&inverse, raw + kInvRefMatrixCount, sizeof inverse);
+    if (inverse > 0 && inverse == bones) return true;
+    static std::unordered_set<const UObject*> reported;
+    if (reported.size() < 64 && reported.insert(obj).second)
+        coop::Log("assets: %s has load flags clear but %d inverse reference matrices for %d bones; not ready",
+                  Name(obj).c_str(), inverse, bones);
+    return false;
 }
 
 UObject* FindLoadedObject(const char* name, const UObject* cls) {
@@ -452,6 +469,31 @@ bool Call::invoke() {
 
 bool ReadableMemory(const void* p, size_t len) {
     return Readable(p, len);
+}
+
+// A valid crowd handle registers its own address in a global registry (exe+0x4f6990) and sets bit 15; each crowd
+// member removal then walks that registry and reads and rewrites every registered address (exe+0x532290).
+// GetCrowdMemberHandle registers its ReturnValue, which lives in the caller's frame. Freeing that frame without
+// running the handle's destructor (exe+0x4fd120) leaves a dangling entry: the host faulted in all three
+// horde-display runs once members started dying (research log, 2026-12-13).
+bool CrowdMemberHandle(UObject* library, int bodyIndex, uint16_t& handle) {
+    constexpr uintptr_t kReleaseRva = 0x4fd120;
+    static const uint8_t kReleasePrologue[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57,
+                                               0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xf9, 0xb8, 0x00, 0x80, 0xff,
+                                               0xff, 0x66, 0x85, 0x01};
+    static const bool available = [] {
+        auto code = reinterpret_cast<const uint8_t*>(g.imageBase + kReleaseRva);
+        bool ok = Readable(code, sizeof kReleasePrologue) && std::memcmp(code, kReleasePrologue, sizeof kReleasePrologue) == 0;
+        if (!ok) coop::Log("reflection: crowd handle release not found in this build; crowd handles are not read");
+        return ok;
+    }();
+    if (!available) return false;
+    Call get(library, "GetCrowdMemberHandle");
+    auto slot = static_cast<uint16_t*>(get.address("ReturnValue", sizeof(uint16_t)));
+    if (!slot || !get.set("BodyIndex", static_cast<int32_t>(bodyIndex)).invoke()) return false;
+    handle = *slot;
+    reinterpret_cast<void (*)(uint16_t*)>(g.imageBase + kReleaseRva)(slot);
+    return true;
 }
 
 bool BoundFunction::Bind(UObject* cls, const char* function, std::initializer_list<const char*> params) {

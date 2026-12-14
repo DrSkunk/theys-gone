@@ -149,6 +149,9 @@ template <typename T> bool GetProp(UObject* obj, const char* name, T& out) {
 }
 
 bool ReadableMemory(const void* p, size_t len);
+// BendCrowdFunctionLibrary.GetCrowdMemberHandle for one body index, with the returned handle released again.
+// False when the call or the build-specific release function is unavailable; the native is then not called.
+bool CrowdMemberHandle(UObject* library, int bodyIndex, uint16_t& handle);
 
 // Resolves a UFunction and its parameter offsets once, then reuses one parameter buffer.
 class BoundFunction {
@@ -195,6 +198,11 @@ public:
         return v;
     }
     bool has(const char* param) const { return offsetOf(param) >= 0; }
+    // The parameter's storage in the frame, for values the engine must destroy in place.
+    void* address(const char* param, size_t size) {
+        int o = checkedOffset(param, size);
+        return o >= 0 ? buf_.data() + o : nullptr;
+    }
     template <typename T> bool member(const char* param, std::initializer_list<StructField> fields, T& out) const {
         auto property = fn_ ? FindChild(fn_, param) : nullptr;
         if (!property) { reportError(param); return false; }

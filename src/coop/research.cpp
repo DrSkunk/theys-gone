@@ -1387,6 +1387,7 @@ struct PossessedPawn {
     UObject* controller;
 };
 std::vector<PossessedPawn> g_possessedPawns;
+std::vector<UObject*> g_remoteControllers;
 double g_possessedCheckAt = 0;
 UObject* g_reapingPawn = nullptr;
 double g_singletonCheckAt = 0;
@@ -1419,6 +1420,56 @@ void PinControllerSingleton() {
     if (g_tracing)
         Log("research: trace controller singleton pin enter=+%.6fs exit=+%.6fs",
             pinEnteredAt, Seconds() - g_traceStart);
+}
+
+void TrackRemoteController() {
+    auto controller = RemoteController(3);
+    UObject* connection = nullptr;
+    if (!IsLive(controller) || !ue::GetProp(controller, "NetConnection", connection) || !IsLive(connection) ||
+        std::find(g_remoteControllers.begin(), g_remoteControllers.end(), controller) != g_remoteControllers.end())
+        return;
+    g_remoteControllers.push_back(controller);
+    Log("research: native lifecycle: tracking remote controller %s", FullName(controller).c_str());
+}
+
+void ReapDisconnectedRemoteControllers() {
+    for (auto it = g_remoteControllers.begin(); it != g_remoteControllers.end();) {
+        UObject* controller = *it;
+        UObject* connection = nullptr;
+        if (IsLive(controller)) {
+            if (!ue::GetProp(controller, "NetConnection", connection)) {
+                Log("research: native lifecycle: cannot read NetConnection for tracked controller %p; retaining it",
+                    static_cast<void*>(controller));
+                ++it;
+                continue;
+            }
+            if (IsLive(connection)) {
+                ++it;
+                continue;
+            }
+        }
+
+        int generators = 0;
+        int destroyRequests = 0;
+        int reaped = 0;
+        for (int32_t i = 0, count = ue::ObjectCount(); i < count; ++i) {
+            auto obj = ue::ObjectAt(i);
+            if (!IsLive(obj) || !IsLive(obj->cls) || Name(obj->cls) != "AmbientSpawnGenerator_C") continue;
+            auto field = reinterpret_cast<UObject* const*>(reinterpret_cast<uint8_t*>(obj) + 0xcf0);
+            if (!ReadableMemory(field, sizeof *field) || *field != controller) continue;
+            ++generators;
+            auto generatorName = FullName(obj);
+            bool invoked = Call(obj, "K2_DestroyActor").invoke();
+            destroyRequests += invoked;
+            bool gone = invoked && !IsLive(obj);
+            reaped += gone;
+            Log("research: native lifecycle: departed controller generator %s destroy request %s; %s",
+                generatorName.c_str(), invoked ? "sent" : "failed", gone ? "gone" : "still live");
+        }
+        Log("research: native lifecycle: departed controller %s generators=%d destroy-requests=%d reaped=%d",
+            IsLive(controller) ? FullName(controller).c_str() : "<destroyed>", generators, destroyRequests, reaped);
+        it = g_remoteControllers.erase(it);
+    }
 }
 
 } // namespace
@@ -1511,6 +1562,8 @@ void NetPossessTick(double now) {
     if (now >= g_singletonCheckAt) {
         g_singletonCheckAt = now + 1;
         PinControllerSingleton();
+        TrackRemoteController();
+        ReapDisconnectedRemoteControllers();
     }
     if (g_possessedPawns.empty() || now < g_possessedCheckAt) return;
     g_possessedCheckAt = now + 1;
@@ -2544,8 +2597,15 @@ constexpr int kAmbientTickSlot = 0x460 / 8;
 constexpr uintptr_t kAmbientTickRva = 0x59a1c0;
 constexpr uint8_t kAmbientTickPrologue[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x10,
                                              0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55};
+constexpr uintptr_t kShowLoadingScreenRva = 0x5bec90;
+constexpr uint8_t kShowLoadingScreenPrologue[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83,
+                                                   0xec, 0x20, 0x0f, 0xb6, 0xfa, 0x48, 0x85, 0xc9};
 using AmbientTickFn = void (*)(UObject*, float);
+using ShowLoadingScreenFn = void (*)(UObject*, bool);
 AmbientTickFn g_ambientTickOriginal = nullptr;
+ShowLoadingScreenFn g_showLoadingScreenOriginal = nullptr;
+uint8_t* g_showLoadingScreenTrampoline = nullptr;
+DWORD g_showLoadingScreenOriginalProtection = 0;
 struct AmbientTickHook {
     void** vtable;
     AmbientTickFn original;
@@ -2555,6 +2615,9 @@ std::unordered_set<void**> g_ambientTraceAttemptedVtables;
 thread_local UObject* g_activeAmbientTick = nullptr;
 UObject* g_localAmbient = nullptr;
 UObject* g_loadingAmbient = nullptr;
+bool g_suppressConnectedLoading = false;
+uint64_t g_loadingScreenCalls = 0;
+uint64_t g_suppressedLoadingScreenCalls = 0;
 struct AmbientTickSample {
     uint64_t calls = 0;
     int32_t state = 0;
@@ -2566,6 +2629,117 @@ struct AmbientTickSample {
 };
 std::unordered_map<UObject*, AmbientTickSample> g_ambientSamples;
 constexpr uint64_t kAmbientTickLogLimit = 512;
+
+bool ActiveAmbientConnection(UObject* generator, UObject*& controller, UObject*& connection) {
+    auto field = IsLive(generator)
+                     ? reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(generator) + 0xcf0)
+                     : nullptr;
+    if (!field || !ReadableMemory(field, sizeof *field)) return false;
+    controller = *field;
+    return IsLive(controller) && ue::GetProp(controller, "NetConnection", connection) && IsLive(connection);
+}
+
+void WriteAbsoluteJump(uint8_t* destination, uint64_t address) {
+    uint8_t jump[14] = {0xff, 0x25, 0, 0, 0, 0};
+    std::memcpy(jump + 6, &address, sizeof address);
+    std::memcpy(destination, jump, sizeof jump);
+}
+
+void HookedShowLoadingScreen(UObject* context, bool show) {
+    if (g_activeAmbientTick) {
+        ++g_loadingScreenCalls;
+        UObject* controller = nullptr;
+        UObject* connection = nullptr;
+        bool connected = ActiveAmbientConnection(g_activeAmbientTick, controller, connection);
+        bool suppress = detail::SuppressConnectedLoadingScreen(
+            g_suppressConnectedLoading, show, context == g_activeAmbientTick, connected);
+        if (suppress) {
+            ++g_suppressedLoadingScreenCalls;
+            if (g_suppressedLoadingScreenCalls <= 8)
+                Log("research: native loading request suppressed generator=[%s] controller=[%s] connection=[%s]",
+                    FullName(g_activeAmbientTick).c_str(), FullName(controller).c_str(), FullName(connection).c_str());
+            return;
+        }
+        if (g_loadingScreenCalls <= 8)
+            Log("research: native loading request observed ambient=[%s] context-match=%d show=%d connected=%d",
+                FullName(g_activeAmbientTick).c_str(), context == g_activeAmbientTick, show, connected);
+    }
+    if (!g_showLoadingScreenOriginal) {
+        Log("research: native loading request dropped because the original function is unavailable");
+        return;
+    }
+    g_showLoadingScreenOriginal(context, show);
+}
+
+bool InstallShowLoadingScreenHook() {
+    if (g_showLoadingScreenOriginal) return true;
+    auto target = const_cast<uint8_t*>(CheckedCode(kShowLoadingScreenRva, kShowLoadingScreenPrologue,
+                                                   sizeof kShowLoadingScreenPrologue));
+    if (!target) {
+        Log("research: native loading suppression refused; ShowLoadingScreen prologue mismatch");
+        return false;
+    }
+    auto trampoline = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!trampoline) {
+        Log("research: native loading suppression refused; trampoline allocation failed");
+        return false;
+    }
+    constexpr size_t patchSize = sizeof kShowLoadingScreenPrologue;
+    std::memcpy(trampoline, target, patchSize);
+    WriteAbsoluteJump(trampoline + patchSize, reinterpret_cast<uint64_t>(target + patchSize));
+    g_showLoadingScreenTrampoline = trampoline;
+    g_showLoadingScreenOriginal = reinterpret_cast<ShowLoadingScreenFn>(trampoline);
+
+    uint8_t patch[patchSize];
+    std::memset(patch, 0x90, sizeof patch);
+    WriteAbsoluteJump(patch, reinterpret_cast<uint64_t>(&HookedShowLoadingScreen));
+    DWORD old = 0;
+    if (!VirtualProtect(target, sizeof patch, PAGE_EXECUTE_READWRITE, &old)) {
+        g_showLoadingScreenOriginal = nullptr;
+        g_showLoadingScreenTrampoline = nullptr;
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        Log("research: native loading suppression refused; code page could not be made writable");
+        return false;
+    }
+    g_showLoadingScreenOriginalProtection = old;
+    std::memcpy(target, patch, sizeof patch);
+    FlushInstructionCache(GetCurrentProcess(), target, sizeof patch);
+    DWORD ignored = 0;
+    if (!VirtualProtect(target, sizeof patch, old, &ignored))
+        Log("research: native loading hook installed but code page protection could not be restored");
+    Log("research: native loading suppression hook installed at exe+0x%llx",
+        static_cast<unsigned long long>(kShowLoadingScreenRva));
+    return true;
+}
+
+bool RemoveShowLoadingScreenHook() {
+    if (!g_showLoadingScreenOriginal) return true;
+    auto target = reinterpret_cast<uint8_t*>(g.imageBase + kShowLoadingScreenRva);
+    uint8_t expected[sizeof kShowLoadingScreenPrologue];
+    std::memset(expected, 0x90, sizeof expected);
+    WriteAbsoluteJump(expected, reinterpret_cast<uint64_t>(&HookedShowLoadingScreen));
+    if (!ReadableMemory(target, sizeof expected) || std::memcmp(target, expected, sizeof expected) != 0) {
+        Log("research: native loading hook could not be removed; target bytes changed");
+        return false;
+    }
+    DWORD temporary = 0;
+    if (!VirtualProtect(target, sizeof expected, PAGE_EXECUTE_READWRITE, &temporary)) {
+        Log("research: native loading hook could not be removed; code page is not writable");
+        return false;
+    }
+    std::memcpy(target, kShowLoadingScreenPrologue, sizeof kShowLoadingScreenPrologue);
+    FlushInstructionCache(GetCurrentProcess(), target, sizeof expected);
+    DWORD ignored = 0;
+    bool protectionRestored = VirtualProtect(target, sizeof expected, g_showLoadingScreenOriginalProtection, &ignored) != 0;
+    VirtualFree(g_showLoadingScreenTrampoline, 0, MEM_RELEASE);
+    g_showLoadingScreenTrampoline = nullptr;
+    g_showLoadingScreenOriginal = nullptr;
+    g_showLoadingScreenOriginalProtection = 0;
+    Log("research: native loading suppression hook removed%s",
+        protectionRestored ? "" : "; code page protection could not be restored");
+    return protectionRestored;
+}
 
 void TraceAmbientState(UObject* generator, AmbientTickSample& sample, const char* target, bool finalSample) {
     if (!generator) return;
@@ -2759,7 +2933,11 @@ bool RemoveAmbientTrace() {
 
 } // namespace
 
-void TraceStart() {
+bool TraceStart(bool suppressConnectedLoading, std::string& summary) {
+    if (g_tracing) {
+        summary = "a ProcessEvent trace is already running";
+        return false;
+    }
     g_trace.clear();
     g_traceFunctions.clear();
     g_loadingTraceCount = 0;
@@ -2767,10 +2945,27 @@ void TraceStart() {
     g_loadingAmbient = nullptr;
     g_ambientSamples.clear();
     g_ambientTraceAttemptedVtables.clear();
+    g_loadingScreenCalls = 0;
+    g_suppressedLoadingScreenCalls = 0;
     g_traceStart = Seconds();
+    g_suppressConnectedLoading = suppressConnectedLoading;
     g_tracing = true;
-    InstallAmbientTrace();
-    Log("research: ProcessEvent trace started (loading-event callers enabled, limit=32)");
+    bool ambientInstalled = InstallAmbientTrace();
+    if (suppressConnectedLoading && (!ambientInstalled || !InstallShowLoadingScreenHook())) {
+        g_tracing = false;
+        g_suppressConnectedLoading = false;
+        bool ambientRestored = RemoveAmbientTrace();
+        bool loadingRestored = RemoveShowLoadingScreenHook();
+        summary = "connected ambient loading suppression could not be armed";
+        if (!ambientRestored || !loadingRestored) summary += "; a research hook could not be restored";
+        return false;
+    }
+    summary = suppressConnectedLoading
+                  ? "ProcessEvent trace started with connected ambient loading suppression"
+                  : "ProcessEvent trace started";
+    Log("research: ProcessEvent trace started (loading-event callers enabled, limit=32; suppress-connected-loading=%d)",
+        suppressConnectedLoading);
+    return true;
 }
 
 bool Tracing() { return g_tracing; }
@@ -2892,7 +3087,12 @@ bool TraceStop(const std::wstring& path, std::string& summary) {
         TraceAmbientState(generator, sample, target, true);
     }
     g_tracing = false;
+    Log("research: native loading request summary calls=%llu suppressed=%llu",
+        static_cast<unsigned long long>(g_loadingScreenCalls),
+        static_cast<unsigned long long>(g_suppressedLoadingScreenCalls));
+    bool loadingRestored = RemoveShowLoadingScreenHook();
     bool ambientRestored = RemoveAmbientTrace();
+    g_suppressConnectedLoading = false;
     FILE* file = _wfopen(path.c_str(), L"w");
     if (!file) {
         summary = "could not open the trace file";
@@ -2915,6 +3115,7 @@ bool TraceStop(const std::wstring& path, std::string& summary) {
     }
     std::fclose(file);
     summary = std::to_string(rows.size()) + " unique calls traced";
+    if (!loadingRestored) summary += "; native loading hook could not be restored";
     if (!ambientRestored) summary += "; ambient Tick hook could not be restored";
     g_trace.clear();
     return ambientRestored;
@@ -5734,9 +5935,8 @@ bool HordeMembers(UObject* localPawn, const FVector& me, const std::string& acti
         float nearestSpawnHandleDistance = -1.f, nearestSpawnHandleComponentDistance = -1.f;
         std::vector<uint16_t> seenHandles;
         for (int bodyIndex = 0; IsLive(crowdFunctions) && bodyIndex < 256; ++bodyIndex) {
-            Call getHandle(crowdFunctions, "GetCrowdMemberHandle");
-            if (!getHandle.set("BodyIndex", bodyIndex).invoke()) break;
-            uint16_t member = getHandle.get<uint16_t>("ReturnValue");
+            uint16_t member = kInvalidCrowdMemberHandle;
+            if (!ue::CrowdMemberHandle(crowdFunctions, bodyIndex, member)) break;
             if (member == kInvalidCrowdMemberHandle) {
                 Log("horde-members: crowd API body %d returned invalid sentinel %u", bodyIndex, member);
                 continue;
@@ -6049,12 +6249,11 @@ bool WakeHorde(UObject* localPawn, const std::string& arg, double now, WorldTrac
                 UObject* crowdFunctions = FindDefaultObject("BendCrowdFunctionLibrary");
                 if (!IsLive(crowdFunctions)) { summary = "crowd handle library unavailable"; return false; }
                 for (int bodyIndex = 0; bodyIndex < 256; ++bodyIndex) {
-                    Call getHandle(crowdFunctions, "GetCrowdMemberHandle");
-                    if (!getHandle.set("BodyIndex", bodyIndex).invoke()) {
+                    uint16_t member = kInvalidCrowdMemberHandle;
+                    if (!ue::CrowdMemberHandle(crowdFunctions, bodyIndex, member)) {
                         summary = "could not capture existing crowd handles";
                         return false;
                     }
-                    uint16_t member = getHandle.get<uint16_t>("ReturnValue");
                     if (member != kInvalidCrowdMemberHandle &&
                         std::find(g_hordeSpawnProbeExistingHandles.begin(), g_hordeSpawnProbeExistingHandles.end(),
                                   member) == g_hordeSpawnProbeExistingHandles.end())

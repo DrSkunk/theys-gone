@@ -38,6 +38,7 @@ struct StandIn {
     int32_t state = -1;
     bool counterForMe = false; // the latest one-shot was aimed at the local player
     bool dead = false;
+    bool lookSet = false;
     double spawnedAt = 0;
     bool weaponsOff = false;
     // Weapons found through the pawn's own lists, and (when asked to verify) by a full object scan; -1 unknown.
@@ -49,6 +50,8 @@ struct StandIn {
 bool Spawn(ue::UObject* context, ue::UObject* pawnClass, ue::UObject* bodyMesh, const ue::FVector& at, float yaw,
            StandIn& out, std::string& error);
 // verifyWeapons also counts the pawn's weapons with a full object scan (about 50-70 ms), for a debug check.
+// Gives the stand-in its owner's look: the game then builds the body parts and materials on the mesh.
+bool SetLook(StandIn& s, ue::UObject* look);
 void Feed(StandIn& s, const EnemyMotionPacket& motion, const ue::FVector& at, double now, bool verifyWeapons = false);
 bool PlayOneShot(StandIn& s, ue::UObject* sequence, bool atLocalPlayer);
 void Kill(StandIn& s);
