@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Theys Gone co-op status</title>
+<meta name="claude:search" content="Status page for Theys Gone, a two-player co-op mod for Days Gone on PC. It shows how far the mod is toward campaign-complete co-op: five target levels, a table of what works in the lab and on two PCs, open crashes, and the ordered plan. A dark and light dashboard with status pills, also called a project roadmap or progress overview.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: a road with five mile markers on top, then evidence tables read left to right: area, lab, two PCs. */
+:root {
+  --bg: #f3f1ec;
+  --panel: #fbfaf7;
+  --ink: #1f2226;
+  --muted: #646a70;
+  --line: #d8d4ca;
+  --accent: #b86a12;
+  --good: #25774a;
+  --good-bg: #dcefe3;
+  --warn: #8a6100;
+  --warn-bg: #f6e8bf;
+  --bad: #a8321f;
+  --bad-bg: #f6dcd6;
+  --none: #646a70;
+  --none-bg: #e6e3dc;
+  --display: "Barlow Condensed", "Arial Narrow", sans-serif;
+  --body: "IBM Plex Sans", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #16181b; --panel: #1e2125; --ink: #e9e6df; --muted: #9aa0a6; --line: #33373c;
+    --accent: #e8a245;
+    --good: #6fcf97; --good-bg: #1c3a2a; --warn: #e8c463; --warn-bg: #3d3212;
+    --bad: #f08b78; --bad-bg: #44201a; --none: #9aa0a6; --none-bg: #2a2e33;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #16181b; --panel: #1e2125; --ink: #e9e6df; --muted: #9aa0a6; --line: #33373c;
+  --accent: #e8a245;
+  --good: #6fcf97; --good-bg: #1c3a2a; --warn: #e8c463; --warn-bg: #3d3212;
+  --bad: #f08b78; --bad-bg: #44201a; --none: #9aa0a6; --none-bg: #2a2e33;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 var(--body); }
+main { max-width: 1080px; margin: 0 auto; padding: 32px 20px 64px; display: flex; flex-direction: column; gap: 40px; }
+h1, h2, h3 { font-family: var(--display); font-weight: 600; margin: 0; text-wrap: balance; letter-spacing: .01em; }
+h1 { font-size: 44px; line-height: 1.05; }
+h2 { font-size: 28px; }
+h3 { font-size: 20px; }
+p { margin: 0; max-width: 68ch; }
+a { color: var(--accent); }
+.muted { color: var(--muted); }
+.mono { font-family: var(--mono); font-size: 13px; }
+header { display: flex; flex-direction: column; gap: 12px; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px 20px; color: var(--muted); font-size: 14px; }
+section { display: flex; flex-direction: column; gap: 16px; }
+.pill { display: inline-block; padding: 4px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; white-space: nowrap; }
+.pass { background: var(--good-bg); color: var(--good); }
+.part { background: var(--warn-bg); color: var(--warn); }
+.fail { background: var(--bad-bg); color: var(--bad); }
+.na { background: var(--none-bg); color: var(--none); }
+
+/* The road */
+.road { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--panel); }
+.stop { padding: 16px 14px 18px; border-left: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; position: relative; }
+.stop:first-child { border-left: 0; }
+.stop::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 6px; background: var(--none-bg); }
+.stop.now::before { background: linear-gradient(90deg, var(--accent) 0 55%, var(--none-bg) 55%); }
+.stop .tag { font: 600 15px var(--display); color: var(--muted); letter-spacing: .06em; }
+.stop.now .tag { color: var(--accent); }
+.stop p { font-size: 14px; color: var(--muted); }
+@media (max-width: 760px) { .road { grid-template-columns: 1fr; } .stop { border-left: 0; border-top: 1px solid var(--line); } .stop:first-child { border-top: 0; } }
+
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.tile { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 8px; }
+.tile h3::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; background: var(--none); }
+.tile.g h3::before { background: var(--good); } .tile.w h3::before { background: var(--warn); } .tile.b h3::before { background: var(--bad); }
+.tile ul { margin: 0; padding-left: 18px; font-size: 14px; }
+
+.scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+table { border-collapse: collapse; width: 100%; min-width: 720px; font-size: 14px; }
+th, td { text-align: left; padding: 9px 12px; border-top: 1px solid var(--line); vertical-align: top; }
+thead th { border-top: 0; font: 600 14px var(--display); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+td:first-child { font-weight: 500; }
+td small { display: block; color: var(--muted); font-size: 13px; }
+
+.plan { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; counter-reset: item; }
+.plan li { counter-increment: item; display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 12px; align-items: start; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+.plan li::before { content: counter(item); font: 700 24px/1 var(--display); color: var(--accent); }
+.plan p { font-size: 14px; color: var(--muted); }
+footer { color: var(--muted); font-size: 14px; border-top: 1px solid var(--line); padding-top: 16px; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Theys Gone co-op status</h1>
+  <p>A second player joins the host's Days Gone save and helps with the host's missions. This page shows how far that is from working through the whole campaign, and what is next.</p>
+  <div class="meta">
+    <span>Updated 2026-12-14</span>
+    <span>Game build 19221447, protocol v16</span>
+    <span>Source of truth: <a href="https://github.com/DrSkunk/theys-gone/blob/main/docs/COOP-ROADMAP.md">co-op roadmap</a></span>
+  </div>
+</header>
+
+<section aria-labelledby="road-h">
+  <h2 id="road-h">Road to campaign-complete co-op</h2>
+  <div class="road">
+    <div class="stop now"><span class="tag">L0 · NOW</span><h3>Session</h3><p>Join, leave, rejoin and crash recovery with no save damage.</p><span class="pill part">In progress</span></div>
+    <div class="stop"><span class="tag">L1</span><h3>Combat</h3><p>The guest sees every enemy that can hurt them, and can hurt it back.</p><span class="pill fail">Blocked by invisible enemies</span></div>
+    <div class="stop"><span class="tag">L2</span><h3>Mission</h3><p>One host story mission start to finish, with cutscenes, companions and riding.</p><span class="pill na">Not started</span></div>
+    <div class="stop"><span class="tag">L3</span><h3>Campaign</h3><p>Consecutive missions, deaths, reloads and a region change.</p><span class="pill na">Not started</span></div>
+    <div class="stop"><span class="tag">L4</span><h3>Release</h3><p>Native Windows, Internet play and gamepad; a verified playthrough.</p><span class="pill na">Not started</span></div>
+  </div>
+  <p class="muted">A level counts only when it is proven on two PCs over Steam. No story mission has been played by two people on two PCs yet.</p>
+</section>
+
+<section aria-labelledby="sum-h">
+  <h2 id="sum-h">At a glance</h2>
+  <div class="tiles">
+    <div class="tile g"><h3>Proven on two PCs</h3><ul><li>Join, leave and rejoin from the CO-OP menu</li><li>Host-save transfer, 7.4 MB in 48 s</li><li>Avatars, animation, bike</li><li>Host time and weather</li><li>Tutorial pause for both players</li><li>Guest saves left untouched</li></ul></div>
+    <div class="tile w"><h3>Lab only</h3><ul><li>Crash recovery</li><li>Story catch-up, mid-mission join</li><li>Shared sleep, regroup teleports</li><li>Guest-to-host flashlight</li></ul></div>
+    <div class="tile b"><h3>Broken</h3><ul><li>Natural swarms are invisible to the guest and still hurt them</li><li>Hordes are not shown</li><li>Passenger riding has defects</li><li>Crashes C1 and C2: guards in, not proven</li></ul></div>
+    <div class="tile"><h3>Not built</h3><ul><li>Live mission state</li><li>Loot, pickups, doors</li><li>Camp NPCs and vendors</li><li>Projectiles, bike physics</li></ul></div>
+  </div>
+</section>
+
+<section aria-labelledby="areas-h">
+  <h2 id="areas-h">Evidence by area</h2>
+  <p class="muted">Lab is two games on one Linux PC. It catches regressions; it does not prove two PCs or real network timing.</p>
+  <div class="scroll"><table>
+    <thead><tr><th>Area</th><th>Lab</th><th>Two PCs over Steam</th><th>Note</th></tr></thead>
+    <tbody>
+      <tr><td>Join from the CO-OP menu</td><td><span class="pill pass">Automated</span></td><td><span class="pill pass">Pass</span></td><td></td></tr>
+      <tr><td>Host-save transfer</td><td><span class="pill pass">Automated</span></td><td><span class="pill pass">Pass</span></td><td>0 send failures</td></tr>
+      <tr><td>Guest save safety</td><td><span class="pill pass">Automated</span></td><td><span class="pill pass">Pass</span></td><td>Native Windows unverified</td></tr>
+      <tr><td>Avatars, animation, items</td><td><span class="pill pass">Automated</span></td><td><span class="pill pass">Pass</span></td><td>Flashlight proven host to guest only</td></tr>
+      <tr><td>Time, weather, shared sleep</td><td><span class="pill pass">Automated</span></td><td><span class="pill part">Partial</span></td><td>Sleep untested on two PCs</td></tr>
+      <tr><td>Leave, rejoin, crash recovery</td><td><span class="pill pass">Automated</span></td><td><span class="pill part">Leave and rejoin pass</span></td><td>Crash recovery untested on two PCs</td></tr>
+      <tr><td>Story catch-up, mid-mission join</td><td><span class="pill part">Intermittent fault</span></td><td><span class="pill na">One debug run</span></td><td>Crash C2</td></tr>
+      <tr><td>Debug-spawned enemies</td><td><span class="pill pass">Automated</span></td><td><span class="pill pass">Pass</span></td><td>Guest hits reach the host; enemy death on the guest unconfirmed</td></tr>
+      <tr><td>Natural swarms</td><td><span class="pill part">Partial</span></td><td><span class="pill fail">Fail</span></td><td>Invisible in normal play. With the research key on, 13 pool-spawned enemies showed whole and moving on the guest (two PCs, 2026-12-14)</td></tr>
+      <tr><td>Natural hordes</td><td><span class="pill part">Prototype</span></td><td><span class="pill na">Untested</span></td><td>120 members shown within 8 cm; no animation or combat yet</td></tr>
+      <tr><td>Ranged enemies, real guest shots</td><td><span class="pill na">Untested</span></td><td><span class="pill na">Untested</span></td><td></td></tr>
+      <tr><td>Regroup, reload, teleports</td><td><span class="pill pass">Automated</span></td><td><span class="pill part">Teleport only</span></td><td></td></tr>
+      <tr><td>Menu pause, modal tutorials</td><td><span class="pill pass">Automated</span></td><td><span class="pill pass">Pass</span></td><td>Opened by debug command, not a mission trigger</td></tr>
+      <tr><td>Passenger riding</td><td><span class="pill fail">Fail</span></td><td><span class="pill part">Defects</span></td><td>Native seat entry unverified</td></tr>
+      <tr><td>Live mission state, loot, doors</td><td><span class="pill na">Not built</span></td><td><span class="pill na">Not built</span></td><td></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section aria-labelledby="crash-h">
+  <h2 id="crash-h">Open crashes</h2>
+  <div class="scroll"><table>
+    <thead><tr><th>#</th><th>Fault</th><th>Seen</th><th>State</th></tr></thead>
+    <tbody>
+      <tr><td>C1</td><td>Host access violation <span class="mono">exe+0x2b954fe</span><small>A mesh used before its load finished; a stricter readiness check is in, unproven</small></td><td>2 lab runs on 2026-12-01</td><td><span class="pill part">Mechanism found</span></td></tr>
+      <tr><td>C2</td><td>Guest fault in the GPU skin cache<small>After a partial companion replica</small></td><td>Once</td><td><span class="pill part">Guard in, unproven</span></td></tr>
+      <tr><td>C3</td><td>Host fault when horde members die<small>The mod left stale crowd handles registered with the game</small></td><td>3 of 3 runs before the fix, 0 of 1 after</td><td><span class="pill pass">Fixed</span></td></tr>
+      <tr><td>C4</td><td>Lab host stays black at startup</td><td>5 times</td><td><span class="pill na">Lab only</span></td></tr>
+      <tr><td>C5</td><td>Lab games crash on menu quit, also without the mod</td><td>Every lab run</td><td><span class="pill na">Lab only</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section aria-labelledby="plan-h">
+  <h2 id="plan-h">Plan, in order</h2>
+  <ol class="plan">
+    <li><div><h3>Finish the two-PC baseline</h3><p>Three sessions. Left: injected guest keys fail while joined (they work on its own save), story catch-up, sleep, crash recovery.</p></div><span class="pill part">Mostly done</span></li>
+    <li><div><h3>Make natural enemies visible to the guest</h3><p>Pawn stand-ins now render whole and move on two PCs for pool-spawned enemies. Next: a real swarm, damage attributed to a shown enemy, then make stand-ins the default.</p></div><span class="pill part">In progress</span></li>
+    <li><div><h3>Close crashes C1 and C2</h3><p>C3 is found and fixed. C1 traced offline to a mesh used before its load finished; the guard needs live runs to prove it.</p></div><span class="pill part">Guard in, unproven</span></li>
+    <li><div><h3>Show hordes</h3><p>Host streams crowd members; the guest shows display replicas. Unblocked; animation, hits and lifecycle still to build.</p></div><span class="pill na">Queued</span></li>
+    <li><div><h3>Combat that counts</h3><p>Real guest shots and melee, ranged enemies, god mode off on both sides.</p></div><span class="pill na">Queued</span></li>
+    <li><div><h3>One whole mission</h3><p>One mission per category, with tutorials, riding and live mission state.</p></div><span class="pill na">Queued</span></li>
+    <li><div><h3>Campaign and release</h3><p>Multi-hour two-PC session, then native Windows, Internet play and gamepad.</p></div><span class="pill na">Queued</span></li>
+    <li><div><h3>Native replication spike</h3><p>Research only. Three more runs; the guest must leave to its title menu safely.</p></div><span class="pill na">Budgeted</span></li>
+  </ol>
+</section>
+
+<footer>
+  <p>Architecture: mod-owned sync. Each game runs its own world on the host's save, and the mod streams avatars, enemies, time and story state. Every claim here links back to dated evidence in the <a href="https://github.com/DrSkunk/theys-gone/blob/main/docs/REPLICATION-RESEARCH.md">research log</a>.</p>
+</footer>
+</main>
+</body>
+</html>
