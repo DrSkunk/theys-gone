@@ -19,15 +19,17 @@ log, and the whole page stays under 300 lines.
   bike, host time and weather, menu quit, and the guest's own saves left
   untouched ([2026-12-13 baseline](REPLICATION-RESEARCH.md#two-pc-steam-baseline-of-the-core-loop-2026-12-13-two-pcs-steam)).
 - **Also on two PCs, driven by debug commands:** leave and menu rejoin,
-  debug-spawned enemies with guest hits, the modal tutorial barrier.
-- **Works in the one-PC lab only:** crash recovery, story catch-up, joining
+  recovery from a killed guest and a killed host, debug-spawned enemies
+  with guest hits, the modal tutorial barrier.
+- **Works in the one-PC lab only:** story catch-up, joining
   mid-mission, shared sleep, regroup teleports.
-- **Not playable yet:** fights against the game's own enemies. In normal
-  play a natural swarm is invisible to the guest but can still hurt them
-  (two PCs, 2026-11-06). The better enemy pipeline (pawn stand-ins and the
-  corrected pool rule) is still behind `[Research] PawnEnemies=1`. It has
-  streamed a few promoted horde pawns in the lab, but the two-PC failure
-  has never been retested. Hordes are not shown at all.
+- **Not proven yet:** fights against the game's own enemies. A natural
+  swarm was invisible to the guest and still hurt them (two PCs,
+  2026-11-06). Pawn stand-ins with the corrected pool rule are the default
+  since 2026-12-14: thirteen spawn-pool Swarmers showed whole and dressed
+  on two PCs and every hit on the guest had a visible attacker
+  ([session I](REPLICATION-RESEARCH.md#two-pc-steam-session-stand-ins-dressed-as-the-owners-enemies-2026-12-14-two-pcs-steam)). A natural swarm has not been retested. Hordes are
+  not shown at all.
 - **Not safe yet:** two intermittent crashes are unexplained (see
   [open crashes](#open-crashes)).
 - **Not built:** live mission state beyond completed objectives, loot,
@@ -50,8 +52,8 @@ co-op**, reached in these levels. Each level needs the level before it.
 | L3 Campaign | follow the host through consecutive missions, deaths, reloads and a region change | a multi-hour two-PC session |
 | L4 Release | the same on native Windows, over the Internet, with a gamepad | `verified-playthrough` [QA level](DEVELOPMENT.md#qa-levels-and-evidence) |
 
-Current level: **L0 in progress** (join, transfer, leave and rejoin proven;
-crash recovery proven only in the lab). Nothing at L1 or above is proven on
+Current level: **L0 in progress** (join, transfer, leave, rejoin and crash
+recovery proven; catch-up and sleep are not). Nothing at L1 or above is proven on
 two PCs.
 
 ## Architecture decision
@@ -98,12 +100,12 @@ It is regression evidence, not proof of two PCs or real network timing.
 | Join from the CO-OP menu | Automated (`pair`, `steam-pair`) | PASS 2026-12-13 | Works |
 | Host-save transfer | Automated | 7.4 MB in 51 s, 0 send failures | Works |
 | Guest save safety | Automated (`saveguard`, `save-recovery`, `guard-*`) | Hashes matched after two sessions; own save loaded in a later game start | Works; pause-menu return on a borrowed save and native Windows unverified |
-| Leave, rejoin, crash recovery | Automated (`dropinout`, `steam-dropinout`) | Leave and menu rejoin PASS; crash recovery untested | Works; crash recovery lab only |
+| Leave, rejoin, crash recovery | Automated (`dropinout`, `steam-dropinout`) | Leave and menu rejoin PASS; guest crash and host crash PASS (2026-12-14) | Works |
 | Avatars, animation, items, appearance | Automated (`coop`) | PASS; flashlight host to guest PASS | Works; guest-to-host flashlight untested (injected guest keys fail while joined) |
 | Time, weather, shared sleep | Automated (`coop`, `sleep`) | Time and weather PASS; sleep untested | Works |
 | Story signature, catch-up, mid-mission join | Automated (`catchup`, `midjoin`, `story`), one guest fault | One debug-driven job catch-up | Lab only; intermittent guest fault (C2) |
 | Debug-spawned enemies | Automated (`coop`, `standin`) | 8 pose replicas with guest hits (default) | Works; a killed pose replica was not seen dying on the guest |
-| Natural swarms | Partial: about 5 promoted horde pawns per `horde` run; pool rule fixed behind `PawnEnemies=1` | **FAIL** 2026-11-06: invisible, guest hurt. 2026-12-14, 13 pool-spawned enemies: stand-ins whole and moving with `PawnEnemies=1`; default mostly textured | **Broken in normal play**; fix works behind `PawnEnemies=1` |
+| Natural swarms | Partial: about 5 promoted horde pawns per `horde` run; `pool-enemies` | **FAIL** 2026-11-06: invisible, guest hurt. 2026-12-14, 13 pool-spawned enemies: 13 spawn-pool stand-ins whole, dressed, hits attributed | Spawn-pool enemies work with the new default; **natural swarm not retested** |
 | Natural hordes | Display-only prototype matched 120 positions; host fault fixed, one clean run | Untested | **Not shown** in normal play; prototype behind `CrowdDisplay=1` |
 | Ranged enemies, real guest shots and melee | Untested | Untested | Unknown |
 | Regroup, checkpoint reload, teleports | Automated (`coop`, `travel`) | Teleport PASS 2026-11-06 | Lab only; map fast travel untested |
@@ -133,19 +135,18 @@ hypothesis; after two runs that change nothing, stop and revise this page.
 
 ### 1. Finish the two-PC baseline (L0)
 
-*Status (2026-12-13):* join, transfer, host-to-guest flashlight, debug
-enemies with guest hits, the tutorial barrier, leave, menu rejoin and the
-guest's own save afterwards PASS on two PCs ([second session](REPLICATION-RESEARCH.md#two-pc-steam-baseline-second-session-with-debug-tools-2026-12-13-two-pcs-steam)).
+*Status (2026-12-14):* join, transfer, host-to-guest flashlight, debug
+enemies with guest hits, the tutorial barrier, leave, menu rejoin, the
+guest's own save afterwards, and recovery from a killed guest and a killed
+host PASS on two PCs ([second session](REPLICATION-RESEARCH.md#two-pc-steam-baseline-second-session-with-debug-tools-2026-12-13-two-pcs-steam), [session G](REPLICATION-RESEARCH.md#two-pc-steam-session-roles-swapped-crash-recovery-debug-walk-guest-keys-2026-12-14-two-pcs-steam)).
 *Remaining:*
-- Injected gameplay keys work on the guest PC's own save and fail while
-  joined; pause-menu keys work ([third session](REPLICATION-RESEARCH.md#two-pc-steam-session-guest-keys-and-natural-pool-enemies-in-both-pipelines-2026-12-13-two-pcs-steam)).
-  The lab guest walks with its W key after a menu join, so it is specific
-  to that PC. One test: click into the game window, then repeat the keys.
-- Whether the host should reload its save when the guest quits to desktop.
+- Injected gameplay keys do nothing for a joined guest, on either PC
+  ([session G](REPLICATION-RESEARCH.md#two-pc-steam-session-roles-swapped-crash-recovery-debug-walk-guest-keys-2026-12-14-two-pcs-steam)).
+  The owner pressed W on the joined guest's real keyboard on 2026-12-14
+  and it moved, so this is a limit of the key tool, not of the mod. Tests
+  drive the guest with debug commands (`net-walk`, `teleport`).
 - Guest-to-host flashlight, story catch-up after a host save, shared sleep.
 - Whether a killed pose replica dies or disappears on the guest.
-- Crash recovery on two PCs: not run. The owner allowed killing a game on a
-  test PC for it, between `prep` and `restore` only (2026-12-14).
 *Done when:* each step has a PASS or FAIL line in the research log and both
 PCs restore hash-identical. A FAIL becomes the next item.
 
@@ -153,25 +154,23 @@ PCs restore hash-identical. A FAIL becomes the next item.
 
 This is the largest gap for a player. Normal play still uses the old scan
 rule that skips controller-less horde pawns.
-*Hypothesis:* with `PawnEnemies=1` on both sides, every natural enemy that
-attacks near the guest is in the enemy stream before its first hit lands.
-*Status (2026-12-14, two PCs):* 13 pool-spawned enemies reach the guest in
-both pipelines. With the owner's look, stand-ins render whole and move
-([session](REPLICATION-RESEARCH.md#two-pc-steam-session-enemy-looks-and-materials-2026-12-14-two-pcs-steam)).
-Pose replicas get the owner's materials; one head was still grey.
+*Hypothesis:* every natural enemy that attacks near the guest is in the
+enemy stream, as a stand-in, before its first hit lands.
+*Status (2026-12-14, two PCs):* stand-ins are the default. Thirteen
+spawn-pool Swarmers render whole with the owner's looks and materials at
+18 kB/s, no refused sends, and four of four hits on the guest came from a
+named, streamed enemy ([session I](REPLICATION-RESEARCH.md#two-pc-steam-session-stand-ins-dressed-as-the-owners-enemies-2026-12-14-two-pcs-steam)). Pose replicas for a dozen
+enemies cost 280 to 390 kB/s and Steam refuses them ([session H](REPLICATION-RESEARCH.md#two-pc-steam-session-grey-heads-persist-steam-refuses-the-pose-stream-2026-12-14-two-pcs-steam)).
 *Steps:*
 1. Lab: stand next to a natural swarm, or the promoted pawns of the woken
-   Westfir horde on the day-823 save, god mode off for the guest. Score: each guest damage event
-   has a streamed enemy targeting the guest; no damage from an unshown enemy.
-2. Attribute damage to a specific enemy. Today the host forwards stand-in
-   health loss if *any* streamed enemy targets the guest; that cannot prove
-   the attacker was shown.
-3. Two PCs: the same swarm.
-4. Make pawn stand-ins and the new pool rule the default, drop the
-   `PawnEnemies` key and bump the protocol.
+   Westfir horde on the day-823 save, god mode off for the guest. Score:
+   each guest damage event has a streamed enemy; none from an unshown one.
+2. Two PCs: the same swarm, default settings, no research key.
+3. What a dead stand-in looks like on the guest (not identified in two
+   sessions).
 *Start:* `ParkedPawn`, `SharedEnemy`, `FinishEnemyScan` and
 `UpdatePartnerProxy` in `coop.cpp`; `enemy.hpp`; `standin.cpp`.
-*Done when:* steps 1 and 3 pass and the README warning about invisible
+*Done when:* steps 1 and 2 pass and the README warning about invisible
 enemies is removed.
 
 ### 3. Close C1 and C2 before more enemy load

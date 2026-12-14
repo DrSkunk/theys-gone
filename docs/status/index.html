@@ -122,9 +122,9 @@ footer { color: var(--muted); font-size: 14px; border-top: 1px solid var(--line)
 <section aria-labelledby="sum-h">
   <h2 id="sum-h">At a glance</h2>
   <div class="tiles">
-    <div class="tile g"><h3>Proven on two PCs</h3><ul><li>Join, leave and rejoin from the CO-OP menu</li><li>Host-save transfer, 7.4 MB in 48 s</li><li>Avatars, animation, bike</li><li>Host time and weather</li><li>Tutorial pause for both players</li><li>Guest saves left untouched</li></ul></div>
-    <div class="tile w"><h3>Lab only</h3><ul><li>Crash recovery</li><li>Story catch-up, mid-mission join</li><li>Shared sleep, regroup teleports</li><li>Guest-to-host flashlight</li></ul></div>
-    <div class="tile b"><h3>Broken</h3><ul><li>Natural swarms are invisible to the guest and still hurt them</li><li>Hordes are not shown</li><li>Passenger riding has defects</li><li>Crashes C1 and C2: guards in, not proven</li></ul></div>
+    <div class="tile g"><h3>Proven on two PCs</h3><ul><li>Join, leave and rejoin from the CO-OP menu</li><li>Host-save transfer, 7.4 MB in 48 s</li><li>Avatars, animation, bike</li><li>Host time and weather</li><li>Tutorial pause for both players</li><li>Recovery when either game is killed</li><li>Test-spawned Swarmers shown whole and dressed</li><li>Guest saves left untouched</li></ul></div>
+    <div class="tile w"><h3>Lab only</h3><ul><li>Story catch-up, mid-mission join</li><li>Shared sleep, regroup teleports</li><li>Guest-to-host flashlight</li></ul></div>
+    <div class="tile b"><h3>Broken</h3><ul><li>Natural swarms: invisible in the last real test; new enemy display not yet retested on one</li><li>Hordes are not shown</li><li>Passenger riding has defects</li><li>Crashes C1 and C2: guards in, not proven</li></ul></div>
     <div class="tile"><h3>Not built</h3><ul><li>Live mission state</li><li>Loot, pickups, doors</li><li>Camp NPCs and vendors</li><li>Projectiles, bike physics</li></ul></div>
   </div>
 </section>
@@ -140,10 +140,10 @@ footer { color: var(--muted); font-size: 14px; border-top: 1px solid var(--line)
       <tr><td>Guest save safety</td><td><span class="pill pass">Automated</span></td><td><span class="pill pass">Pass</span></td><td>Native Windows unverified</td></tr>
       <tr><td>Avatars, animation, items</td><td><span class="pill pass">Automated</span></td><td><span class="pill pass">Pass</span></td><td>Flashlight proven host to guest only</td></tr>
       <tr><td>Time, weather, shared sleep</td><td><span class="pill pass">Automated</span></td><td><span class="pill part">Partial</span></td><td>Sleep untested on two PCs</td></tr>
-      <tr><td>Leave, rejoin, crash recovery</td><td><span class="pill pass">Automated</span></td><td><span class="pill part">Leave and rejoin pass</span></td><td>Crash recovery untested on two PCs</td></tr>
+      <tr><td>Leave, rejoin, crash recovery</td><td><span class="pill pass">Automated</span></td><td><span class="pill pass">Pass</span></td><td>Killed guest: host plays on, guest rejoins. Killed host: guest returns to the title by itself (2026-12-14)</td></tr>
       <tr><td>Story catch-up, mid-mission join</td><td><span class="pill part">Intermittent fault</span></td><td><span class="pill na">One debug run</span></td><td>Crash C2</td></tr>
       <tr><td>Debug-spawned enemies</td><td><span class="pill pass">Automated</span></td><td><span class="pill pass">Pass</span></td><td>Guest hits reach the host; enemy death on the guest unconfirmed</td></tr>
-      <tr><td>Natural swarms</td><td><span class="pill part">Partial</span></td><td><span class="pill fail">Fail</span></td><td>Invisible in normal play. With the research key on, 13 pool-spawned enemies showed whole and moving on the guest (two PCs, 2026-12-14)</td></tr>
+      <tr><td>Natural swarms</td><td><span class="pill part">Partial</span></td><td><span class="pill part">Partial</span></td><td>A real swarm was invisible on 2026-11-06 and is not retested. Enemies are now pawn stand-ins by default: 13 test-spawned Swarmers showed whole, dressed like the host's, and every hit on the guest had a visible attacker (two PCs, 2026-12-14)</td></tr>
       <tr><td>Natural hordes</td><td><span class="pill part">Prototype</span></td><td><span class="pill na">Untested</span></td><td>120 members shown within 8 cm; no animation or combat yet</td></tr>
       <tr><td>Ranged enemies, real guest shots</td><td><span class="pill na">Untested</span></td><td><span class="pill na">Untested</span></td><td></td></tr>
       <tr><td>Regroup, reload, teleports</td><td><span class="pill pass">Automated</span></td><td><span class="pill part">Teleport only</span></td><td></td></tr>
@@ -171,8 +171,8 @@ footer { color: var(--muted); font-size: 14px; border-top: 1px solid var(--line)
 <section aria-labelledby="plan-h">
   <h2 id="plan-h">Plan, in order</h2>
   <ol class="plan">
-    <li><div><h3>Finish the two-PC baseline</h3><p>Three sessions. Left: injected guest keys fail while joined (they work on its own save), story catch-up, sleep, crash recovery.</p></div><span class="pill part">Mostly done</span></li>
-    <li><div><h3>Make natural enemies visible to the guest</h3><p>Pawn stand-ins now render whole and move on two PCs for pool-spawned enemies. Next: a real swarm, damage attributed to a shown enemy, then make stand-ins the default.</p></div><span class="pill part">In progress</span></li>
+    <li><div><h3>Finish the two-PC baseline</h3><p>Eight sessions. Crash recovery passed both ways. Left: story catch-up, sleep, guest-to-host flashlight. Test tools cannot press gameplay keys for a joined guest; a real keyboard works.</p></div><span class="pill part">Mostly done</span></li>
+    <li><div><h3>Make natural enemies visible to the guest</h3><p>Pawn stand-ins are now the default: the old display sent 280 to 390 kB/s for a dozen enemies and Steam dropped it; stand-ins need 18 kB/s. Next: a real swarm in the lab and on two PCs, and what a dead enemy looks like for the guest.</p></div><span class="pill part">In progress</span></li>
     <li><div><h3>Close crashes C1 and C2</h3><p>C3 is found and fixed. C1 traced offline to a mesh used before its load finished; the guard needs live runs to prove it.</p></div><span class="pill part">Guard in, unproven</span></li>
     <li><div><h3>Show hordes</h3><p>Host streams crowd members; the guest shows display replicas. Unblocked; animation, hits and lifecycle still to build.</p></div><span class="pill na">Queued</span></li>
     <li><div><h3>Combat that counts</h3><p>Real guest shots and melee, ranged enemies, god mode off on both sides.</p></div><span class="pill na">Queued</span></li>

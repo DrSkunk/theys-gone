@@ -312,7 +312,8 @@ The same socket carries more types, each identified by its own magic:
 | `DMEN` | Enemy or companion appearance (v2): up to four mesh asset paths, friendly flag | every 1 s per enemy |
 | `DRCW` | Research-only crowd display (v1): bounded, numbered snapshots of up to 256 handles, compressed transforms, mesh and animation paths; incomplete snapshots are discarded | 2 Hz when both peers opt in |
 | `DMVH` | Other vehicle near the host (companion bike, mission truck): blueprint class, position, rotation | 15 Hz per vehicle |
-| `DMMT` | Companion materials: one mesh's slot material assets and up to two runtime scalar overrides per slot | every 2 s per companion mesh |
+| `DMMT` | Companion and enemy materials: one mesh's slot material assets (compact paths) and up to two short-named scalar overrides per slot | every 2 s per companion mesh; per enemy mesh three times at 2 s, then every 5 s |
+| `DMSC` | The full runtime scalar set of one or more slots of a mesh, for sets `DMMT` cannot carry (Swarmer skin and clothing colours) | with `DMMT`, one per distinct set |
 | `DGSV` | Save transfer: request, offer, chunk pull, 1 KB chunk | only while a guest downloads the host's save |
 | `DMST` | Story signature: host's live and last-saved job and mission progress | every 1 s from the host |
 | `DMOB` | Completed objective: job, objective and sequence | every 3 s when the host's objective sync is on (default) |
@@ -622,7 +623,9 @@ stand-ins, gear and vehicle classes all wait for that. The host also
 sends each companion mesh's slot materials (`DMMT`): the asset behind every
 runtime instance, plus its scalar overrides. The joining player loads those
 assets the same way and sets them, on a dynamic instance where overrides
-apply, so companions keep their clothes and textures.
+apply, so companions keep their clothes and textures. Enemy replicas get
+the same lists. A Swarmer's skin and clothing colours are runtime scalars
+with long names, sent whole as `DMSC`.
 
 Vehicles other than the host's own bike (up to six within 150 m, such as
 Boozer's bike) travel as their blueprint class and transform (`DMVH`). The

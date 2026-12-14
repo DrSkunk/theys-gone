@@ -20,11 +20,14 @@ reading it.
   the host decides. Native engine replication is a budgeted research spike
   (roadmap item 8), not something to build features on.
 - **Proven on two PCs over Steam:** menu join, host-save transfer, avatars,
-  time and weather, guest save safety. Everything else is one-PC lab
-  evidence or untested.
-- **Biggest gap:** the game's own enemies. Natural swarms are invisible to
-  the guest in normal play, and hordes are not shown. The fix for swarms
-  sits behind `[Research] PawnEnemies=1`.
+  time and weather, guest save safety, leave and rejoin, recovery from a
+  killed guest or host, and spawn-pool enemies shown as dressed pawn
+  stand-ins. Everything else is one-PC lab evidence or untested.
+- **Biggest gap:** the game's own enemies. Pawn stand-ins are the default
+  since 2026-12-14, but a natural swarm has not been retested on two PCs
+  with them, and hordes are not shown.
+- **Test-tool limit:** injected keys do not move a joined guest; a real
+  keyboard does. Drive the guest with `net-walk` and `teleport`.
 - **Open crashes:** C1 and C2 in the roadmap are intermittent. Each has a
   suspected mechanism and a guard that is not proven. Do not call one fixed
   because a rerun passed.

@@ -40,9 +40,11 @@ the host progress. Host and join sessions through Steam or your local network.
 
 Live mission state, inventory, pickups, doors and camp NPCs are not shared.
 > [!WARNING]
-> In the last two-PC test with natural enemies, a swarm did not appear
-> for the joining player at all, while their attacks still hurt them. Until
-> this is fixed, expect invisible enemies in fights.
+> In the last two-PC test with a natural swarm, it did not appear for the
+> joining player at all, while its attacks still hurt them. Enemies are now
+> shown a different way, which fixed this for test-spawned Swarmers; a
+> natural swarm has not been retested yet, so invisible enemies are still
+> possible.
 
 Up to 16 nearby hostile and friendly companion pawns share the stream limit.
 Natural hordes are not shown to the joining player at all: their members are

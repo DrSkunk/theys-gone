@@ -399,12 +399,14 @@ The experimental `net-*` path reads these `[Research]` options from
 | `WalkTarget=remote` | host | `net-walk` drives the remote guest's pawn |
 | `WalkConsume=1` | any | `net-walk` consumes the movement input itself after each step |
 
-`[Research] PawnEnemies=1` (both sides, read at startup, needs protocol v16 on
-both) is not part of the `net-*` path. It shows the owner's enemies as pawn
-stand-ins: a pawn of the enemy's own class without AI or collision, fed the
-movement, AI move request and anim state (`DMMO`, 15 Hz) and the one-shot,
-class and death events (`DMEV`). The owner still sends bone poses as well, for
-a receiver that cannot load the class. The `perf: stand-ins` log line counts
+Enemies are shown as pawn stand-ins by default since 2026-12-14: a pawn of
+the enemy's own class without AI or collision, fed the movement, AI move
+request and anim state (`DMMO`, 15 Hz) and the one-shot, class, look and
+death events (`DMEV`), and dressed with the owner's materials (`DMMT`,
+`DMSC`). The owner sends bone poses only until the receiver acknowledges its
+stand-in. `[Research] PawnEnemies=0` on either side (read at startup) falls
+back to pose replicas for comparison runs; over Steam a dozen pose replicas
+exceed what Steam accepts. The `perf: stand-ins` log line counts
 motions, events, one-shots played and stand-ins spawned.
 
 `[Research] CrowdDisplay=1` requires `DebugTools=1` on both games. It is a

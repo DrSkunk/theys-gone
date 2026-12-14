@@ -33,7 +33,7 @@ Sections are not in chronological order. Index by date:
 | 2026-12-04 | Crash baseline and native Steam join; Guarded native combat attempts; Native presentation stage control; Native host input and focus control; Native loading join trace; Ordered native loading caller trace; Ambient generator loading attribution; Ambient loading completion trace; Native loading pause control; Native loading singleton association |
 | 2026-12-07 | Native loading trace blocked by Steam identity; Native loading generator Tick comparison; Companion skin-cache setting and per-LOD path; Native loading per-call dispatch trace |
 | 2026-12-13 | Lab state and two-PC baseline setup; Two-PC Steam baseline of the core loop; Native connected-loading suppression; Native teardown fault analysis; Native disconnect cleanup; Evidence review and roadmap rewrite; Two-PC Steam baseline, second session with debug tools; Horde-display host fault: cause found and fixed; Host fault at exe+0x2b954fe: offline analysis and readiness guard; Two-PC Steam session: guest keys and natural-pool enemies in both pipelines |
-| 2026-12-14 | Mesh readiness guard: regression run; Enemy looks and materials: lab runs with pool-spawned Swarmers; Two-PC Steam session: enemy looks and materials |
+| 2026-12-14 | Mesh readiness guard: regression run; Enemy looks and materials: lab runs with pool-spawned Swarmers; Two-PC Steam session: enemy looks and materials; Two-PC Steam session: guest keys after a click, grey heads, crash tests; Grey enemy heads: cause found in the lab; Two-PC Steam session, roles swapped: crash recovery, debug walk, guest keys; Two-PC Steam session: grey heads persist; Steam refuses the pose stream; Stand-ins with the owner's materials: lab regression; Two-PC Steam session: stand-ins dressed as the owner's enemies; Stand-ins as the default: `coop` regression |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -9222,3 +9222,277 @@ separate-PC behavior.
   variation applied on top, or the `Look` property is not the one in use;
   guest hits were not counted in this session.
 - **Cleanup:** both PCs restored and verified by `status both`.
+
+### Two-PC Steam session: guest keys after a click, grey heads, crash tests (2026-12-14, two PCs, Steam)
+
+- **Build:** ASI SHA-256 prefix `a6a6f861c1f6dd02` (material repeat 5 s),
+  protocol v16. `twopc prep` label `20261214f-steam`, `DebugTools=1`, one
+  launch, default enemy pipeline.
+- **Hypotheses:** H1 a mouse click in the guest's window makes injected
+  gameplay keys work while joined. H2 with the 5 s material repeat no grey
+  head remains 30 s after the spawn. H3 after the guest is killed the host
+  plays on and the guest can rejoin. H4 after the host is killed the guest
+  leaves the session without a stuck screen.
+- **Result:**
+  - H1: **FAIL**. The guest's position was identical in three snapshots:
+    before, after `w:1500`, and after `click sleep:500 w:1500`. The click
+    did nothing visible. Pointer focus is not the cause.
+  - H2: **FAIL**. Grey heads in every guest screenshot (about 15, 35 and
+    50 s after the spawn, two to three each; one more at about 90 s). 53
+    `enemy replica materials applied` lines, of which 7 say 1 mesh, 4 say
+    2, 7 say 3 and 35 say 4. So the repeat interval is not the cause.
+  - Enemy death on the guest: **not observed**. About 15 `hit-enemy`
+    commands lowered health on the host (`66.2 -> 47.5`); none died.
+  - H3, H4: **NOT RUN**. The new `twopc kill` printed "killed" while the
+    game kept running on both PCs: it and the `running` check matched only
+    the Linux-path launch wrappers, not the game's own process. After it,
+    `status` said "not running" for a live game. Both games were then quit
+    through the menu before the restore.
+  - Menu quit and `twopc restore`: **PASS** (57 and 85 save files, ASI and
+    INI match the backup). No `fault:` line in either log.
+- **Observed, other:** after the wrappers on the guest were killed the host
+  logged 3109 `steam: send failed (result 25)` lines, lost its local pawn
+  and got a new one 7 s later (a save reload), with no peer-lost line. One
+  guest screenshot shows a plaid shirt mesh stretched across most of the
+  screen next to the replicas. With `debug end` god mode went off and the
+  guest's health fell from 86 to 14 under 12 Swarmers.
+- **Correction to the previous entry:** in that session 10 stand-ins got
+  `swarmer_adam_buttonedshirt` (the 10 debug-spawned ones) and three others
+  got three different looks; "every stand-in" was wrong.
+- **Derived:** "materials applied" is logged when nothing is still loading,
+  even if a mesh has no list from the owner or a slot has no asset path, so
+  it does not show that a head was textured.
+- **Unknown:** why some heads stay grey; why joined keys fail on this
+  guest PC; what the game's own process command line looks like under
+  Proton (assumed: a Windows path with backslashes); whether the host's
+  reload was caused by the half-killed guest.
+- **Changes after the run (build `2895c7d5d0159b7c`, not run):** the
+  process pattern accepts both path separators and `status` prints the
+  matched process names; the guest logs each replica mesh left on default
+  materials and the owner logs each slot it cannot name; a hit on the
+  partner stand-in logs the attacker from `LastHitBy`; a look that changes
+  after the stand-in spawned is applied.
+- **Cleanup:** both PCs restored and verified by `status both`.
+
+### Grey enemy heads: cause found in the lab (2026-12-14, one PC, two games, LAN)
+
+- **Scope:** four `pool-enemies` runs, default pipeline, each with one new
+  log and one hypothesis: `20261214T095637` (build `2895c7d5d0159b7c`),
+  `T100755` (`6f24761aa3c0e96a`), `T101712` (`30470825b1890bc6`), `T102735`
+  (`0e810f61137a3aae`). All four: gameplay PASS, no `fault:` line. A fifth
+  start (`T102714`) failed before any game ran: the retained clones had
+  not been archived.
+- **Run 1, hypothesis: a grey mesh has no material list or an unnamed
+  slot.** Observed: the guest named only
+  `swarmer_up_buttoned_shirt ... (listed, 1 unnamed slots)`, four times; no
+  head. Derived: shirt material paths such as
+  `.../mi_swarmer_buttonup_ls_horizontalstripes_03.<same>` pass the 119
+  characters a slot holds and were dropped.
+- **Run 2, hypothesis: head materials carry runtime texture or vector
+  parameters.** Refuted: every slot of every streamed Swarmer mesh is a
+  `MaterialInstanceDynamic` with an asset parent, 0 vectors, 0 textures and
+  7 to 9 scalars. Ten debug-spawned Swarmers share one look and one head
+  mesh but wear seven different shirt materials, so clothing variety comes
+  from materials, not looks.
+- **Run 3, hypothesis: the scalars matter.** Observed names:
+  `Tint LUT Index Offset`, `LUT Index Offset`, `ColorIndexChoice`,
+  `Mask Switcher (Color Overlay)`, four
+  `Fabric N  Randomize Pattern/Color Choice (1,2,3,4)` and `HC_ON`, with
+  values that differ per enemy (LUT offsets from -600 to 858). `DMMT`
+  carried two scalars per slot with names under 16 characters and no
+  spaces, so only `HC_ON` travelled.
+- **Derived:** the guest built each instance with the asset's default
+  colour values. That this is what renders a head grey is **not yet seen**;
+  the lab camera has no enemy in view.
+- **Fix (build `0e810f61137a3aae`):** material paths travel compact
+  (`DMMT` version 2) and a new `DMSC` datagram carries the full scalar set
+  of a mesh's slots. Run 4 with it: 14 `materials applied` lines, no
+  rejected datagram reported, no fault.
+- **Debug walk:** run 4 also sent `net-walk` to the joined guest: it moved
+  from (-30169 -206628) to (-30468 -207542), about 960 cm in 3 s; the
+  scenario check passed with 1038 cm between its two snapshots.
+- **Fifth run, `T110717`:** the scenario teleported the guest to the host
+  before the screenshots (PASS, no fault). Both guest shots still show no
+  enemy and no host avatar. The lab gives no visual verdict on enemies in
+  two attempts (camera move, teleport); that check stays on two PCs.
+- **Hits on the partner stand-in:** none occurred in these runs, so the
+  `LastHitBy` attribution is still untested.
+- **Unknown:** whether stand-ins (`PawnEnemies=1`) need the same materials;
+  two `no list from the owner` lines in run 4 (shirt, dismember mesh) that
+  may be lists that had not arrived yet.
+
+### Two-PC Steam session, roles swapped: crash recovery, debug walk, guest keys (2026-12-14, two PCs, Steam)
+
+- **Build:** ASI SHA-256 prefix `0e810f61137a3aae`, protocol v16, `DMMT`
+  version 2 and the new `DMSC`. `twopc prep` label `20261214g-steam`,
+  `DebugTools=1`. The desktop PC hosted and the Steam Deck joined, the
+  reverse of every earlier session. Each crash test needed a relaunch, so
+  only the last launch's log was saved; earlier numbers were read live.
+- **Hypotheses:** G0 the process pattern now matches the game itself. G1
+  injected gameplay keys work on the Deck as a joined guest. G2 `net-walk`
+  moves a joined guest. G3 no grey head with full scalar sets. G4 after
+  the guest is killed the host plays on and the guest can rejoin. G5 after
+  the host is killed the guest leaves by itself and the pair can reconnect.
+- **Result:**
+  - G0: **PASS**. `status` listed `DaysGone.exe` among the matched
+    processes on both PCs.
+  - G1: **FAIL**. `w:1500` on the joined Deck: position identical before
+    and after. So injected gameplay keys fail for a joined guest on both
+    PCs; it is not specific to the desktop.
+  - G2: **PASS**. Guest log `net-walk: 108 steps ... (-30007 -206127) ->
+    (-30309 -207054)`, about 975 cm; snapshots 1105 cm apart. On the host's
+    screen the guest's avatar moved from just ahead of the host to farther
+    up the slope.
+  - G3: **NOT CONFIRMED**. No enemy was in view in any of nine shots; only
+    one to four enemies were streamed at this host's save position.
+  - G4 guest crash: **PASS**. After `twopc kill guest` (log frozen, not
+    running): host `avatar: pose stream stale` after 1 s, `session event:
+    <partner> disconnected` after 5 s, partner marker hidden, partner
+    stand-in removed. No `send failed`, no `local pawn: none`: the host
+    kept playing and did not reload. The guest relaunched, rejoined through
+    the menu and loaded the host's progress; both snapshots connected.
+  - G5 host crash: **PASS**. Guest log 3 s after the kill: `steam: the
+    host left lobby ...; the session has ended`, `session: guest session
+    ended (host ended, ...)`, then 10 s later `session: returning to the
+    main menu (BendGameMode.GoToMainMenu)`. Screenshots at 20 s and 60 s:
+    title screen. The host relaunched, Continue loaded its save, the guest
+    rejoined; both snapshots connected.
+  - Menu quit and `twopc restore`: **PASS** (85 and 57 save files, ASI and
+    INI match the backup). No `fault:` line in the saved logs.
+- **Observed, other:** the guest log had `keeps default materials (no list
+  from the owner)` lines for head, body, shirt, trouser and dismember
+  meshes and one `(listed, 1 unnamed slots)` for `swarmer_female_body_full`.
+  Twice the operator pressed Enter on the wrong title-menu row and the
+  guest loaded its own save and hosted briefly; it then quit to the title
+  and joined. The Deck's saves matched their backup at restore.
+- **Derived:** the host reload seen in session F came from the half-killed
+  guest (wrappers dead, game alive), not from a guest that is really gone.
+- **Unknown:** why injected keys fail for a joined guest over Steam when
+  the lab guest (LAN, the lab's own key injection) walks; whether the `no
+  list` lines are final states or lists that had not arrived yet; grey
+  heads on two PCs with this build.
+- **Cleanup:** both PCs restored and verified by `status both`.
+
+### Two-PC Steam session: grey heads persist; Steam refuses the pose stream (2026-12-14, two PCs, Steam)
+
+- **Build:** ASI SHA-256 prefix `0e810f61137a3aae`. `twopc prep` label
+  `20261214h-steam`, `DebugTools=1`, default enemy pipeline, the Deck
+  hosting. The owner was at both PCs during the run and moved each player
+  by hand.
+- **Hypotheses:** H1 with full scalar sets no enemy head is grey on the
+  guest. H2 a killed enemy is seen dead on the guest. H3 each hit on the
+  partner stand-in names its attacker. H4 the joined guest reports
+  movement input as ignored.
+- **Result:**
+  - H1: **FAIL**. Guest shots: five grey heads of about seven enemies at
+    18 s, three of six at 31 s, none of five at 56 s, then two to three
+    pale smooth heads in four later shots. Host shots: all textured, shirts
+    varied. Guest log: 79 `materials applied` lines and 86 `keeps default
+    materials (no list from the owner)` lines (shirt 41, dismember mesh 27,
+    jeans 14, head 4), from 6 s after the spawn until the end.
+  - H2: **NOT CONFIRMED**. Forty `hit-enemy` commands killed two Swarmers
+    on the host (`160 -> -8.8` twice). No body, frozen replica or death
+    line was identified on the guest.
+  - H3: **NOT RUN as planned**. No `partner stand-in took` line at all. 33
+    `SwarmerPawn_C_N swung at the partner from N cm; forwarded 12` lines:
+    the swing path, which names the attacker, carried all the damage. The
+    host then died or reloaded 14 s after god mode went off.
+  - H4: **refuted**. `net-walk step` lines read `IsMoveInputIgnored=false`;
+    the debug walk moved the guest 1050 cm; `w:1500` right after moved it
+    0 cm.
+  - Owner, by hand during this session: W on the joined guest's real
+    keyboard moved the guest, and the stick moved the host on the Deck.
+  - Menu quit and `twopc restore`: **PASS** (57 and 85 save files). No
+    `fault:` line.
+- **Derived from the host logs of this and earlier sessions:** the host
+  logged 6411 `steam: send failed (result 25)` lines, 53,007 refused sends
+  in four minutes, all after the spawn. `perf: enemies streamed=12 ...
+  sent=442-488 pkt/s 281-390 kB/s`. Every earlier default-pipeline launch
+  with pool enemies shows the same (17,127, 37,482 and 62,093 refused
+  sends); both `PawnEnemies=1` launches show none, at `18 kB/s` for 13
+  enemies. So over Steam the pose stream for a dozen enemies passes what
+  Steam accepts, and datagrams, material lists among them, are dropped.
+  The 3109 `send failed` lines of session F had this cause, not the kill.
+- **Conclusion:** injected keys failing is a limit of the key tool, not of
+  the mod. Grey heads on pose replicas are mainly lost datagrams; more
+  material work on pose replicas does not fix that. Pawn stand-ins do not
+  have the load.
+- **Other:** a "Fight or flight" tutorial popup froze the host until
+  `close-tutorial`; the `(N dead)` counter went from 2 back to 1.
+- **Unknown:** how a death looks on the guest in either pipeline; the
+  exact Steam limit (result 25 is "limit exceeded").
+- **Changes after the run (build `6a47dbbb56c2fa67`, not run):** material
+  lists and scalar sets also go to acknowledged stand-ins (three times at
+  2 s, then every 15 s) and are applied to the stand-in's own mesh
+  components after its look is set.
+- **Cleanup:** both PCs restored and verified by `status both`.
+
+### Stand-ins with the owner's materials: lab regression (2026-12-14, one PC, two games, LAN)
+
+- **Run:** `pool-enemies --config Research.PawnEnemies=1`,
+  `20261214T113108`, build `6a47dbbb56c2fa67`.
+- **Hypothesis:** each Swarmer stand-in takes the owner's material lists
+  and scalar sets after its look is set, with no fault.
+- **Result:** gameplay **PASS**, shutdown KNOWN (the lab's Steam-thread
+  exit crash). 12 stand-ins, 12 looks set, 12 `enemy stand-in materials
+  applied` lines, no `fault:` line. The guest walked 523 cm with W and
+  1044 cm by `net-walk`; `teleport` to the host passed.
+- **Not shown:** how the stand-ins look. The lab camera has no enemy in
+  view; that check is on two PCs.
+
+### Two-PC Steam session: stand-ins dressed as the owner's enemies (2026-12-14, two PCs, Steam)
+
+- **Build:** ASI SHA-256 prefix `6a47dbbb56c2fa67`. `twopc prep` label
+  `20261214i-steam`; `DebugTools=1` and `[Research] PawnEnemies=1` on both
+  PCs; the Deck hosting; one launch.
+- **Hypotheses:** I1 every stand-in on the guest has a whole body, a
+  textured head and clothing that varies as on the host, and the host logs
+  no refused send. I2 a killed enemy is seen dead on the guest. I3 every
+  hit on the guest comes from a named, streamed enemy.
+- **Result:**
+  - I1: **PASS**. Four guest shots (14, 27, 37 and 63 s after the spawn),
+    three to five enemies in each: no grey head, no bodiless or
+    checkerboard enemy; teal plaid, red plaid, dark and torn grey shirts;
+    poses change between shots. Host shots show eight to ten enemies with
+    the same kinds of shirts. Guest log: 10 `is a SwarmerPawn_C`, 10 `look
+    ... set`, 43 `stand-in materials applied`. Host log: 0 `steam: send
+    failed`; `perf: enemies streamed=13 ... 18.0 kB/s`.
+  - I2: **NOT CONFIRMED**. Forty `hit-enemy` commands killed one Swarmer
+    (`health 10.0 -> -8.8`, the host got its ear). The guest logged
+    `stand-in 9 died; showing the owner's corpse` 28 ms later. No body on
+    the ground could be identified in two guest shots; no stand-in stood
+    frozen.
+  - I3: **PASS**. With only the guest damageable for 24 s, its health fell
+    from 121.875 to 73.875 (48). The host logged four `SwarmerPawn_C_N
+    swung at the partner from N cm; forwarded 12` lines (4 x 12 = 48), each
+    naming a streamed enemy, and no `partner stand-in took` line.
+  - Menu quit and `twopc restore`: **PASS** (57 and 85 save files). No
+    `fault:` line.
+- **Observed, other:** 62 `keeps default materials (no list from the
+  owner)` lines on the guest, 40 of them for `swarmer_body_standard`, a
+  mesh the owner does not list; the shots show nothing untextured.
+- **Derived:** in this pipeline every point of guest damage in the test
+  had a visible, named attacker.
+- **Unknown:** what a dead stand-in looks like on the guest; natural
+  (not debug-spawned) swarms in this pipeline on two PCs.
+- **Cleanup:** both PCs restored and verified by `status both`.
+
+### Stand-ins as the default: `coop` regression (2026-12-14, one PC, two games, LAN)
+
+- **Change:** `[Research] PawnEnemies` now defaults to 1; `=0` on either
+  side falls back to pose replicas. No research key was set in these runs.
+- **Run 1, `coop-20261214T115346`, build `ef9ac9eb1ba0a6fb`:** gameplay
+  **FAIL** on one check, `both stay connected and alive at 800 m`. The
+  guest's game reloaded its checkpoint 10.5 s after the guest arrived
+  (`local pawn: none`, session time restored), which the scenario expects
+  one walk later. The session held and every later check passed. No
+  `fault:` line.
+- **Hypothesis for the rerun:** the reload is the game's own play-area
+  timing, not the new default; a second failure at the same check would
+  mean a regression.
+- **Run 2, `coop-20261214T120439`, build `e49aa288753a6aa9`** (the same
+  code without the temporary per-slot material logging): gameplay
+  **PASS**, shutdown KNOWN. Guest saw 8 of the host's 8 debug enemies; at
+  800 m the host showed 14 of the guest's 14 enemies; the checkpoint
+  reload came at the next walk. No `fault:` line.
+- **Unknown:** what made the reload come early in run 1.
