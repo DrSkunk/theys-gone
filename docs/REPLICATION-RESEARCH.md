@@ -32,6 +32,8 @@ Sections are not in chronological order. Index by date:
 | 2026-12-03 | Distinct Steam users in the one-PC lab; Steam lobby co-op between two accounts on one PC; Steam drop-in/out, crash recovery and save transfer pacing |
 | 2026-12-04 | Crash baseline and native Steam join; Guarded native combat attempts; Native presentation stage control; Native host input and focus control; Native loading join trace; Ordered native loading caller trace; Ambient generator loading attribution; Ambient loading completion trace; Native loading pause control; Native loading singleton association |
 | 2026-12-07 | Native loading trace blocked by Steam identity; Native loading generator Tick comparison; Companion skin-cache setting and per-LOD path; Native loading per-call dispatch trace |
+| 2026-12-13 | Lab state and two-PC baseline setup; Two-PC Steam baseline of the core loop; Native connected-loading suppression; Native teardown fault analysis; Native disconnect cleanup; Evidence review and roadmap rewrite; Two-PC Steam baseline, second session with debug tools; Horde-display host fault: cause found and fixed; Host fault at exe+0x2b954fe: offline analysis and readiness guard; Two-PC Steam session: guest keys and natural-pool enemies in both pipelines |
+| 2026-12-14 | Mesh readiness guard: regression run; Enemy looks and materials: lab runs with pool-spawned Swarmers; Two-PC Steam session: enemy looks and materials |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -8750,3 +8752,473 @@ separate-PC behavior.
   save in a later session, and sleep.
 - **Minor:** the host showed the stock title logo because `twopc prep`
   installs only the ASI, not the branding pak.
+
+### Native connected-loading suppression (2026-12-13, one PC, two games over Steam)
+
+- **Hypothesis:** suppressing the joining controller's connected
+  `ABendAmbientGenerator` loading-screen request clears the native join's
+  loading screen without breaking the live world.
+- **Setup:** isolated lab clones, different Steam users, build 19221447,
+  scenario `native-loading-suppress`, ASI SHA-256
+  `07615dbd027750ff1f4eff8ba8d92c93251ca1961435637e0ad5064fc0c1c0da`.
+  Run archive: `native-loading-suppress-20261213T203637`.
+- **Observed, while connected:**
+  - The native Steam listener/connect and guest level merge passed.
+  - Each game logged exactly one connected loading request and suppressed
+    it (`calls=1, suppressed=1`).
+  - Both joined screenshots showed the in-world gameplay view at two
+    samples. The guest proxy check passed, and host input moved the host
+    14.6 m.
+  - The host's trace-off removed the suppression hook before the later
+    fault. No loading screen was visible in the joined captures.
+- **Lifecycle failure:** after guest native disconnect, its snapshot reported
+  `world.valid=false`, `cinematic=true`, `black=true`; it remained on a black
+  loading screen and cleanup could not reach the title. The host later
+  faulted with an access violation at `DaysGone.exe+0x59bb0e`; the logged
+  stack includes plugin frames, but this does not establish cause. The run
+  therefore scores gameplay **FAIL**, shutdown **UNVERIFIED**. The guest
+  received a normal Alt-F4 window-close request; the host had already
+  faulted. Both processes were verified stopped, lab helpers stopped only
+  afterward, and preflight returned IDLE. No process was killed; both
+  isolated clones were retained intact in the run archive.
+- **Save safety:** host and guest saves were unchanged during the native
+  session. The scenario skipped post-exit save checks because its cleanup
+  could not verify the game exits; do not treat post-exit save integrity or
+  clean shutdown as established.
+- **Conclusion:** **PASS** for suppressing the connected loading request
+  and displaying gameplay during this one-PC join; **FAIL** for safe native
+  leave/teardown. This is not a two-PC result or evidence of campaign
+  readiness. Do not advance to native two-PC validation until the lifecycle
+  failure is understood. Do not repeat the screen test without a new,
+  bounded hypothesis that could change the plan.
+
+### Native teardown fault analysis (2026-12-13, offline, build 19221447)
+
+- **Artifacts:** the retained host and guest executables both match SHA-256
+  `17c2fca01d566914147a6d4924d038cb1f5a822c2829e4c45862e2bf837730b3`;
+  the retained host ASI matches the logged build hash.
+- **Host fault:** the faulting instruction at `exe+0x59bb0e` is
+  `mov rax, [rbx]`, a null-address read immediately before an indirect call
+  through the object's vtable. Its containing function includes BendGame
+  subobject construction paths. The available register log omits `rbx`, and
+  the stack scanner's plugin frames do not identify a reliable caller, so
+  this does not prove which object or teardown path supplied the null.
+- **Relevant lifecycle evidence:** during the join the host reported a
+  connected remote `BendDefaultPlayerController_C_1`; the join trace also
+  recorded its `AmbientSpawnGenerator_C_1` BeginPlay. The remote controller
+  was removed from the host's `PlayerControllerList` during disconnect. The
+  existing `NetPossessTick` searches for a generator retaining that
+  controller only while `g_possessedPawns` is nonempty; this run never used
+  `net-possess`, so that cleanup path was inactive. This is a plausible
+  host-fault cause, not a confirmed one.
+- **Guest chronology:** `net-disconnect` logged that it shut down the
+  `SteamNetDriver` and kept the existing world. The next snapshot, before
+  the generic cleanup's `main-menu` request, had `pawn=false`, `black=true`
+  and `world.valid=false`. Therefore the guest's black screen is caused by
+  disconnect/travel handling, not by the later menu-cleanup request.
+- **Bounded test:** `native-disconnect-cleanup` tested the proposed reaper
+  and independently checked guest-world state and 50 s of host survival;
+  results are recorded below. Native two-PC validation remains blocked until
+  guest leave/title return and host survival are safe.
+
+### Native disconnect cleanup (2026-12-13, one PC, two games over Steam)
+
+- **Hypothesis:** reap the ambient generator linked to any departed remote
+  controller, including when no `net-possess` pawn was created; independently
+  verify the guest world after disconnect and host survival.
+- **Setup:** isolated lab clones, different Steam users, build 19221447,
+  scenario `native-disconnect-cleanup`, ASI SHA-256
+  `93d1588c4e8f0e750e2680e0539e9b38b494e4bde5e25d5c18a8182a2438afd4`.
+  Run archive: `native-disconnect-cleanup-20261213T211034`.
+- **Observed:**
+  - Native join and level merge passed. Each game suppressed one connected
+    ambient loading request. The guest saw the host's Deacon proxy.
+  - After disconnect, the host reaped one departed controller's ambient
+    generator (`generators=1 reaped=1`). The guest's post-disconnect snapshot
+    passed with `world.valid=True black=False`. The host remained in gameplay
+    for 50 s.
+  - These checks support the host cleanup hypothesis but do not prove that
+    reaping caused host survival. The guest-world assertion was a bounded
+    snapshot, not evidence that the world remained valid through title return.
+- **Cleanup failure:** during scenario cleanup, the debug `main-menu` request
+  invoked `BendGameMode.GoToMainMenu`. The guest log then recorded `local
+  pawn: none`; the game did not reach a verified title menu and its screen
+  remained black. A normal Alt+F4 window-close request was sent afterward.
+  Both lab instances were later confirmed stopped and lab preflight was IDLE,
+  but clean process exit was not verified. The guest clone remains retained;
+  post-exit guest-save hashes were not checked. The host's own post-exit save
+  check passed.
+- **Result:** the scenario verdict is gameplay **FAIL**, shutdown
+  **UNVERIFIED**. Host survival after the tested cleanup and the guest's
+  immediate post-disconnect world check passed; safe guest leave/title return,
+  clean shutdown, and guest post-exit save integrity remain unresolved. This
+  is a one-PC result, not a two-PC or campaign-readiness result. Do not repeat
+  the scenario without a new, bounded hypothesis.
+
+### Evidence review and roadmap rewrite (2026-12-13, offline, no live run)
+
+- **Scope:** read the roadmap, the handoff and this log, and the code
+  around the open faults. No game was started.
+- **Observed in code:**
+  - `SharedEnemy` and `ParkedPawn` apply the corrected pool rule only with
+    `[Research] PawnEnemies=1`; without it a living pawn with no controller
+    is still skipped. Normal play therefore still has the rule that the
+    2026-11-07 entry names as the most likely cause of the 2026-11-06
+    two-PC gap.
+  - `HookedProcessEvent` forwards calls from any thread other than the
+    first caller's straight to the engine, so `BlockGuestMissionStart` and
+    `ObserveSaveEvent` (the two horde-display fault sites) run on one
+    thread only. Neither calls the engine between `find` and `emplace`.
+- **Derived:** a data race or re-entrancy on those two caches is unlikely;
+  the invalid nodes point to memory corruption from elsewhere. Not tested.
+  Candidates listed in roadmap item 3 are hypotheses only.
+- **Unknown:** the corruption source; whether it needs the crowd display,
+  a connected guest, or only the debug-session teardown amid a horde.
+- **Changes to the plan:** the roadmap now measures progress by levels L0
+  to L4, lists the open crashes as C1 to C5, puts the two-PC baseline and
+  natural enemies first, and treats native replication as a budgeted spike
+  (three runs, one gate) instead of the long-term architecture. That last
+  point reverses the direction recorded earlier the same day; the owner
+  confirmed it.
+
+### Two-PC Steam baseline, second session with debug tools (2026-12-13, two PCs, Steam)
+
+- **Build:** working tree on `6068e74`, ASI SHA-256
+  `93d1588c4e8f0e750e2680e0539e9b38b494e4bde5e25d5c18a8182a2438afd4`,
+  protocol v16, game build 19221447.
+- **Setup:** host on a Steam Deck (game mode), guest on a Linux/Proton
+  desktop PC, two Steam accounts. `twopc prep` label `20261213c-steam`,
+  then an INI with only `DebugTools=1` on both. Driven over ssh by a
+  scripted agent with uinput keys, screenshots, debug commands and logs.
+- **Hypothesis:** the lab-proven features also work on two PCs: flashlight
+  mirroring, debug enemies with guest hits, modal tutorial pause, guest
+  leave and rejoin, and the guest's own save afterwards. A FAIL would move
+  that feature ahead of the natural-enemy work.
+- **Result, per step:**
+  - Menu join, host-save transfer, both avatars, equal story hash: **PASS**.
+    7,441,311 bytes in 47.7 s (second join 46.1 s), 0 `send failed` lines on
+    either PC. The guest loaded the host save from its title menu without
+    further input.
+  - Flashlight host to guest: **PASS** by state (host `flashlight.on` 1 then
+    0; guest `avatar.light` 1 then 0 with `partner flashlight` log lines).
+    No screenshot of the lit beam.
+  - Flashlight guest to host: **NOT TESTED**. Gameplay keys injected on the
+    guest (`f`, `w`) had no effect on its pawn, while `esc` opened its pause
+    menu. Cause unknown: input injection on that desktop or the plugin.
+  - Debug enemies: **PASS**. Host `spawn-pack`; the guest had 8 replicas
+    within about 8 s. Two guest `hit-enemy` calls reached the host
+    (`partner shot hit ... for 25.0: health 160.0 -> 141.2`, then
+    `-> 122.5`; the health drop was 18.8 per hit).
+  - Enemy death on the guest: **NOT CONFIRMED**. After the host's
+    `kill-owned-enemy` the host listed 1 dead, the guest snapshot still
+    counted 8 replicas and logged no death; the screenshot was unclear.
+  - Modal tutorial pause: **PASS**. The host's horde tutorial mirrored to
+    the guest and both reported `paused=1`. After the host alone dismissed
+    it both stayed paused and the guest still showed it; after the guest
+    dismissed it both reported `paused=0`. Opened and closed with debug
+    commands, not a natural mission trigger.
+  - Leave: **PASS**. Guest `leave-session` sent the goodbye and returned to
+    its title; the host stayed in gameplay with `connected:false`.
+  - Rejoin through the menu: **PASS**. A full transfer ran again; about
+    61 s from the join key to the loaded world; equal story hash, sandbox
+    active.
+  - Guest's own save in a later game start: **PASS**. No session, sandbox
+    in passthrough, no load failure. Its story hash equals the host's, so
+    this run cannot show a hash difference; position and gear differed.
+  - Menu quit on both and `twopc restore`: **PASS** (57 and 85 save files,
+    ASI and INI match the backup).
+- **Not run:** shared sleep, story catch-up after a host save, crash
+  recovery (killing a game on a real install is not allowed).
+- **Observed, other:**
+  - The guest snapshot reported `titleMenu:true` during joined gameplay
+    (false on its own save). The field only says the title widget object is
+    still live; no gameplay code reads it.
+  - Host tick: 34 updates/s, mean 6.5 ms, peak 125 ms; pose 106 packets/s
+    sent, 81 kB/s, 0 rejected. Guest enemy stream: 480 applies/s, 0
+    rejected.
+  - A mis-timed key loaded the guest's own save once between leave and
+    rejoin; it was not saved, and the restore hashes matched.
+  - The host showed the stock title logo: `prep` does not install the
+    branding pak.
+- **Derived:** join, transfer, flashlight in one direction, debug enemies
+  with guest hits, the tutorial barrier, leave and rejoin work on two PCs at
+  the `two-PC` QA level. The guest-input problem blocks any key-driven guest
+  check on that PC until it is explained.
+- **Unknown:** why guest gameplay keys had no effect; whether a dead pose
+  replica is shown or removed on the guest; sleep; catch-up.
+- **Cleanup:** both PCs restored and verified; post-test logs and saves are
+  in each PC's `~/TheysGone-backup-20261213c-steam/after/`.
+
+### Horde-display host fault: cause found and fixed (2026-12-13, one PC, two games, LAN, and offline)
+
+- **Hypothesis 1:** a build that puts every plugin allocation on its own
+  guard page (`COOP_GUARD_ALLOC=1 bash build.sh`) makes the bad write or
+  stale read fault at its source instead of in a later lookup. If the fault
+  stays in the plugin's hash maps, the plugin's own heap use is wrong; if it
+  moves, something else touches freed plugin memory.
+- **Run 1** `horde-display-20261213T225948`, guard build ASI SHA-256
+  `ebcbdb9aaff371192a7b9ce8cf6b1b30ed9a17cde052550caefe20123f068d48`,
+  `[Research] CrowdDisplay=1`: gameplay **FAIL**, shutdown UNVERIFIED. All
+  horde checks passed (125 host crowd components, 120 matched positions,
+  7.5 cm). 0.8 s after the host's debug session ended the host faulted at
+  `DaysGone.exe+0x5322ef` (read `0x35e260ff4`), with only game frames on the
+  stack. The plugin's maps were not involved this time.
+- **Offline analysis (build 19221447):**
+  - `exe+0x5322ef` is `movzx edx, word ptr [rcx]` in a function
+    (`exe+0x532290`) that walks a global registry (`[exe+0x4aa3228]`) of
+    *pointers to crowd handles* and reads and rewrites each one. Its only
+    caller is the crowd member swap-remove (`exe+0x4f7690`), reached from
+    the game's own crowd update (`exe+0x4f4c30`, source string
+    `...\Crowd\CharacterStateAndLocomotion\physSwarmTestPlatform.cpp`).
+  - A crowd handle is 16 bits: the low 15 bits are the member index
+    (`0x7fff` invalid) and bit 15 means "my address is registered".
+    `exe+0x4f6990` registers a handle's address; `exe+0x4fd120` is the
+    handle's destructor and unregisters it.
+  - The reflected native `GetCrowdMemberHandle` (`exe+0x138e470`) registers
+    the address of its `ReturnValue`, which lives in the caller's parameter
+    frame. The plugin's `Call` freed that frame without running the
+    destructor, so every call left a registry entry pointing at freed
+    plugin memory: up to 256 per snapshot, twice a second, plus each
+    `wake-horde members` probe.
+  - The faulting address is a 16-byte block at the end of a guard page plus
+    4, exactly where `ReturnValue` sits in that frame.
+- **Derived:** nothing walked the registry while the host was invulnerable.
+  Once members died, each removal read and rewrote those stale addresses.
+  In the two 2026-12-07 runs the freed blocks had been reused, which
+  explains invalid nodes in two unrelated plugin maps. The earlier `horde`
+  scenarios left far fewer stale entries (one probe pass each); whether
+  they corrupted memory silently is unknown.
+- **Fix:** `ue::CrowdMemberHandle` reads the handle and then calls the
+  game's destructor on the frame slot (`exe+0x4fd120`, prologue-checked;
+  without a match the native is not called at all). All three call sites
+  use it. The fault log now also prints `rbx`, `rsi`, `rdi`, `rbp`, `rsp`.
+- **Run 2** `horde-display-20261213T231332`, guard build with the fix: no
+  verdict. The guest stalled about 7 s in its first-gameplay discovery
+  dump (the guard allocator is slow), the host timed it out and the session
+  ended before the horde. A guard-build artifact, not a plugin result.
+- **Hypothesis 2:** with the fix on the normal build the host survives the
+  end of its debug session amid the horde; before the fix it faulted within
+  1 s in 3 of 3 runs.
+- **Run 3** `horde-display-20261213T232909`, normal build ASI SHA-256
+  `1ffd910508230eb32740de5bae7767a1e5caeddbffde1a6fdda0e5c0470c5419`:
+  gameplay **INCOMPLETE** (24 PASS, 0 FAIL, 2 visual/combat SKIP), shutdown
+  KNOWN. 120 host members, 120 matched guest positions within 7.7 cm, guest
+  update peak 11.9 ms, host sampling peak 6.0 ms. No fault line in the host
+  log; the host ran 75 s after its debug session ended, took 279 logged
+  stand-in hits and swings, and quit through its menu (the known lab
+  shutdown SIGSEGV followed). Guest saves and the base copy unchanged.
+- **Unknown:** one passing run does not prove the absence of other stale
+  registrations. `IsCrowdMemberAlive` and `GetCrowdMemberTransform` copy
+  their handle argument into locals; whether every copy is released was not
+  fully traced. Horde animation, combat and damage safety remain untested.
+- **Cleanup:** retained clones of all three runs were moved, intact, to
+  `~/TheysGone-lab/archive/retained-horde-display-{host,guest}-<run>/`; so
+  were the two clones left by `native-disconnect-cleanup-20261213T211034`,
+  which had blocked the first start. Preflight was IDLE between runs.
+
+### Host fault at exe+0x2b954fe: offline analysis and readiness guard (2026-12-13, offline, build 19221447)
+
+- **Occurrences:** exactly two in the lab archive, `coop-20261201T111300`
+  and `coop-20261201T185857`, both `read 0x1c0`, both 1.1 to 1.2 s after
+  the last of about 14 enemy-replica mesh rebuilds. Neither log has
+  register values (the fault line did not print them then) or a dump.
+- **Observed in the disassembly:**
+  - The fault is `mov eax, [rcx]` in a loop that copies 64-byte bone
+    matrices into a per-chunk skinning buffer (function
+    `exe+0x2b94c50`, a vtable slot called from the skinned component's
+    render-data update at `exe+0x27f69ce`). `rcx = base + boneIndex * 64`;
+    `0x1c0` is bone index 7 on a null base. There is no null check.
+  - The base is the data pointer of a matrix array at `+0x10` of the
+    freshly built dynamic-data object. `exe+0x2b74350` sizes that array
+    only from the component's own `SkeletalMesh` (component `+0x688`): the
+    count at mesh `+0x2d8`. With a count of 0 the array stays null and
+    nothing returns early.
+  - Mesh `+0x2d0/+0x2d8` is filled by one function, `exe+0x2afc420`, which
+    takes the reference-skeleton bone count at mesh `+0x208` and inverts
+    one matrix per bone. Its only caller is a `USkeletalMesh` virtual
+    (`exe+0x2b0b380`) that first calls its parent and does LOD work.
+- **Derived:** that array is the mesh's inverse reference matrices and the
+  virtual is `PostLoad` (strong, not proven: the slot was not identified by
+  name). The fault therefore needs a component whose mesh had no inverse
+  reference matrices yet, which fits a mesh used before `PostLoad`
+  finished. Both occurrences predate the 2026-12-04 asset-load guard
+  (`a3ca447`), and no `coop` run has been made since, so there is no
+  recurrence data either way. The engine clears `RF_NeedPostLoad` before
+  it calls `PostLoad`, so that flag alone cannot prove the body finished.
+- **Change:** `ue::IsFullyLoaded` now also requires, for a `SkeletalMesh`,
+  a non-zero inverse-matrix count equal to the bone count, and logs
+  `assets: ... has load flags clear but N inverse reference matrices` the
+  first time a mesh fails only that test. That line is the discriminator:
+  if it ever appears, the hypothesis is confirmed and the guard prevented
+  the use.
+- **Unknown:** which mesh it was; whether the array was empty because
+  `PostLoad` had not run or was cleared later; why 1.1 s passed; the thread.
+  The guest fault after a partial companion replica (GPU skin cache) may
+  share this cause; that is not shown.
+- **Not yet run:** the changed check has only been compiled and unit
+  tested. If the two offsets were wrong, no mesh would ever count as
+  loaded, so the first lab `coop` run must show avatars and replicas
+  before this build goes to two PCs.
+
+### Two-PC Steam session: guest keys and natural-pool enemies in both pipelines (2026-12-13, two PCs, Steam)
+
+- **Build:** working tree on `6068e74`, ASI SHA-256
+  `1ffd910508230eb32740de5bae7767a1e5caeddbffde1a6fdda0e5c0470c5419`
+  (includes the crowd-handle release), protocol v16, game build 19221447.
+- **Setup:** as the second session; `twopc prep` label `20261213d-steam`.
+  Launch 1 with only `DebugTools=1`; launch 2 adds `[Research]
+  PawnEnemies=1` on both PCs. One prep, one restore.
+- **Hypotheses:**
+  1. Injected gameplay keys work on the guest PC's own save. If they do,
+     the joined-guest path is at fault, not the injection.
+  2. Enemies the host takes from the game's own spawn pool
+     (`spawn-horde 'arcade SwarmerPawn 10'`, then `escalate`) are shown on
+     the guest in the default pipeline and as stand-ins with
+     `PawnEnemies=1`, and no hit arrives from an enemy that is not shown. A
+     FAIL in stand-in mode keeps the key from becoming the default.
+- **Result, per step:**
+  - Guest keys on its own save: **PASS**. `f` switched `flashlight.on` 0 to
+    1; holding `w` 1.5 s moved the pawn about 510 units.
+  - Guest keys while joined: **FAIL**. The same taps changed neither the
+    flashlight nor the position; pause-menu keys (`esc`, arrows, `enter`)
+    worked. `menu pause: native-menu=0 local=0 peer=0 managed=0`,
+    `paused=0`; the title and main-menu widgets were still live but
+    collapsed and not in the viewport. Guest-to-host flashlight: not run.
+  - Pool enemies, default pipeline: **PASS with a visual defect**. Host
+    streamed 10 then 13 Swarmers; the guest had 13 replicas with bodies
+    next to the players, and received 20+ forwarded hits of 12 while they
+    were visible. Several replica heads rendered with the engine's grey
+    checkerboard material.
+  - Pool enemies, `PawnEnemies=1`: **FAIL (visual)**. 13 stand-ins spawned
+    (10 Swarmers, 3 ambient wolves at 57 m), `failed=0`, 6 forwarded hits.
+    The guest screenshot shows only grey head-and-shoulder busts with no
+    body, standing still. The host logged `swarmer_head_adam streams 159 of
+    497 bones` for each: the pawn's main mesh is its head.
+  - Enemy death on the guest: **inconclusive**. The host killed one owned
+    enemy (`before=200 after=-400`, `(1 dead)`); the guest kept 13 replicas
+    and logged no death. Twelve pool enemies left over from the previous
+    step were still streamed, so the dead one could not be singled out.
+  - Menu quit on both, twice, and `twopc restore`: **PASS** (57 and 85 save
+    files, ASI and INI match the backup). No `fault:` line in any log.
+- **Observed, other:**
+  - `cleanup` does not remove `spawn-horde` enemies; they are not "owned".
+  - Enemy traffic on the host: 431 kB/s with 13 pose-streamed enemies,
+    about 17 kB/s with 13 stand-ins.
+  - Guest stand-in spawn peaks: lookup 6.9 ms, spawn 8.9 ms, feed 34.7 ms
+    in the first interval; frame peak 1.5 to 1.8 ms afterwards.
+  - The guest was never moved and its health did not drop
+    (`121.9 -> 121.9`), so hits were only seen on a standing, protected
+    guest.
+  - The host's "Fight or Flight" tutorial opened at the end of both
+    launches and needed a held `e`.
+  - When the guest quit to desktop, the host reloaded its own save and
+    returned to its start position, in both launches. After a
+    `leave-session` in the second session the host had stayed in place.
+- **Derived:**
+  - The guest-key failure is on the joined path, not the injection or that
+    PC. A person played the guest on two PCs on 2026-11-06 (input device
+    not recorded), so it may be limited to injected keys or to keyboard
+    focus after a menu join.
+  - A stand-in sets only the first streamed mesh on its pawn
+    (`standin::Spawn`, `paths[0]`). For a pool Swarmer that is the head;
+    its body parts are separate meshes, which the pose replica attaches
+    and the stand-in does not. The lab's stand-in runs used debug-spawned
+    enemies; whether those have one mesh was not checked.
+  - Missing head materials affect both pipelines on this guest PC.
+- **Unknown:** why joined keys fail; why head materials are missing on the
+  guest; why stand-ins did not move although the host reported 139 motion
+  packets a second; whether the host reload after a guest quit is intended.
+- **Cleanup:** both PCs restored and verified; post-test files are in each
+  PC's `~/TheysGone-backup-20261213d-steam/after/`.
+
+### Mesh readiness guard: regression run (2026-12-14, one PC, two games, LAN)
+
+- **Build:** working tree on `6068e74`, ASI SHA-256 prefix
+  `00e9cfe04192e7ba`, protocol v16. `IsFullyLoaded` additionally requires a
+  skeletal mesh's inverse reference matrices to match its bone count.
+- **Hypothesis:** the stricter check does not hold back any mesh that is
+  really loaded. Avatars or enemy replicas missing would mean the offsets
+  are wrong.
+- **Result:** `coop-20261214T001204`: gameplay **PASS**, shutdown
+  UNVERIFIED (C5). Both avatars rendered, the guest showed 8 of 8 enemy
+  replicas, and the reload and teleport steps passed. No `fault:` line in
+  either log. The `inverse reference matrices` marker never appeared, so no
+  mesh was seen with cleared load flags and missing matrices.
+- **Derived:** the guard is safe to ship in test builds. It says nothing
+  yet about C1: the state it guards against did not occur in this run.
+
+### Enemy looks and materials: lab runs with pool-spawned Swarmers (2026-12-14, one PC, two games, LAN)
+
+- **Change under test** (ASI SHA-256 prefix `87992926d77e34e7`; enemy event
+  datagram version 2):
+  - The owner sends materials for every pose-streamed enemy, not only
+    companions (three times at 2 s, then every 15 s).
+  - New enemy event `Look`: the owner sends the look asset of the pawn's
+    mesh (`SkeletalMeshComponent.Look`); the receiver calls `SetLook` on
+    the stand-in's mesh. A pawn spawned from its class alone has only its
+    main mesh, which for a Swarmer is the head.
+- **Scenario:** new `pool-enemies`: host `spawn-horde 'arcade SwarmerPawn
+  10'` and `escalate`, checks from logs, screenshots for a human verdict,
+  and a W-key walk on both games.
+- **Hypothesis:** the guest applies the owner's materials (default) or
+  look (`PawnEnemies=1`) to every pool Swarmer, with no fault. The
+  screenshots show whole, textured enemies.
+- **Runs:** eight, each after a change to the scenario or build:
+  `pool-enemies-20261214T002255`, `T003452`, `T004326`, `T005243`,
+  `T010135`, `T011113`, `T012004`, `T013045`.
+- **Observed:**
+  - Default pipeline (4 runs): `enemy replica materials applied` for 10 to
+    13 replicas, 4 meshes each. No `fault:` line.
+  - `PawnEnemies=1` (4 runs): `look ... swarmer_adam_buttonedshirt set` for
+    10 of 10 Swarmer stand-ins in each. Two wolf stand-ins have no look.
+    No `fault:` line.
+  - Guest W key after a menu join: moved about 520 cm in 7 of 8 runs, 75 cm
+    in one. Host: 446 to 520 cm in all 8.
+  - Without `escalate` the pool Swarmers left the stream 4 s after
+    spawning (`streaming 10` then `streaming 0`).
+  - **Screenshots: no verdict.** In five runs no enemy was in view. In two
+    a debug helper that placed the guest by a replica dropped it through a
+    slope; the helper was removed. One of those frames shows a stand-in
+    with a body and clothes, falling with the guest.
+- **Derived:** both fixes run without faults and reach every Swarmer. That
+  they look right is not shown. The lab's camera cannot be aimed at the
+  enemies with the present tools, so the visual check goes to two PCs,
+  where the same spot had them in view.
+- **Derived:** the lab guest moves with its own keys after a menu join, so
+  the two-PC key failure is not a general property of the join path.
+- **Unknown:** the one 75 cm walk.
+
+### Two-PC Steam session: enemy looks and materials (2026-12-14, two PCs, Steam)
+
+- **Build:** ASI SHA-256 prefix `87992926d77e34e7`, protocol v16, enemy
+  event datagram version 2. `twopc prep` label `20261214e-steam`; setup as
+  the earlier sessions. Launch 1 `DebugTools=1`; launch 2 adds
+  `[Research] PawnEnemies=1`.
+- **Hypotheses:** H1 pool Swarmers on the guest have textured heads in the
+  default pipeline. H2 stand-ins have whole clothed bodies and move. H3 one
+  mouse click in the guest's window makes its gameplay keys work.
+- **Result:**
+  - H1: **PARTIAL**. 22 `enemy replica materials applied` lines; 12
+    replicas. The first guest screenshot (about 15 s after the spawn) shows
+    only textured heads; the second (about 30 s) shows about six textured
+    enemies and one grey checkerboard head.
+  - H2: **PASS**. 13 stand-ins, 13 `look ... set` lines. Three guest
+    screenshots (about 15, 30 and 45 s) show whole Swarmers in shirts and
+    jeans, running down the slope and changing pose between frames. No
+    busts, no checkerboard.
+  - H3: **NOT RUN**. The two-PC tools have no mouse click. Without one the
+    keys again did nothing while joined.
+  - Menu quit on both, twice, and `twopc restore`: **PASS** (57 and 85 save
+    files, ASI and INI match the backup). No `fault:` line in any log.
+- **Observed, other:** every stand-in got the same look,
+  `swarmer_adam_buttonedshirt`, while the host's own Swarmers in the
+  default run wore different clothes. The guest's `motions` counter reads
+  0.0/s because it counts sent packets; the host sent about 142 a second.
+- **Derived:** pawn stand-ins now render and move correctly for pool
+  Swarmers on two PCs. The default pipeline's materials reach most replicas;
+  a replica rebuilt on the guest loses its list and waited up to 15 s for
+  the repeat. The repeat is now 5 s (built, not run).
+- **Unknown:** whether the host's Swarmers really share one look asset with
+  variation applied on top, or the `Look` property is not the one in use;
+  guest hits were not counted in this session.
+- **Cleanup:** both PCs restored and verified by `status both`.

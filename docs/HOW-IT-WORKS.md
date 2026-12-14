@@ -353,7 +353,7 @@ These measures replace the earlier format, which sent all 529 body bones with
 translations at 30 Hz (about 300 kB/s each way, measured). The current
 format's cost is unmeasured; it is expected to be well under 100 kB/s per
 direction for body and bike. Measuring it, with hordes, is part of the
-roadmap's [natural enemies and hordes item](COOP-ROADMAP.md#next-in-priority-order).
+roadmap's [horde item](COOP-ROADMAP.md#4-show-hordes-l1).
 
 ### 4.4 Motion smoothing
 

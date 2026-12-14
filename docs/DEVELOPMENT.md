@@ -99,7 +99,8 @@ WINEPREFIX=/path/to/disposable-prefix wine build/test-save-guard/saveguard-test.
 ## Working on a roadmap item
 
 Pick the highest item in the [roadmap](COOP-ROADMAP.md) that you can test,
-and read its *Start* and *Done when* lines. Then work down this ladder,
+and read its *Start* and *Done when* lines. Each item serves one of the
+roadmap's target levels (L0 to L4); work that serves none of them waits. Then work down this ladder,
 stopping at the cheapest level that proves the change:
 
 | Level | Use for | How |
@@ -411,7 +412,14 @@ display-only horde prototype: it samples at most 256 body indices,
 uses one loaded mesh and looping animation for all replicas, and does not
 forward crowd hits or establish protection from unseen damage. Use only in
 isolated lab clones; it is not a playable horde implementation. The host
-faulted in both recorded horde runs; the corruption source remains unknown.
+faults seen in the first runs came from crowd handles the plugin did not
+release; `ue::CrowdMemberHandle` now releases them (one clean run since).
+
+`COOP_GUARD_ALLOC=1 bash build.sh` writes `package/TheysGone-guard.asi`, a
+diagnostic build in which every plugin allocation ends at an inaccessible
+page and freed blocks stay decommitted for a while. A write past a block or
+a use after free then faults where it happens, and the fault log names the
+code. It is slow; deploy it only on the instance under suspicion.
 
 Debug sessions block saving and change damage, so they normally refuse to start,
 and end, during missions and cinematics: a mission's checkpoint saves and save

@@ -40,7 +40,7 @@ the host progress. Host and join sessions through Steam or your local network.
 
 Live mission state, inventory, pickups, doors and camp NPCs are not shared.
 > [!WARNING]
-> In the latest two-PC test, natural enemies such as a swarm did not appear
+> In the last two-PC test with natural enemies, a swarm did not appear
 > for the joining player at all, while their attacks still hurt them. Until
 > this is fixed, expect invisible enemies in fights.
 

@@ -10,6 +10,27 @@ story progress stays on the host's save. Sessions are two-player only.
 status table is the single source of current state, and its numbered list is
 the plan. History and run details belong in the research log, not there.
 
+## Where things stand (2026-12-13)
+
+The roadmap is authoritative; this is the orientation an agent needs before
+reading it.
+
+- **Architecture:** mod-owned sync. Each game simulates its own world on the
+  host's save; the mod streams avatars, enemies, time and story state, and
+  the host decides. Native engine replication is a budgeted research spike
+  (roadmap item 8), not something to build features on.
+- **Proven on two PCs over Steam:** menu join, host-save transfer, avatars,
+  time and weather, guest save safety. Everything else is one-PC lab
+  evidence or untested.
+- **Biggest gap:** the game's own enemies. Natural swarms are invisible to
+  the guest in normal play, and hordes are not shown. The fix for swarms
+  sits behind `[Research] PawnEnemies=1`.
+- **Open crashes:** C1 and C2 in the roadmap are intermittent. Each has a
+  suspected mechanism and a guard that is not proven. Do not call one fixed
+  because a rerun passed.
+- **Target:** campaign-complete co-op, measured by the roadmap's levels L0
+  to L4. No story mission has been played by two people on two PCs yet.
+
 | Need | Start here |
 |---|---|
 | Current status and prioritized next work | [Co-op roadmap](docs/COOP-ROADMAP.md) |
@@ -59,7 +80,15 @@ threads); see [prerequisites](docs/DEVELOPMENT.md#prerequisites). Run
   such a hypothesis. After two runs that change nothing, stop and revise the
   approach in the roadmap instead of adding probes.
 - **Keep the roadmap short.** Update its status row and item in a few lines,
-  link the research-log entry, and move finished items to *Done*.
+  link the research-log entry, and move finished items to *Done*. An item's
+  status is at most five lines; the page stays under 300 lines. Never
+  append a run summary to an item: replace its status.
+- **One architecture.** New gameplay goes on the mod-owned path. Do not
+  move a feature to native replication, or start a second design for a
+  system, without the owner's decision recorded in the roadmap.
+- **Research keys are not features.** Something behind `[Research]` or
+  `DebugTools=1` does not work "in normal play". A fix is done when it is
+  the default and tested at the level the roadmap asks for.
 - **Build-specific offsets.** Addresses and offsets target build 19221447
   only. Derive them with reflection or `tools/re/`; never guess.
 - **Protocol changes.** Changing a packet layout or meaning bumps
@@ -71,8 +100,10 @@ threads); see [prerequisites](docs/DEVELOPMENT.md#prerequisites). Run
   PC's own install, the latter only through
   [`tools/twopc`](tools/twopc/README.md) `prep` and `restore`: back up ASI,
   INI and saves first, archive logs outside the repo, then restore and verify
-  hashes. Quit the game through its menu, never by killing it. Keep player,
-  account and host names out of committed docs. Debug commands require
+  hashes. Quit the game through its menu, never by killing it. One
+  exception, allowed by the owner on 2026-12-14: a crash-recovery test on a
+  dedicated test PC may kill the game, between `prep` and `restore` only.
+  Keep player, account and host names out of committed docs. Debug commands require
   `DebugTools=1`; see [debug tools](docs/DEVELOPMENT.md#debug-tools).
 - **Never commit** game files, saves, logs, credentials or local token files
   (`apitoken`, `sshpw`). The only binary asset is the project's own

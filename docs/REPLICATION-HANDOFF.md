@@ -1,135 +1,95 @@
 # Native engine replication: research handoff
 
-The shipped mod uses its own replication; a guest as an Unreal thin client
-is a separate, unsafe experiment in `src/coop/research.cpp`, behind
-`[Research]` options. Item 3 of the [co-op roadmap](COOP-ROADMAP.md) is a
-bounded spike to decide whether it becomes the long-term architecture. Complete run details, logs and earlier
-investigations are in the [research log](REPLICATION-RESEARCH.md).
+The shipped mod uses its own replication. A guest as an Unreal client of the
+host is a separate, unsafe experiment in `src/coop/research.cpp`, behind
+`[Research]` options. It is item 8 of the [co-op roadmap](COOP-ROADMAP.md):
+a budgeted spike with a gate, not the current architecture. This page holds
+the conclusions; run details are in the
+[research log](REPLICATION-RESEARCH.md).
+
+## State (2026-12-13)
+
+| Question | Answer | Evidence level |
+|---|---|---|
+| Can a guest join the host's world through the engine? | Yes, through `SteamNetDriver` with a matching Bend controller and pawn | Two PCs (October), one-PC Steam lab (December) |
+| Can it walk and look? | Yes with mouse and keyboard; walking was intermittent in a 10-minute hold. Gamepad: no | Two PCs (Run G), lab |
+| Does it see the host's enemies? | A proxy arrives and moves; health and tear-off replicate. It has no mesh and no animation, so nothing is visible | Lab and two PCs |
+| Can it fight? | Never exercised. Three combat attempts found no active AI | Lab |
+| Does the join show gameplay? | Yes, once the joining controller's ambient loading request is suppressed | Lab, one run |
+| Can it leave safely? | **No.** The guest loses its pawn and stays black instead of reaching the title menu | Lab |
+| Does the host survive a leave? | 50 s once, with the general generator reaper; a fault at `exe+0x59bb0e` once without it | Lab, one run each |
+| Missions, UI, interaction, saves, hordes, distance | Untested | — |
 
 ## What the experiments established
 
-- The game's default socket subsystem uses SteamSockets: `SteamNetDriver`
-  worked, while `IpNetDriver` failed to bind. The mod's Steam transport must
-  not drain packets while the engine owns P2P.
-- Loading a new map after startup crashed in Bend code. The experiment
-  substituted `MovePendingLevel`, retained the local Bend controller and used
-  spectator joining before spawning a compatible native pawn.
-- That transition cleared the guest's navigation system. The gated
-  `ClientNavigation=1` experiment recreated it and avoided the observed
-  crash; this is not proof of a generally safe transition.
-- With additional experimental pawn replication, possession, movement and
-  input changes, one paired run demonstrated mouse look and movement.
-  Gamepad input and player-0 side effects were not established.
-- A host enemy's movement replicated, but health did not until the
-  experimental health lifetime property was added. A later death replicated
-  health and tear-off but not the enemy's appearance or death presentation.
-  A separate AI/respawn probe crashed the host; its exact trigger was not
-  isolated.
-- **2026-12-04, `native-join` (one PC, two Steam accounts):** a joined
-  guest took over a host-spawned Bend pawn, walked intermittently during a
-  10-minute session, observed movement on a proxy near a debug-spawned enemy
-  and a proxy death state, then disconnected. Proximity did not prove identity.
-  In both runs the proxy had `SkeletalMesh=null` and `AnimInstance=null`,
-  so these checks did not show a visible enemy.
-  Both games reached their menu quits; the host had the known lab shutdown
-  crash and guest clean shutdown was unverified. No enemy combat was
-  exercised. The guest's original debug session ended at takeover, so its
-  saving block did not persist through the joined session, although the
-  pre-exit story-slot hashes were unchanged. The updated scenario rechecks
-  protection on the taken-over pawn and checks the original hashes after
-  exit. The first combat run attempted to rearm protection before the pawn
-  settled; the second rearmed it but observed no active AI. Neither verified
-  combat or continuous protection through takeover. A third run also found no
-  active AI after requesting ten swarmers; its host screenshot showed a
-  loading tip while the guest screenshot showed the game world. One image
-  does not establish whether the game or capture was stuck, or why the spawn
-  did not activate. A staged control then showed host gameplay before the
-  guest joined and loading screens after joining and takeover; the host
-  still reported a live pawn. A further control found an in-viewport host
-  loading widget and the host's own focused game window during the loading
-  images. W moved the host before joining, but did not move it after
-  takeover, where an obstruction was possible. A join trace found
-  construction of that widget, loading audio events and a local-controller
-  loading-level visibility event, but its aggregate counts do not establish
-  order or cause. Both games stuck on loading screens during cleanup; after
-  normal window-close requests their save hashes matched the baselines.
-  An ordered follow-up placed the widget construction inside the loading
-  level's BeginPlay chain, reached through an `ABendAmbientGenerator`
-  loading-screen request after the remote controller's BeginPlay. It did
-  not identify the generator instance or why loading persisted. Both games
-  again needed normal window-close requests, their post-exit save hashes
-  matched, the host had the known lab shutdown crash, and the guest's clean
-  exit was unverified. A further trace identified the host loading request as
-  occurring inside the joining controller's ambient generator Tick, with a
-  live Steam connection. Its later completion state and the guest's loading
-  source were not observed; both games again needed normal window-close
-  requests and post-exit hashes matched, with the same shutdown limitations.
-  A recovered follow-up found the same generator/controller association on
-  the guest and raw state 3 at first post-Tick and final samples on both
-  games. Each had only one Tick sample; state 3 has multiple possible
-  writers, so neither continuous ticking nor completion is established.
-  Both games exited after normal Alt-F4 requests; post-exit save hashes
-  matched and the stopped clones were archived. The supervisors reported zero
-  and no OS crash was recorded, but clean native shutdown remains unverified.
-  The pause control then measured `paused=0` and `global=1.0000` on both
-  games before and after joining despite the loading screens. On each, the
-  loading generator matched the world singleton during its two observed
-  ticks; after the pin, the world pointer matched the local generator. The
-  loading stack used actor dispatch, distinct from a separate `UWorld::Tick`
-  singleton call path, so the pin's causal role is unproven. After normal
-  Alt-F4 requests all post-exit save hashes matched; the guest had the known
-  Steam-thread SIGSEGV, while the host had no OS crash record. Both clean
-  shutdowns remain unverified. See the research log.
-  The next run found `IsActorTickEnabled=true` at both samples about 30 s
-  apart, but still only one Tick callback; after the pin, the world pointer
-  matched the local generator. This is consistent with redirected singleton
-  dispatch, not proof of cause. Keep the pin because it protects teardown.
-  The opt-in `trace-on`/`trace-off` diagnostic now tracks the local generator
-  and the generator correlated with loading-widget construction separately.
-  Its state samples include cumulative Tick-call counts and the last delta;
-  the final sample reports counts even when state did not change. The trace
-  attempts to hook each distinct ambient-generator vtable it encounters
-  through ProcessEvent, reports validation failures, and restores successful
-  hooks at trace-off. The 2026-12-07 trace after sandbox sign-in recorded
-  continued local-generator calls on both games. The loading-generator count
-  remained 1 on the guest, while the host's increased from 1 to 43; the
-  samples do not establish when the host's additional calls occurred
-  relative to the pin
-  ([evidence](REPLICATION-RESEARCH.md#native-loading-generator-tick-comparison-2026-12-07-one-pc-two-games-steam)).
-  A subsequent per-call trace recorded one host and nine guest loading
-  generator calls, all before the pin, followed by local-generator calls.
-  The guest's first call stack contained an actor dispatch return address,
-  and its next eight contained a singleton dispatch return address; this
-  agrees with the observed singleton associations. Stack candidates and
-  recorded calls do not prove complete dispatch coverage or why loading
-  persists, and this run cannot time the earlier host calls
-  ([evidence](REPLICATION-RESEARCH.md#native-loading-per-call-dispatch-trace-2026-12-07-one-pc-two-games-steam)).
-  Identify a teardown-safe test for continued loading-generator dispatch,
-  and separately test an unobstructed input path. Do not suppress the widget without
-  establishing why loading persists. The observed
-  teardown needed four fixes in `research.cpp`:
+- **Transport.** The default socket subsystem uses SteamSockets:
+  `SteamNetDriver` works, `IpNetDriver` fails to bind. The mod's own Steam
+  transport must not drain packets while the engine owns P2P.
+- **Map load.** Loading a new map after startup crashes in Bend code. The
+  experiment substitutes `MovePendingLevel`, keeps the local Bend controller
+  and joins as a spectator before spawning a native pawn. That clears the
+  guest's navigation system; `ClientNavigation=1` recreates it.
+- **Bend removed replication.** The character classes override
+  `GetLifetimeReplicatedProps` with an empty function, so pawns replicate
+  nothing after spawning. `PawnReplication=1` restores the stock
+  `ACharacter` list on ten vtables; `BendHealthReplication=1` adds Health.
+  The native Health and hit-info notifications are empty functions, so hit
+  reactions do not follow.
+- **Movement.** Bend moves by animation root motion, which the host does
+  not reproduce for a remote pawn. `ClientAuthoritativePosition=1` makes the
+  host trust the client.
+- **Player 0.** Input uses one static stack shared by all controllers, and
+  the camera, HUD, missions and many Blueprints read player 0. The
+  experiment skips the own controller's input, adopts its Blueprint input
+  components and promotes the taken-over controller to index 0. The side
+  effects of that promotion on HUD, minimap and menus are unchecked.
+- **Appearance.** A debug-spawned enemy's mesh and animation instance are
+  assigned locally on the host and do not reach the proxy
+  (`SkeletalMesh=null`, `AnimInstance=null`).
+- **Loading screen.** The joining controller's `ABendAmbientGenerator`
+  requests a loading screen on both games. Suppressing that one request
+  shows gameplay. Why the request never completes on its own is unknown.
+- **Teardown.** A leave needs all of these, and is still not safe:
   - `net-disconnect` keeps the guest's world for the `?closed` travel and
     only calls `UEngine::ShutdownWorldNetDriver` (`exe+0x2c0d870`); stock
     `LoadMap` of the same map faults in game-mode setup.
   - The `LoadMap` passthrough without a pending game prunes
     `PlayerControllerList` to the local controller.
-  - The host destroys the departed player's `AmbientSpawnGenerator`
-    (it caches the controller at `+0xcf0` and faults after garbage
-    collection) and any pawn left behind.
+  - The host destroys the `AmbientSpawnGenerator` of every departed remote
+    controller (it caches the controller at `+0xcf0` and faults after
+    garbage collection) and any pawn left behind.
   - Each `ABendPlayerController` stores its ambient spawner in one global
-    (`exe+0x4d4b028`) that `UWorld::Tick` uses; a joined controller
-    replaces the host's, so the research tick keeps it on the local
-    controller's spawner (`+0xab0`).
-  A general port must apply the same cleanup to every departing remote
-  controller, not only `net-possess` pawns.
+    (`exe+0x4d4b028`) that `UWorld::Tick` uses; the research tick keeps it
+    on the local controller's spawner (`+0xab0`).
 
-These are narrow research results, not working campaign co-op. Guest world
-authority, interaction, UI and mission behavior remain unresolved. Do not
-repeat the mismatched controller/pawn pairs: a plain `PlayerController` with
-the Bend pawn (Run A) fails Bend's controller cast, and a Bend controller
-with a generic `Character` pawn (Run B and the Character pawn fallback)
-leaves the Bend pawn cache null and crashed. Run C used the matching native
-pair. Do not treat a successful debug command as proof of player control.
+## Blockers, in order
+
+1. **Guest leave.** After `net-disconnect` the guest world is valid at
+   first, then `BendGameMode.GoToMainMenu` leaves no pawn and a black
+   screen. Clean exit and the guest's post-exit save hashes are unverified.
+2. **Host after a leave.** One 50-second survival does not prove the
+   reaper is the cause; `exe+0x59bb0e` (null read during subobject
+   construction) has no confirmed trigger.
+3. **Save protection through takeover.** The guest's debug saving block
+   ended at takeover in the first runs; continuous protection is unproven.
+4. **A visible enemy.** No proxy has had a mesh or an animation.
+
+## What a full port would still need
+
+Native join gives transport, actor channels and movement. It does not give
+gameplay sync, because Bend's classes carry no replicated state or RPCs.
+Each of these needs its own patch or channel, as in the mod-owned design:
+enemy appearance and animation, hit reactions and death presentation,
+weapons and aiming, guest damage to enemies, interaction prompts, mission
+and objective state, cutscenes, HUD and menus for a non-zero player, Steam
+Input for the guest, vehicles, hordes (crowd components are not actors),
+and streaming around a second player.
+
+These are narrow research results, not working campaign co-op. Do not
+repeat the mismatched pairs: a plain `PlayerController` with the Bend pawn
+(Run A) fails Bend's controller cast, and a Bend controller with a generic
+`Character` pawn (Run B) leaves the Bend pawn cache null and crashed. Do
+not treat a successful debug command as proof of player control.
 
 ## Code and tools
 
@@ -152,9 +112,15 @@ logs outside the repository, and restore and verify hashes after each run.
 ## If resuming this research
 
 Start from the run evidence, not old commands or machine state. Isolate one
-failure or subsystem per test, retain matching replication layouts on both
-peers, and validate movement, gameplay and teardown independently. Follow the
-roadmap item's question and stop rule rather than open-ended probing.
+failure or subsystem per test, keep matching replication layouts on both
+peers, and validate movement, gameplay and teardown independently.
+
+The roadmap gives this spike three more live runs. **Gate to continue:** in
+two consecutive runs the guest joins, walks for ten minutes, leaves to a
+verified title menu, loads its own save with unchanged hashes, and the host
+survives. Do not rerun `native-loading-suppress`, `native-disconnect-cleanup`
+or any loading-screen trace without a new written hypothesis. If the budget
+is spent without passing the gate, record the blocker here and stop.
 
 ## Follow-up gates toward campaign co-op
 
