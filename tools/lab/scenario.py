@@ -4147,7 +4147,7 @@ def scenario_standin(lab: Lab, checks: Checks) -> None:
 
 def scenario_pool_enemies(lab: Lab, checks: Checks) -> None:
     """Enemies from the game's own spawn pool are shown whole on the guest; the screenshots need a human look."""
-    stand_ins = "Research.PawnEnemies=1" in EXTRA_CONFIG
+    stand_ins = "Research.PawnEnemies=0" not in EXTRA_CONFIG
     if not start_host(lab, checks) or not start_guest(lab, checks):
         return
     if not check_joined(lab, checks, "host", "guest", "join"):
@@ -4170,6 +4170,13 @@ def scenario_pool_enemies(lab: Lab, checks: Checks) -> None:
         guest_debug, _ = lab.debug("guest", "begin")
         if guest_debug:
             lab.debug("guest", "god-on")
+            # Injected keys do not reach a joined guest on one test PC; this is the walk that needs no keys.
+            before = (lab.snapshot("guest") or {}).get("pos", [0, 0])[:2]
+            walk_ok, walk_text = lab.debug("guest", "net-walk")
+            time.sleep(4)
+            after = (lab.snapshot("guest") or {}).get("pos", [0, 0])[:2]
+            moved = math.dist(before, after)
+            checks.check("guest walks by debug command", walk_ok and moved > 100, f"moved {moved:.0f} cm; {walk_text}")
         ok, text = lab.debug("host", "spawn-horde", "arcade SwarmerPawn 10", timeout=40)
         checks.check("the spawn pool accepts ten Swarmers",
                      ok and spawn_horde_accepted(lab.log_text("host")[host_mark:], 10), text)
@@ -4178,8 +4185,10 @@ def scenario_pool_enemies(lab: Lab, checks: Checks) -> None:
         shown = lab.wait_for("guest", lambda s: s.get("enemies", {}).get("replicas", 0) >= 8, timeout=40, interval=2)
         checks.check("guest shows at least eight of them", shown is not None,
                      f"replicas {(lab.snapshot('guest') or {}).get('enemies', {}).get('replicas')}")
-        # Escalated Swarmers close in on the players; no camera move is needed (placing the guest by a replica
-        # dropped it through a slope, 2026-12-14).
+        # The guest regroups with the host, where escalated Swarmers gather. The lab camera still showed no
+        # enemy afterwards (2026-12-14), so these shots are not a visual check; the logs are.
+        ok, text = lab.debug("guest", "teleport", timeout=20)
+        checks.check("guest teleports to the host", ok, text)
         time.sleep(6)
         lab.shot("guest", "pool-enemies")
         lab.shot("host", "pool-enemies")
@@ -4192,6 +4201,8 @@ def scenario_pool_enemies(lab: Lab, checks: Checks) -> None:
             checks.check("guest spawns Swarmer stand-ins", spawned >= 8, f"{spawned} stand-ins")
             checks.check("every Swarmer stand-in gets the owner's look", spawned > 0 and looks >= spawned,
                          f"{looks} looks for {spawned} stand-ins")
+            dressed = len(re.findall(r"enemies: enemy stand-in materials applied", guest_log))
+            checks.check("guest applies the owner's materials to stand-ins", dressed >= 8, f"{dressed} stand-ins")
         else:
             applied = len(re.findall(r"enemies: enemy replica materials applied", guest_log))
             checks.check("guest applies the owner's materials to enemy replicas", applied >= 8, f"{applied} replicas")
@@ -4483,7 +4494,7 @@ def scenario_horde(lab: Lab, checks: Checks) -> None:
         host_probe_log = lab.log_text("host")[host_mark:]
         guest_probe_log = lab.log_text("guest")[guest_mark:]
         blocked_hits = re.findall(
-            r"partner stand-in took [\d.]+; not forwarded \(no streamed enemy targeting it\)", host_probe_log
+            r"partner stand-in took [\d.]+[^;]*; not forwarded \(no streamed enemy targeting it\)", host_probe_log
         )
         guest_lines = guest_probe_log.splitlines()
         replica_lines = [i for i, line in enumerate(guest_lines)

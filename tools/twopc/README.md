@@ -94,6 +94,9 @@ different row selected turns `enter` into another action.
   menu. Quit through the menu rather than killing the process, so no save is
   cut off mid-write. The one exception is a crash-recovery test: the owner
   allowed killing the game for it, between `prep` and `restore` only.
+- **`kill PC LABEL`** is that exception: it sends SIGKILL to the real
+  install's game and refuses unless `LABEL` has a backup that is not yet
+  restored.
 
 "Running" means the real install's `DaysGone.exe` only; headless lab clones
 on the same PC are ignored.

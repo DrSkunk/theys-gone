@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs on a Linux/Proton test PC; twopc.sh copies it there and calls it over ssh.
-# Commands: prep LABEL ASI | restore LABEL | launch | quit-wait [SECONDS] | keys STEP... |
+# Commands: prep LABEL ASI | restore LABEL | launch | quit-wait [SECONDS] | kill LABEL | keys STEP... |
 #           shot OUT.png | log [REGEX] | status | ini LINE... | debug COMMAND [ARG] [TIMEOUT] | cat FILE | wait-log REGEX [SECONDS]
 set -euo pipefail
 APP=1259420
@@ -12,7 +12,10 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 
 # Only the real install counts: headless lab clones (tools/lab) run their own DaysGone.exe elsewhere.
-running() { pgrep -f '[c]ommon/Days Gone/BendGame/Binaries/Win64/DaysGone.exe' >/dev/null; }
+# Under Proton the game's own process has a Windows path (backslashes); only its launch wrappers have the
+# Linux one. Matching the wrappers alone reported "not running" for a live game once they were gone.
+GAME_PROCESS='[c]ommon[/\\]Days Gone[/\\]BendGame[/\\]Binaries[/\\]Win64[/\\]DaysGone\.exe'
+running() { pgrep -f "$GAME_PROCESS" >/dev/null; }
 die() { echo "remote: $*" >&2; exit 1; }
 backup_dir() {
     case "$1" in ''|*[!A-Za-z0-9._-]*) die "label must be letters, digits, '.', '_' or '-'" ;; esac
@@ -97,6 +100,17 @@ launch)
     for _ in $(seq 1 60); do running && { echo "started"; exit 0; }; sleep 1; done
     die "the game did not start within 60 s"
     ;;
+kill)
+    # Crash-recovery tests only: the owner allows this between prep and restore.
+    [ $# -eq 1 ] || die "usage: kill LABEL"
+    B="$(backup_dir "$1")"
+    [ -f "$B/Saved.tar" ] || die "no backup at $B: kill is only allowed after prep"
+    [ -e "$B/after" ] && die "$B is already restored"
+    running || die "the game is not running"
+    pkill -9 -f "$GAME_PROCESS" || true
+    for _ in $(seq 1 20); do running || { echo "killed"; exit 0; }; sleep 1; done
+    die "still running 20 s after SIGKILL"
+    ;;
 quit-wait)
     seconds="${1:-60}"
     for _ in $(seq 1 "$seconds"); do running || { echo "exited"; exit 0; }; sleep 1; done
@@ -151,7 +165,12 @@ wait-log)
     die "no log line matched '$1' within ${2:-60} s"
     ;;
 status)
-    running && echo "game: running" || echo "game: not running"
+    if running; then
+        # The process names show whether the game itself matched, not only its launch wrappers.
+        echo "game: running ($(pgrep -f "$GAME_PROCESS" | xargs -r ps -o comm= -p | sort | uniq -c | xargs))"
+    else
+        echo "game: not running"
+    fi
     [ -f "$GAME/TheysGone.asi" ] && echo "asi: $(sha256sum "$GAME/TheysGone.asi" | cut -c1-16)"
     [ -f "$GAME/TheysGone.ini" ] && echo "ini: present" || echo "ini: none"
     # The log is from the last game start, which may predate the installed ASI.

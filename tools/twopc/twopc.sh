@@ -13,6 +13,7 @@
 #   shot PC OUT.png          screenshot the PC's screen into a local file
 #   log PC [REGEX [N]]       last N (20) TheysGone.log lines, optionally filtered
 #   quit-wait PC [SECONDS]   wait until the game has exited
+#   kill PC LABEL            crash-recovery tests only: SIGKILL the game; refused unless LABEL is prepped and not restored
 #   ini PC LINE...           write TheysGone.ini for this run (after prep), e.g. '[Coop]' DebugTools=1
 #   debug PC COMMAND [ARG] [TIMEOUT]   send a debug command (needs DebugTools=1) and print the reply
 #   cat PC FILE              print a plugin output file, e.g. TheysGone-snapshot.json
@@ -59,7 +60,7 @@ for pc in $(pcs "$which"); do
         $SCP -q "$(target "$pc"):/tmp/theys-gone-shot.png" "$out"
         echo "$out"
         ;;
-    status|restore|launch|keys|log|quit-wait|ini|debug|cat|wait-log)
+    status|restore|launch|keys|log|quit-wait|kill|ini|debug|cat|wait-log)
         remote "$pc" "$cmd" "$@"
         ;;
     *) die "unknown command '$cmd'" ;;
