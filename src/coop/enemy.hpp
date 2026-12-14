@@ -111,7 +111,7 @@ inline bool DecodeEnemyInfo(const char* data, int len, EnemyInfoPacket& out) {
 // A companion's runtime look: the base material asset of each slot of one of its meshes. The host builds
 // MaterialInstanceDynamics at runtime, so the meshes alone render with empty slots on the other game.
 constexpr uint32_t kEnemyMaterialsMagic = 0x544D4D44; // "DMMT"
-constexpr uint16_t kEnemyMaterialsVersion = 1;
+constexpr uint16_t kEnemyMaterialsVersion = 2; // 2: material paths are compact (see CompactObjectPath)
 constexpr size_t kEnemyMaterialSlots = 8;
 constexpr size_t kEnemyMaterialPathLength = 120;
 constexpr size_t kEnemyMaterialScalars = 2; // runtime scalar parameters per slot (such as HC_ON)
@@ -171,6 +171,90 @@ inline bool DecodeEnemyMaterials(const char* data, int len, EnemyMaterialsPacket
     return true;
 }
 
+// The full runtime scalar set of one or more slots of a mesh. A Swarmer's skin and clothing colours are scalars
+// such as "LUT Index Offset" and "Fabric 1  Randomize Pattern/Color Choice (1,2,3,4)": too long, and too many,
+// for the two short names a DMMT slot holds; without them heads render grey. Slots that share one set share a
+// packet. Variable length: only the used entries travel.
+constexpr uint32_t kEnemyScalarsMagic = 0x43534D44; // "DMSC"
+constexpr uint16_t kEnemyScalarsVersion = 1;
+constexpr size_t kEnemyScalarSetSize = 16;
+constexpr size_t kEnemyLongScalarNameLength = 64;
+
+#pragma pack(push, 1)
+struct EnemyScalarsPacket {
+    uint32_t magic;
+    uint16_t version;
+    uint8_t slotMask; // bit i: the set applies to slot i
+    uint8_t count;
+    uint32_t session, entity;
+    char mesh[kEnemyPathLength];
+    struct Entry {
+        char name[kEnemyLongScalarNameLength];
+        float value;
+    } entry[kEnemyScalarSetSize];
+};
+static_assert(sizeof(EnemyScalarsPacket) <= 1472, "DMSC must fit one UDP datagram");
+#pragma pack(pop)
+
+inline size_t EnemyScalarsSize(uint8_t count) {
+    return offsetof(EnemyScalarsPacket, entry) + count * sizeof(EnemyScalarsPacket::Entry);
+}
+inline bool ValidLongScalarName(const char* name, size_t n) {
+    if (!n || n >= kEnemyLongScalarNameLength || (n == 4 && std::memcmp(name, "None", 4) == 0)) return false;
+    for (size_t c = 0; c < n; ++c)
+        if (name[c] < 0x20 || name[c] > 0x7e) return false;
+    return true;
+}
+inline bool DecodeEnemyScalars(const char* data, int len, EnemyScalarsPacket& out) {
+    if (len < static_cast<int>(EnemyScalarsSize(1)) || len > static_cast<int>(sizeof out)) return false;
+    out = EnemyScalarsPacket{};
+    std::memcpy(&out, data, len);
+    if (out.magic != kEnemyScalarsMagic || out.version != kEnemyScalarsVersion || !out.entity || !out.slotMask ||
+        !out.count || out.count > kEnemyScalarSetSize || len != static_cast<int>(EnemyScalarsSize(out.count)) ||
+        !ValidObjectPath(out.mesh, kEnemyPathLength, false))
+        return false;
+    for (size_t i = 0; i < out.count; ++i) {
+        size_t n = strnlen(out.entry[i].name, kEnemyLongScalarNameLength);
+        if (!ValidLongScalarName(out.entry[i].name, n) || !std::isfinite(out.entry[i].value)) return false;
+    }
+    return true;
+}
+// Returns the datagram length, or 0 when nothing valid is left to send.
+inline size_t EncodeEnemyScalars(uint32_t session, uint32_t entity, const std::string& mesh, uint8_t slotMask,
+                                 const std::vector<EnemyMaterialScalar>& scalars, EnemyScalarsPacket& out) {
+    out = EnemyScalarsPacket{};
+    out.magic = kEnemyScalarsMagic;
+    out.version = kEnemyScalarsVersion;
+    out.slotMask = slotMask;
+    out.session = session;
+    out.entity = entity;
+    if (mesh.size() >= kEnemyPathLength) return 0;
+    std::memcpy(out.mesh, mesh.data(), mesh.size());
+    for (const auto& s : scalars) {
+        if (out.count == kEnemyScalarSetSize) break;
+        if (!ValidLongScalarName(s.name.c_str(), s.name.size()) || !std::isfinite(s.value)) continue;
+        std::memcpy(out.entry[out.count].name, s.name.data(), s.name.size());
+        out.entry[out.count++].value = s.value;
+    }
+    EnemyScalarsPacket check;
+    size_t size = EnemyScalarsSize(out.count);
+    return DecodeEnemyScalars(reinterpret_cast<const char*>(&out), static_cast<int>(size), check) ? size : 0;
+}
+
+// "/Game/A/mi_x.mi_x" names the asset twice, and some Swarmer shirt materials then pass the 119 characters a
+// slot holds. A path whose asset is named after its package travels as "/Game/A/mi_x." instead.
+inline std::string CompactObjectPath(const std::string& path) {
+    size_t dot = path.rfind('.'), slash = path.rfind('/');
+    if (dot == std::string::npos || slash == std::string::npos || slash > dot || dot + 1 == path.size()) return path;
+    if (path.compare(slash + 1, dot - slash - 1, path, dot + 1, std::string::npos) != 0) return path;
+    return path.substr(0, dot + 1);
+}
+inline std::string ExpandObjectPath(const std::string& path) {
+    size_t slash = path.rfind('/');
+    if (path.empty() || path.back() != '.' || slash == std::string::npos || slash + 2 > path.size()) return path;
+    return path + path.substr(slash + 1, path.size() - slash - 2);
+}
+
 inline bool EncodeEnemyMaterials(uint32_t session, uint32_t entity, const std::string& mesh,
                                  const std::vector<std::string>& materials, EnemyMaterialsPacket& out,
                                  const std::vector<std::vector<EnemyMaterialScalar>>& scalars = {}) {
@@ -181,8 +265,9 @@ inline bool EncodeEnemyMaterials(uint32_t session, uint32_t entity, const std::s
     out.entity = entity;
     if (mesh.size() >= kEnemyPathLength) return false;
     std::memcpy(out.mesh, mesh.data(), mesh.size());
-    for (const auto& m : materials) {
+    for (const auto& full : materials) {
         if (out.slots == kEnemyMaterialSlots) break;
+        std::string m = CompactObjectPath(full);
         bool kept = m.size() < kEnemyMaterialPathLength;
         if (kept) std::memcpy(out.material[out.slots], m.data(), m.size());
         size_t k = 0;
@@ -214,7 +299,7 @@ inline bool EncodeEnemyInfo(uint32_t session, uint32_t entity, const std::vector
     return DecodeEnemyInfo(reinterpret_cast<const char*>(&out), sizeof out, check);
 }
 
-// Pawn stand-ins (experimental, [Research] PawnEnemies=1 on both sides): instead of bone poses, the owner
+// Pawn stand-ins (the default; [Research] PawnEnemies=0 on either side falls back to bone poses): the owner
 // sends what a native client would get for an AI pawn. Each update carries the movement and the AI's move
 // request, which drive the receiver's own copy of the pawn's anim graph, and the anim state. One-off
 // animations (attacks, grapples), the pawn's class and its death are events.

@@ -568,7 +568,19 @@ void TestEnemy() {
                                        "/Game/x/" + std::string(200, 'a') + ".b"};
     assert(EncodeEnemyMaterials(3, 9, paths[0], materials, mats));
     assert(DecodeEnemyMaterials(reinterpret_cast<const char*>(&mats), sizeof mats, matsDecoded) && matsDecoded.slots == 3 &&
-           std::string(matsDecoded.material[0]) == materials[0] && !matsDecoded.material[1][0] && !matsDecoded.material[2][0]);
+           ExpandObjectPath(matsDecoded.material[0]) == materials[0] && !matsDecoded.material[1][0] &&
+           !matsDecoded.material[2][0]);
+    // A path that names its asset after its package travels without the repeat, so long ones still fit.
+    assert(CompactObjectPath("/Game/a/mi_x.mi_x") == "/Game/a/mi_x." && ExpandObjectPath("/Game/a/mi_x.") == "/Game/a/mi_x.mi_x");
+    assert(CompactObjectPath("/Game/a/mi_x.other") == "/Game/a/mi_x.other" && ExpandObjectPath("/Game/a/mi_x.other") == "/Game/a/mi_x.other");
+    assert(CompactObjectPath("").empty() && ExpandObjectPath("").empty() && CompactObjectPath("/Game/a.") == "/Game/a.");
+    std::string longName = "mi_swarmer_buttonup_ls_horizontalstripes_03";
+    std::string longPath = "/Game/Characters/Freaker/Swarmer/parts/up/materials/" + longName + "." + longName;
+    assert(longPath.size() >= kEnemyMaterialPathLength);
+    assert(EncodeEnemyMaterials(3, 9, paths[0], {longPath}, mats) &&
+           DecodeEnemyMaterials(reinterpret_cast<const char*>(&mats), sizeof mats, matsDecoded) &&
+           ExpandObjectPath(matsDecoded.material[0]) == longPath);
+    assert(EncodeEnemyMaterials(3, 9, paths[0], materials, mats));
     auto badMats = mats;
     badMats.material[5][0] = '/'; // past the declared slot count
     assert(!DecodeEnemyMaterials(reinterpret_cast<const char*>(&badMats), sizeof badMats, matsDecoded));
@@ -587,6 +599,26 @@ void TestEnemy() {
     badMats = mats;
     std::memcpy(badMats.scalarName[0][0], "bad name", 9);
     assert(!DecodeEnemyMaterials(reinterpret_cast<const char*>(&badMats), sizeof badMats, matsDecoded));
+    // Full scalar sets: long names with spaces travel; unusable entries are skipped; the length must match.
+    EnemyScalarsPacket set, setDecoded;
+    std::vector<EnemyMaterialScalar> fullSet{{"LUT Index Offset", 858.f},
+                                             {"Fabric 1  Randomize Pattern/Color Choice (1,2,3,4)", 0.719f},
+                                             {"None", 1.f}, {std::string(64, 'x'), 1.f}, {"bad\tname", 1.f}, {"HC_ON", 0.f}};
+    size_t setSize = EncodeEnemyScalars(3, 9, paths[0], 0x06, fullSet, set);
+    assert(setSize == EnemyScalarsSize(3) && setSize < sizeof set);
+    assert(DecodeEnemyScalars(reinterpret_cast<const char*>(&set), static_cast<int>(setSize), setDecoded) &&
+           setDecoded.count == 3 && setDecoded.slotMask == 0x06 && setDecoded.entity == 9 &&
+           std::string(setDecoded.entry[1].name) == fullSet[1].name && setDecoded.entry[0].value == 858.f &&
+           std::string(setDecoded.entry[2].name) == "HC_ON");
+    assert(!DecodeEnemyScalars(reinterpret_cast<const char*>(&set), static_cast<int>(setSize) - 1, setDecoded));
+    assert(!DecodeEnemyScalars(reinterpret_cast<const char*>(&set), static_cast<int>(sizeof set), setDecoded));
+    assert(!EncodeEnemyScalars(3, 9, paths[0], 0, fullSet, set) && !EncodeEnemyScalars(3, 9, paths[0], 1, {}, set));
+    assert(!EncodeEnemyScalars(3, 0, paths[0], 1, fullSet, set));
+    std::vector<EnemyMaterialScalar> manySet(20, {"A", 1.f});
+    assert(EncodeEnemyScalars(3, 9, paths[0], 1, manySet, set) == sizeof set && set.count == kEnemyScalarSetSize);
+    auto badSet = set;
+    badSet.entry[2].name[0] = 0;
+    assert(!DecodeEnemyScalars(reinterpret_cast<const char*>(&badSet), sizeof badSet, setDecoded));
 
     // Face/finger subtrees are dropped without orphaning any streamed bone.
     std::vector<std::string> names{"Align", "hips", "spine", "neck", "Head", "face_root", "face_lip_l", "jaw",

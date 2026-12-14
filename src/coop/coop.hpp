@@ -23,7 +23,7 @@ struct Config {
     bool menuDiscovery = false;    // F6 dumps native menu classes and live widget references
     bool hostSave = true; // host shares its save; a guest plays it in a sandbox so its own saves stay untouched
     bool debugTools = false;
-    bool pawnEnemies = false; // [Research] PawnEnemies: show enemies as pawn stand-ins when the peer does too
+    bool pawnEnemies = true; // enemies as pawn stand-ins when the peer does too; [Research] PawnEnemies=0 turns it off
     bool crowdDisplay = false; // [Research] CrowdDisplay: experimental, display-only crowd replicas
     bool companionResourceTrace = false; // [Research] CompanionResourceTrace: observe story-companion mesh ownership
     bool debugInMissions = false; // [Research] DebugInMissions: debug sessions also during missions (lab saves only)

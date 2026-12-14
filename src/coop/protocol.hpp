@@ -26,7 +26,7 @@ enum StateFlags : uint16_t {
     kHostSave = 1 << 12,      // the guest plays the host's save in a sandbox
     kObjectiveSync = 1 << 13, // completed objectives are shared live
     kFreeRoam = 1 << 14,      // distant players simulate the enemies around them
-    // Both: this machine runs [Research] PawnEnemies (enemies as pawn stand-ins); used only when both set it.
+    // Both: this machine shows enemies as pawn stand-ins (the default); used only when both set it.
     kPawnEnemies = 1 << 15,
 };
 

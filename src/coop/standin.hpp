@@ -1,4 +1,4 @@
-// Experimental ([Research] PawnEnemies=1): enemies shown on the other machine as pawns of their own class,
+// Enemies shown on the other machine as pawns of their own class (the default since 2026-12-14),
 // driven the way a native client drives an AI pawn it does not simulate. The owner reads movement, the AI's
 // move request, the anim state and one-off animations; the receiver spawns the pawn class without AI or
 // collision and feeds it. See the research log (pawn mirror entries, 2026-11-06/07).

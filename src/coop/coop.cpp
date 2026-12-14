@@ -340,6 +340,7 @@ bool AcceptEnemies(double now);
 void ReceiveEnemyPose(const PosePacket& packet, double now);
 void ReceiveEnemyInfo(const char* data, int len, double now);
 void ReceiveEnemyMaterials(const char* data, int len, double now);
+void ReceiveEnemyScalars(const char* data, int len, double now);
 struct EnemySource;
 struct EnemyReplica;
 bool PawnEnemiesActive();
@@ -362,6 +363,7 @@ void ReceiveEnemyMotion(const char* data, int len, double now);
 void ReceiveEnemyEvent(const char* data, int len, double now);
 bool UpdateStandIn(UObject* pawn, uint32_t entity, EnemyReplica& r, const FVector& origin, double senderMs, double now);
 void SendCompanionMaterials(const EnemySource& e);
+std::string CompanionObjectChain(UObject* object);
 void ApplyReplicaMaterials(EnemyReplica& r);
 bool LookAtCompanion();
 void ProbeCompanionMaterials();
@@ -1599,6 +1601,10 @@ void ReceivePose(const char* data, int len, double now) {
     }
     if (magic == kEnemyMaterialsMagic) {
         ReceiveEnemyMaterials(data, len, now);
+        return;
+    }
+    if (magic == kEnemyScalarsMagic) {
+        ReceiveEnemyScalars(data, len, now);
         return;
     }
     if (magic == kEnemyHitMagic) {
@@ -3804,7 +3810,10 @@ struct EnemyReplica {
         }
     };
     std::unordered_map<std::string, std::vector<Slot>> materials; // mesh path -> slots
+    // mesh path -> per slot, the owner's full scalar set (DMSC); replaces the slot's short list when present
+    std::unordered_map<std::string, std::array<std::vector<EnemyMaterialScalar>, kEnemyMaterialSlots>> scalarSets;
     bool materialsPending = false; // some slots still to apply (loading, or a new list arrived)
+    double lastMaterialApply = -10;
     FVector at{}; // feet, in local engine coordinates
     // [Research] PawnEnemies: a pawn of the owner's class replaces the poseable mesh once the class is loaded.
     std::string pawnClass;
@@ -4338,8 +4347,7 @@ bool SharedEnemy(UObject* ai, UObject* player) {
 // one. A visible freaker pawn without a controller is a horde member in play.
 bool ParkedPawn(UObject* ai) {
     static UObject* freakerPawn = FindClass("BendFreakerPawn");
-    // Unproven against a live horde, so normal play keeps the old rule (no controller means pooled) unless the
-    // [Research] PawnEnemies experiment is on.
+    // With stand-ins off ([Research] PawnEnemies=0) the old rule applies: no controller means pooled.
     if (!g_cfg.pawnEnemies) return !IsLive(Prop(ai, "Controller"));
     bool hidden = false;
     if (GetBoolProp(ai, "bHidden", hidden) && hidden) return true;
@@ -5098,7 +5106,10 @@ void SendEnemy(EnemySource& e, const FVector& origin, uint32_t timeMs, double no
     // An enemy's head and parts get their materials at spawn, so its meshes alone render with the engine's
     // default material. Enemies repeat less often than companions: each mesh is one 1.4 kB packet. A replica
     // rebuilt on the other machine has lost its list; at 15 s one head stayed grey (two PCs, 2026-12-14).
-    if (!acknowledged && now - e.lastMaterials >= (e.friendly || e.materialSends < 3 ? 2.0 : 5.0)) {
+    // An acknowledged stand-in dresses itself from its look, but picks its own random shirt and colours, so
+    // it gets the lists too, less often once it has had three.
+    double materialInterval = e.friendly || e.materialSends < 3 ? 2.0 : acknowledged ? 15.0 : 5.0;
+    if (now - e.lastMaterials >= materialInterval) {
         e.lastMaterials = now;
         ++e.materialSends;
         SendCompanionMaterials(e);
@@ -5534,6 +5545,28 @@ void SendCompanionMaterials(const EnemySource& e) {
         EnemyMaterialsPacket packet;
         if (EncodeEnemyMaterials(g_session, e.entity, mesh, materials, packet, scalars))
             g_net->SendRaw(&packet, sizeof packet);
+        // Sets the list above cannot carry (long names, more than two entries) go out whole, one packet per
+        // distinct set.
+        auto same = [](const std::vector<EnemyMaterialScalar>& a, const std::vector<EnemyMaterialScalar>& b) {
+            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const auto& x, const auto& y) {
+                return x.name == y.name && x.value == y.value;
+            });
+        };
+        uint8_t sent = 0;
+        for (size_t slot = 0; slot < scalars.size(); ++slot) {
+            const auto& set = scalars[slot];
+            bool carried = set.size() <= kEnemyMaterialScalars && std::all_of(set.begin(), set.end(), [](const auto& x) {
+                return ValidScalarName(x.name.c_str(), x.name.size());
+            });
+            if ((sent & (1u << slot)) || materials[slot].empty() || set.empty() || carried) continue;
+            uint8_t mask = 0;
+            for (size_t other = slot; other < scalars.size(); ++other)
+                if (!materials[other].empty() && same(set, scalars[other])) mask |= static_cast<uint8_t>(1u << other);
+            sent |= mask;
+            EnemyScalarsPacket full;
+            if (size_t size = EncodeEnemyScalars(g_session, e.entity, mesh, mask, set, full))
+                g_net->SendRaw(&full, static_cast<int>(size));
+        }
     }
 }
 
@@ -5548,7 +5581,7 @@ void ReceiveEnemyMaterials(const char* data, int len, double now) {
     if (it == g_enemyReplicas.end()) return;
     std::vector<EnemyReplica::Slot> materials(packet.slots);
     for (int i = 0; i < packet.slots; ++i) {
-        materials[i].path = packet.material[i];
+        materials[i].path = ExpandObjectPath(packet.material[i]);
         for (size_t k = 0; k < kEnemyMaterialScalars && packet.scalarName[i][k][0]; ++k)
             materials[i].scalars.push_back({packet.scalarName[i][k], packet.scalarValue[i][k]});
     }
@@ -5559,18 +5592,54 @@ void ReceiveEnemyMaterials(const char* data, int len, double now) {
     }
 }
 
+void ReceiveEnemyScalars(const char* data, int len, double now) {
+    EnemyScalarsPacket packet;
+    if (!DecodeEnemyScalars(data, len, packet) || packet.session != g_peer.session || !g_peer.session) {
+        ++g_enemyStats.rejected;
+        return;
+    }
+    if (!AcceptEnemies(now)) return;
+    auto it = g_enemyReplicas.find(packet.entity);
+    if (it == g_enemyReplicas.end()) return;
+    std::vector<EnemyMaterialScalar> set;
+    for (size_t i = 0; i < packet.count; ++i) set.push_back({packet.entry[i].name, packet.entry[i].value});
+    auto& slots = it->second.scalarSets[packet.mesh];
+    for (size_t slot = 0; slot < kEnemyMaterialSlots; ++slot) {
+        if (!(packet.slotMask & (1u << slot))) continue;
+        auto& current = slots[slot];
+        bool same = current.size() == set.size();
+        for (size_t i = 0; same && i < set.size(); ++i)
+            same = current[i].name == set[i].name && current[i].value == set[i].value;
+        if (same) continue;
+        current = set;
+        it->second.materialsPending = true;
+    }
+}
+
 // Guest: sets the host's slot materials on a companion replica, loading missing ones; retried until all are set.
 void ApplyReplicaMaterials(EnemyReplica& r) {
     static UObject* materialClass = FindClass("MaterialInterface");
     bool pending = false;
     std::vector<UObject*> components{r.pose};
     components.insert(components.end(), r.parts.begin(), r.parts.end());
+    if (IsLive(r.standIn.pawn)) {
+        // A stand-in is a real pawn: its own mesh components (body and look parts) take the lists.
+        components.clear();
+        Call parts(r.standIn.pawn, "GetComponentsByClass");
+        if (parts.set("ComponentClass", C.skelMeshComponent).invoke()) {
+            struct Array { UObject** data; int32_t count, capacity; } list = parts.get<Array>("ReturnValue");
+            for (int32_t i = 0; list.data && i < list.count && i < 32; ++i) components.push_back(list.data[i]);
+        }
+    }
     for (auto component : components) {
         if (!IsLive(component)) continue;
         auto found = r.materials.find(AssetPath(Prop(component, "SkeletalMesh")));
         if (found == r.materials.end()) continue;
+        auto sets = r.scalarSets.find(found->first);
         for (size_t slot = 0; slot < found->second.size(); ++slot) {
-            const auto& [path, scalars] = found->second[slot];
+            const auto& path = found->second[slot].path;
+            bool full = sets != r.scalarSets.end() && slot < kEnemyMaterialSlots && !sets->second[slot].empty();
+            const auto& scalars = full ? sets->second[slot] : found->second[slot].scalars;
             if (path.empty()) continue;
             auto material = FindLoadedObject(path.c_str(), materialClass);
             if (!material) {
@@ -5601,9 +5670,23 @@ void ApplyReplicaMaterials(EnemyReplica& r) {
             }
         }
     }
-    if (r.materialsPending && !pending)
-        Log("enemies: %s replica materials applied (%d meshes)", r.friendly ? "companion" : "enemy",
-            static_cast<int>(r.materials.size()));
+    if (r.materialsPending && !pending) {
+        Log("enemies: %s %s materials applied (%d meshes)", r.friendly ? "companion" : "enemy",
+            IsLive(r.standIn.pawn) ? "stand-in" : "replica", static_cast<int>(r.materials.size()));
+        // "Applied" only means nothing is still loading. A mesh with no list from the owner, or a slot the owner
+        // could not name, keeps the engine's grey default; say which, once per list.
+        for (auto component : components) {
+            if (!IsLive(component)) continue;
+            auto mesh = AssetPath(Prop(component, "SkeletalMesh"));
+            auto found = r.materials.find(mesh);
+            int unnamed = 0;
+            if (found != r.materials.end())
+                for (const auto& slot : found->second) unnamed += slot.path.empty();
+            if (found == r.materials.end() || unnamed)
+                Log("enemies: replica mesh %s keeps default materials (%s, %d unnamed slots)", mesh.c_str(),
+                    found == r.materials.end() ? "no list from the owner" : "listed", unnamed);
+        }
+    }
     r.materialsPending = pending;
 }
 
@@ -5969,8 +6052,8 @@ struct PartnerProxy {
 } g_proxy;
 constexpr float kProxyMaxStrike = 400.f; // larger drops are engine resets, not hits
 
-// [Research] PawnEnemies: both machines opted in. The owner keeps sending poses as well, for a receiver
-// that cannot load the pawn class.
+// Both machines show enemies as pawn stand-ins (the default). The owner sends poses only until the receiver
+// acknowledges its stand-in, for a receiver that cannot load the pawn class.
 bool PawnEnemiesActive() { return g_cfg.pawnEnemies && (g_peer.flags & kPawnEnemies); }
 
 uint32_t g_standInSequence = 0;
@@ -6068,8 +6151,10 @@ void ReceiveEnemyEvent(const char* data, int len, double now) {
     }
     if (event.kind == kEnemyEventLook) {
         if (auto replica = ReplicaFor(event.entity); replica && replica->look != event.path) {
+            // The owner may pick the look after the pawn first streams, so a later one replaces it.
             replica->look = event.path;
             replica->lookLogged = false;
+            replica->standIn.lookSet = false;
         }
         return;
     }
@@ -6139,6 +6224,7 @@ bool UpdateStandIn(UObject* pawn, uint32_t entity, EnemyReplica& r, const FVecto
         }
         ++g_standInStats.spawned;
         Log("enemies: stand-in %u is a %s", entity, Name(cls).c_str());
+        r.materialsPending = !r.materials.empty();
     }
     // A pawn spawned from its class alone has only its main mesh (a Swarmer's head); the look adds the rest.
     if (!r.standIn.lookSet && !r.look.empty()) {
@@ -6148,6 +6234,11 @@ bool UpdateStandIn(UObject* pawn, uint32_t entity, EnemyReplica& r, const FVecto
         if (!r.lookLogged && (set || look))
             Log("enemies: stand-in %u look %s %s", entity, r.look.c_str(), set ? "set" : "could not be set");
         if (set || look) r.lookLogged = true;
+        if (set) r.materialsPending = !r.materials.empty(); // the look made new parts with their own materials
+    }
+    if (r.materialsPending && (r.standIn.lookSet || r.look.empty()) && now - r.lastMaterialApply >= 0.5) {
+        r.lastMaterialApply = now;
+        ApplyReplicaMaterials(r);
     }
     {
         PeakTimer timer{g_standInStats.feedPeakMs};
@@ -6354,6 +6445,21 @@ bool StreamedEnemyTargetsProxy(UObject* attacker, double now) {
     return false;
 }
 
+// Who hit the partner stand-in: the engine records the instigating controller on the pawn. Cleared after
+// each read so one hit is never counted for the next.
+std::string ProxyAttacker() {
+    auto property = FindChild(g_proxy.pawn->cls, "LastHitBy");
+    auto controller = Prop(g_proxy.pawn, "LastHitBy");
+    if (!property || !IsLive(controller)) return "attacker not recorded";
+    UObject* none = nullptr;
+    std::memcpy(reinterpret_cast<uint8_t*>(g_proxy.pawn) + PropertyOffset(property), &none, sizeof none);
+    auto attacker = Prop(controller, "Pawn");
+    for (const auto& source : g_enemySources)
+        if (source.pawn == attacker && IsLive(source.pawn))
+            return "from streamed enemy " + std::to_string(source.entity);
+    return "from UNSTREAMED " + (IsLive(attacker) ? Name(attacker->cls) : Name(controller->cls));
+}
+
 void UpdatePartnerProxy(double now) {
     for (auto it = g_proxy.resend.begin(); it != g_proxy.resend.end();) {
         if (now < it->at) { ++it; continue; }
@@ -6405,12 +6511,14 @@ void UpdatePartnerProxy(double now) {
         } else if (health < g_proxy.health - 0.01f) {
             float damage = g_proxy.health - health;
             if (damage <= kProxyMaxStrike) {
+                auto attacker = ProxyAttacker();
                 if (StreamedEnemyTargetsProxy(nullptr, now)) {
                     SendPartnerStrike(damage, now);
-                    Log("enemies: partner stand-in took %.1f; forwarded to the owner", damage);
+                    Log("enemies: partner stand-in took %.1f %s; forwarded to the owner", damage, attacker.c_str());
                 } else if (now >= g_proxy.nextUnstreamedDamageLog) {
                     g_proxy.nextUnstreamedDamageLog = now + 1.0;
-                    Log("enemies: partner stand-in took %.1f; not forwarded (no streamed enemy targeting it)", damage);
+                    Log("enemies: partner stand-in took %.1f %s; not forwarded (no streamed enemy targeting it)",
+                        damage, attacker.c_str());
                 }
             } else Log("enemies: partner stand-in health jumped by %.1f; not forwarded", damage);
             WriteFloatProp(g_proxy.pawn, "Health", g_proxy.health);
@@ -8915,7 +9023,7 @@ Config LoadConfig(const std::wstring& ini) {
     c.menuDiscovery = GetPrivateProfileIntW(L"Coop", L"MenuDiscovery", 0, ini.c_str()) != 0;
     c.hostSave = GetPrivateProfileIntW(L"Coop", L"HostSave", 1, ini.c_str()) != 0;
     c.debugTools = GetPrivateProfileIntW(L"Coop", L"DebugTools", 0, ini.c_str()) != 0;
-    c.pawnEnemies = GetPrivateProfileIntW(L"Research", L"PawnEnemies", 0, ini.c_str()) != 0;
+    c.pawnEnemies = GetPrivateProfileIntW(L"Research", L"PawnEnemies", 1, ini.c_str()) != 0;
     c.crowdDisplay = c.debugTools && GetPrivateProfileIntW(L"Research", L"CrowdDisplay", 0, ini.c_str()) != 0;
     c.companionResourceTrace = GetPrivateProfileIntW(L"Research", L"CompanionResourceTrace", 0, ini.c_str()) != 0;
     c.debugInMissions = GetPrivateProfileIntW(L"Research", L"DebugInMissions", 0, ini.c_str()) != 0;
