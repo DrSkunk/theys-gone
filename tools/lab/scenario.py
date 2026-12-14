@@ -3699,6 +3699,118 @@ def tutorial_display_calls(log: str) -> list[str]:
     )
 
 
+def scenario_job_recon(lab: Lab, checks: Checks) -> None:
+    """Read-only: list the late save's jobs, objectives, map icons and fast-travel points for mission planning."""
+    if not start_host(lab, checks, save=LATE_SAVE):
+        return
+    for command in ("mission-state", "story-probe", "fast-travel", "minimap-probe"):
+        ok, text = lab.debug("host", command, timeout=60)
+        checks.check(f"host runs {command}", ok, text)
+    for name in ("TheysGone-missions.txt", "TheysGone-minimap.txt"):
+        source = lab.win64("host") / name
+        if checks.check(f"{name} exists", source.is_file()):
+            shutil.copy2(source, lab.out / f"host-{name}")
+
+
+# An uncleared ambush camp 774 m from the late save's start (job-recon, 2026-12-14); world centimetres.
+AMBUSH_CAMP = {"job": "IB_AZ_05-JobData", "spot": (-109410, -181692), "bunker": (-103048, -189012)}
+
+
+def walk_to(lab: Lab, who: str, target: tuple[float, float]) -> tuple[bool, str]:
+    pos = (lab.snapshot(who) or {}).get("pos")
+    if not pos:
+        return False, "no pawn position"
+    return walk(lab, who, round((target[0] - pos[0]) / 100), round((target[1] - pos[1]) / 100))
+
+
+def scenario_ambush_camp(lab: Lab, checks: Checks) -> None:
+    """Exploration: host and guest clear an ambush camp; records what the guest sees and what completes the job."""
+    if not start_host(lab, checks, save=LATE_SAVE) or not start_guest(lab, checks):
+        return
+    if not check_joined(lab, checks, "host", "guest", "camp"):
+        return
+    job = AMBUSH_CAMP["job"]
+    before = (lab.snapshot("host") or {}).get("story", {})
+    ok, text = lab.debug("host", "begin")
+    if not checks.check("host opens a debug session", ok, text):
+        return
+    host_debug, guest_debug = True, False
+    try:
+        lab.debug("host", "god-on")
+        guest_debug, text = lab.debug("guest", "begin")
+        checks.check("guest opens a debug session", guest_debug, text)
+        lab.debug("guest", "god-on")
+        lab.debug("host", "mission-watch-on")
+        host_mark, guest_mark = len(lab.log_text("host")), len(lab.log_text("guest"))
+        ok, text = walk_to(lab, "host", AMBUSH_CAMP["spot"])
+        checks.check("host reaches the camp's edge", ok, text)
+        ok, text = walk_to(lab, "host", AMBUSH_CAMP["bunker"])
+        checks.check("host reaches the camp's bunker", ok, text)
+        ok, text = lab.debug("guest", "teleport", timeout=30)
+        checks.check("guest teleports to the host", ok, text)
+        arrived = lab.wait_for("guest", lambda s: settled_guest(s) and 0 <= peer_meters(s) < 50, timeout=60, interval=3)
+        checks.check("guest stands beside the host at the camp", arrived is not None,
+                     f"{peer_meters(lab.snapshot('guest') or {}):.0f} m")
+        lab.debug("host", "story-probe")
+        shown = lab.wait_for("guest", lambda s: s.get("enemies", {}).get("replicas", 0) >= 1, timeout=60, interval=3)
+        checks.check("guest shows camp enemies", shown is not None,
+                     f"replicas {(lab.snapshot('guest') or {}).get('enemies', {}).get('replicas')}")
+        lab.shot("guest", "camp-arrival")
+        lab.shot("host", "camp-arrival")
+        # The guest fights with its debug hit (25 damage to the nearest replica) until none is left.
+        hits, quiet = 0, 0
+        while hits < 150 and quiet < 4:
+            ok, _ = lab.debug("guest", "hit-enemy")
+            if ok:
+                hits, quiet = hits + 1, 0
+            else:
+                quiet += 1
+                time.sleep(5)
+        lab.shot("guest", "camp-after-fight")
+        lab.shot("host", "camp-after-fight")
+        host_log, guest_log = lab.log_text("host")[host_mark:], lab.log_text("guest")[guest_mark:]
+        classes = sorted(set(re.findall(r"enemies: stand-in \d+ is a (\S+)", guest_log)))
+        died = len(re.findall(r"enemies: stand-in \d+ died", guest_log))
+        checks.check("guest's hits kill camp enemies", died >= 1, f"{hits} hits sent, {died} stand-ins died; "
+                     f"classes {', '.join(classes) or 'none'}")
+        ranged = re.findall(r"partner stand-in took [\d.]+ ([^;]*); (forwarded to the owner|not forwarded)", host_log)
+        checks.check("host logs how camp enemies hurt the guest's stand-in", True,
+                     f"{len(ranged)} health-loss events: " + ", ".join(sorted({f'{who} / {what}' for who, what in ranged})))
+        lab.debug("host", "story-probe")
+        lab.debug("host", "mission-state")
+        source = lab.win64("host") / "TheysGone-missions.txt"
+        if source.is_file():
+            shutil.copy2(source, lab.out / "host-missions-after-fight.txt")
+        # Saving must work for the completion, so the host's debug session ends before the bunker.
+        lab.debug("host", "god-off")
+        ok, text = lab.debug("host", "end", timeout=40)
+        host_debug = False
+        checks.check("host debug session ends before the bunker", ok, text)
+        for attempt in range(3):
+            ok, text = lab.debug("host", "interact", "Bunker", timeout=30)
+            checks.check(f"host uses the bunker, call {attempt + 1}", ok, text)
+            time.sleep(6)
+        lab.shot("host", "camp-bunker")
+        lab.debug("host", "story-probe")
+        done = lab.wait_for("host", lambda s: s.get("story", {}).get("completed", 0) > before.get("completed", 0),
+                            timeout=60, interval=5)
+        after = (lab.snapshot("host") or {}).get("story", {})
+        if checks.check(f"host completes {job}", done is not None,
+                        f"{before.get('hash', 0):08x}/{before.get('completed')} -> "
+                        f"{after.get('hash', 0):08x}/{after.get('completed')}"):
+            check_catch_up(lab, checks, "after the camp", before.get("hash", 0))
+        faults = [line for line in (lab.log_text("host") + lab.log_text("guest")).splitlines() if "fault:" in line]
+        checks.check("no fault on either game", not faults, faults[0] if faults else "none")
+    finally:
+        lab.debug("host", "mission-watch-off")
+        if host_debug:
+            lab.debug("host", "god-off")
+            lab.debug("host", "end", timeout=40)
+        if guest_debug:
+            lab.debug("guest", "god-off")
+            lab.debug("guest", "end", timeout=40)
+
+
 def scenario_tutorial_census(lab: Lab, checks: Checks) -> None:
     """List loaded tutorial objects without displaying or mutating a tutorial."""
     if not start_host(lab, checks):
@@ -4218,6 +4330,109 @@ def scenario_pool_enemies(lab: Lab, checks: Checks) -> None:
         checks.check("host debug session ends and saving is restored", ok, text)
 
 
+def scenario_horde_pawns(lab: Lab, checks: Checks) -> None:
+    """A guest without god mode stands in a woken horde: every hit it takes must come from an enemy it shows."""
+    if not start_host(lab, checks, save=LATE_SAVE) or not start_guest(lab, checks):
+        return
+    if not check_joined(lab, checks, "host", "guest", "horde-pawns"):
+        return
+    ok, text = lab.debug("host", "begin")
+    if not checks.check("host opens a debug session", ok, text):
+        return
+    guest_debug = False
+    try:
+        guest_debug, text = lab.debug("guest", "begin")
+        if not checks.check("guest opens a debug session", guest_debug, text):
+            return
+        ok, text = lab.debug("host", "god-on")
+        checks.check("host turns on god mode", ok, text)
+        host_mark, guest_mark = len(lab.log_text("host")), len(lab.log_text("guest"))
+        lab.debug("host", "wake-horde", "hibernate 60")
+        time.sleep(3)
+        lab.debug("host", "wake-horde", "hibernate 60")
+        time.sleep(3)
+        lab.debug("host", "wake-horde", "members")
+        count = crowd_member_count(lab.log_text("host")[host_mark:])
+        checks.check("host wakes a 100+ natural horde", count >= 100, f"{count} crowd members")
+        start_health = (lab.snapshot("guest") or {}).get("health")
+        ok, text = lab.debug("guest", "teleport", timeout=20)
+        checks.check("guest teleports to the host", ok, text)
+        # The guest keeps god mode off until it has lost about five hits, then is protected so the run can end.
+        deadline, low = time.time() + 90, None
+        shots = 0
+        while time.time() < deadline:
+            time.sleep(3)
+            state = lab.snapshot("guest") or {}
+            health = state.get("health")
+            if shots < 2 and state.get("enemies", {}).get("replicas", 0) >= 3:
+                lab.shot("guest", f"horde-pawns-{shots}")
+                lab.shot("host", f"horde-pawns-{shots}")
+                shots += 1
+            if isinstance(health, (int, float)) and isinstance(start_health, (int, float)) and \
+                    health <= start_health - 55:
+                low = health
+                break
+        lab.debug("guest", "god-on")
+        host_log, guest_log = lab.log_text("host")[host_mark:], lab.log_text("guest")[guest_mark:]
+        guest_lines = guest_log.splitlines()
+        stand_ins = {int(m[1]): i for i, line in enumerate(guest_lines)
+                     if (m := re.search(r"enemies: stand-in (\d+) is a (\S+)", line))}
+        classes = sorted({m[1] for m in re.finditer(r"enemies: stand-in \d+ is a (\S+?)(?:_\d+)?$", guest_log, re.M)})
+        # Run 20261214T163854: a woken horde is crowd members only; no pawn joined the stream.
+        if stand_ins:
+            checks.check("guest shows the pawns near it as stand-ins", True,
+                         f"{len(stand_ins)} stand-ins; classes {', '.join(classes)}")
+        else:
+            checks.skip("guest shows the pawns near it as stand-ins", "the horde produced no pawn enemy")
+        forwarded = [int(m[1]) for m in re.finditer(r"\(enemy (\d+)\) swung at the partner from \d+ cm; forwarded",
+                                                    host_log)]
+        hits = [i for i, line in enumerate(guest_lines) if "enemies: partner enemy hit you for " in line]
+        first_shown: dict[int, int] = {}
+        for i, line in enumerate(guest_lines):
+            if (m := re.search(r"enemies: stand-in (\d+) is a ", line)):
+                first_shown.setdefault(int(m[1]), i)
+        unshown = [entity for entity in forwarded if entity not in first_shown or
+                   (hits and first_shown[entity] > hits[0])]
+        unnamed = re.findall(r"partner stand-in took [\d.]+ attacker not recorded; forwarded", host_log)
+        if forwarded or unnamed:
+            checks.check("every hit on the guest comes from an enemy it already shows",
+                         bool(forwarded) and not unshown and not unnamed and len(hits) == len(forwarded),
+                         f"{len(forwarded)} forwarded swings, {len(unnamed)} forwarded hits without an attacker, "
+                         f"{len(hits)} hits on the guest, {len(unshown)} from an enemy without a stand-in")
+        else:
+            checks.skip("every hit on the guest comes from an enemy it already shows", "no swing was forwarded")
+        ignored = re.findall(r"enemies: (\S+) swung (?:at the partner; not forwarded \(not in the enemy stream\)|"
+                             r"without a controller (\d+) cm from the partner)", host_log)
+        near = [name for name, distance in ignored if not distance or int(distance) <= 260]
+        checks.check("no enemy outside the stream swings at the guest within reach", not near,
+                     f"{len(ignored)} unforwarded swings logged, {len(near)} within reach: {sorted(set(near))[:5]}")
+        proxy = re.findall(r"partner stand-in took [\d.]+ ([^;]*); (forwarded|not forwarded)", host_log)
+        unstreamed = [who for who, _ in proxy if "UNSTREAMED" in who]
+        checks.check("no health loss on the partner stand-in from an unstreamed enemy", not unstreamed,
+                     f"{len(proxy)} health-loss events; unstreamed: {sorted(set(unstreamed))[:5]}")
+        end_health = (lab.snapshot("guest") or {}).get("health")
+        if forwarded:
+            checks.check("guest lost health only to the swings it was sent",
+                         isinstance(start_health, (int, float)) and isinstance(end_health, (int, float))
+                         and end_health > 0 and len(hits) == len(forwarded),
+                         f"health {start_health} -> {end_health}; {len(hits)} hits")
+        else:
+            checks.check("hits by crowd members the guest cannot see do not reach it",
+                         bool(proxy) and end_health == start_health,
+                         f"{len(proxy)} hits on the partner stand-in; guest health {start_health} -> {end_health}")
+        faults = [line for line in (host_log + guest_log).splitlines() if "fault:" in line]
+        checks.check("no fault on either game", not faults, faults[0] if faults else "none")
+        guest = lab.snapshot("guest") or {}
+        checks.check("guest stays connected", connected(guest), f"health {guest.get('health')}")
+    finally:
+        lab.debug("host", "god-off")
+        ok, text = lab.debug("host", "end", timeout=40)
+        checks.check("host debug session ends and saving is restored", ok, text)
+        if guest_debug:
+            lab.debug("guest", "god-off")
+            lab.debug("guest", "end", timeout=40)
+
+
 def crowd_member_count(log: str) -> int:
     counts = re.findall(r"horde-members: (\d+) visible crowd members; manager lists \d+", log)
     return int(counts[-1]) if counts else 0
@@ -4531,6 +4746,7 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "shutdown": scenario_shutdown,
     "horde": scenario_horde,
     "horde-display": scenario_horde_display,
+    "horde-pawns": scenario_horde_pawns,
     "standin": scenario_standin,
     "pool-enemies": scenario_pool_enemies,
     "pair": scenario_pair,
@@ -4560,6 +4776,8 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "midjoin": scenario_midjoin,
     "dropinout": scenario_dropinout,
     "coop": scenario_coop,
+    "job-recon": scenario_job_recon,
+    "ambush-camp": scenario_ambush_camp,
     "tutorial-census": scenario_tutorial_census,
     "tutorial-display": scenario_tutorial_display,
     "tutorial-pair": scenario_tutorial_pair,
