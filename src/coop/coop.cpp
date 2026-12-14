@@ -4349,10 +4349,12 @@ bool ParkedPawn(UObject* ai) {
     static UObject* freakerPawn = FindClass("BendFreakerPawn");
     // With stand-ins off ([Research] PawnEnemies=0) the old rule applies: no controller means pooled.
     if (!g_cfg.pawnEnemies) return !IsLive(Prop(ai, "Controller"));
-    bool hidden = false;
-    if (GetBoolProp(ai, "bHidden", hidden) && hidden) return true;
     auto controller = Prop(ai, "Controller");
-    if (!IsLive(controller)) return !(freakerPawn && IsA(ai, freakerPawn));
+    bool hidden = false;
+    GetBoolProp(ai, "bHidden", hidden);
+    if (!IsLive(controller)) return hidden || !(freakerPawn && IsA(ai, freakerPawn));
+    // Pool pawns keep their controller and are flagged; a horde member promoted to a pawn is a hidden
+    // actor with an unflagged HordeSwarmerController_C (lab, 2026-12-14), so hidden alone does not park.
     bool pooled = false, inUse = false;
     return GetBoolProp(controller, "bPooledSpawn", pooled) && pooled && GetBoolProp(controller, "bPooledSpawnInUse", inUse) &&
         !inUse;
@@ -4867,7 +4869,24 @@ void FinishEnemyScan(UObject* pawn) {
         if (!IsLive(o) || !IsLive(Prop(Prop(o, "Mesh"), "SkeletalMesh"))) continue;
         Call alive(o, "IsAlive");
         bool living = alive.invoke() && alive.get<bool>("ReturnValue");
-        if (living && ParkedPawn(o)) continue;
+        if (living && ParkedPawn(o)) {
+            // Which rule parks each class, once per class and state, for scan evidence in debug sessions.
+            if (g_cfg.debugTools) {
+                auto controller = Prop(o, "Controller");
+                bool hidden = false, pooled = false, inUse = false;
+                GetBoolProp(o, "bHidden", hidden);
+                if (IsLive(controller)) {
+                    GetBoolProp(controller, "bPooledSpawn", pooled);
+                    GetBoolProp(controller, "bPooledSpawnInUse", inUse);
+                }
+                static std::unordered_set<std::string> seenParked;
+                std::string key = Name(o->cls) + (hidden ? " hidden" : " visible") +
+                    (IsLive(controller) ? " controller " + Name(controller->cls) : " no controller") +
+                    (pooled ? " pooled" : "") + (inUse ? " in-use" : "");
+                if (seenParked.insert(key).second) Log("enemies: parked pawn: %s", key.c_str());
+            }
+            continue;
+        }
         bool companion = living && IsHost() && CompanionAi(o);
         if (g_cfg.debugTools && living && !companion) {
             static std::unordered_set<UObject*> seenClasses;
@@ -6434,10 +6453,14 @@ void SendPartnerStrike(float damage, double now) {
     g_proxy.resend.push_back({packet, now + 0.1});
 }
 
-bool StreamedEnemyTargetsProxy(UObject* attacker, double now) {
+bool StreamedEnemyTargetsProxy(UObject* attacker, double now, bool notFreaker = false) {
+    static UObject* freakerPawn = FindClass("BendFreakerPawn");
     if (!IsLive(g_proxy.pawn)) return false;
     for (const auto& source : g_enemySources) {
-        if ((attacker && source.pawn != attacker) || source.friendly || now - source.lastInfo > 2.0 ||
+        if (notFreaker && IsLive(source.pawn) && freakerPawn && IsA(source.pawn, freakerPawn)) continue;
+        // Info goes out less often once the peer shows a stand-in, so freshness allows for that interval.
+        if ((attacker && source.pawn != attacker) || source.friendly ||
+            now - source.lastInfo > kStandInInfoInterval + 2.0 ||
             !IsLive(source.pawn) || !Alive(source.pawn)) continue;
         Call target(Prop(source.pawn, "Controller"), "GetCurrentTargetPawn");
         if (target.invoke() && target.get<UObject*>("ReturnValue") == g_proxy.pawn) return true;
@@ -6512,7 +6535,13 @@ void UpdatePartnerProxy(double now) {
             float damage = g_proxy.health - health;
             if (damage <= kProxyMaxStrike) {
                 auto attacker = ProxyAttacker();
-                if (StreamedEnemyTargetsProxy(nullptr, now)) {
+                // Freaker melee reaches the partner through OnEnemySwing. Health lost here with no recorded
+                // attacker came from horde crowd members the partner cannot see (lab, 2026-12-14: 24 such
+                // hits killed the guest in a second once five horde pawns were streamed), so it counts only
+                // when the attacker is a streamed enemy or a streamed non-freaker is fighting the stand-in.
+                bool named = attacker.rfind("from streamed enemy", 0) == 0;
+                bool unnamed = attacker == "attacker not recorded";
+                if (named || (unnamed && StreamedEnemyTargetsProxy(nullptr, now, true))) {
                     SendPartnerStrike(damage, now);
                     Log("enemies: partner stand-in took %.1f %s; forwarded to the owner", damage, attacker.c_str());
                 } else if (now >= g_proxy.nextUnstreamedDamageLog) {
@@ -6625,11 +6654,32 @@ void OnEnemySwing(UObject* notify, UObject* fn, void* parms) {
     auto pawn = owner.get<UObject*>("ReturnValue");
     if (!IsLive(pawn) || pawn == g_proxy.pawn || pawn == g_pawn) return;
     Call target(Prop(pawn, "Controller"), "GetCurrentTargetPawn");
-    if (!target.invoke()) return;
+    if (!target.invoke()) {
+        // Horde members promoted to pawns have no AI controller, so their target cannot be read here.
+        static double nextLog = 0;
+        if (g_cfg.debugTools && IsLive(g_proxy.pawn) && Now() >= nextLog) {
+            nextLog = Now() + 2;
+            Call a(pawn, "K2_GetActorLocation"), b(g_proxy.pawn, "K2_GetActorLocation");
+            if (a.invoke() && b.invoke()) {
+                FVector p = a.get<FVector>("ReturnValue"), q = b.get<FVector>("ReturnValue");
+                Log("enemies: %s swung without a controller %.0f cm from the partner; not forwarded",
+                    Name(pawn).c_str(), std::sqrt((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y) +
+                                                  (p.z - q.z) * (p.z - q.z)));
+            }
+        }
+        return;
+    }
     auto victim = target.get<UObject*>("ReturnValue");
     if (victim != g_proxy.pawn || !IsLive(g_proxy.pawn)) return;
     double now = Now();
-    if (!StreamedEnemyTargetsProxy(pawn, now)) return;
+    if (!StreamedEnemyTargetsProxy(pawn, now)) {
+        static double nextLog = 0;
+        if (now >= nextLog) {
+            nextLog = now + 2;
+            Log("enemies: %s swung at the partner; not forwarded (not in the enemy stream)", Name(pawn).c_str());
+        }
+        return;
+    }
     Call a(pawn, "K2_GetActorLocation"), b(g_proxy.pawn, "K2_GetActorLocation");
     if (!a.invoke() || !b.invoke()) return;
     FVector p = a.get<FVector>("ReturnValue"), q = b.get<FVector>("ReturnValue");
@@ -6645,7 +6695,11 @@ void OnEnemySwing(UObject* notify, UObject* fn, void* parms) {
     }
     float damage = SwingDamage(pawn);
     SendPartnerStrike(damage, now);
-    Log("enemies: %s swung at the partner from %.0f cm; forwarded %.0f", Name(pawn).c_str(), distance, damage);
+    uint32_t entity = 0;
+    for (const auto& source : g_enemySources)
+        if (source.pawn == pawn) entity = source.entity;
+    Log("enemies: %s (enemy %u) swung at the partner from %.0f cm; forwarded %.0f", Name(pawn).c_str(), entity,
+        distance, damage);
 }
 
 void ReceivePartnerStrike(const char* data, int len) {
