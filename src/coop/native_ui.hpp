@@ -40,6 +40,16 @@ void TitleSavesChanged();
 void HoldTitleMenu(bool hold);
 // Shows a native HUD notification; false when no HUD is available (title menu, loading).
 bool Notify(const std::string& title, const std::string& body);
+// Shows an objective through the game's own HUD: its objective tracker, else the "new objective" callout.
+// Returns which one was used, or null when neither is available.
+const char* ShowObjective(ue::UObject* context, const std::string& title, const std::string& text);
+// Writes the texts of the last ShowObjective back into the tracker; the game otherwise restores its own.
+bool KeepObjective(std::string* state = nullptr);
+// Hides the HUD objective tracker's current objective.
+bool HideObjective();
+// Calls a function that returns only a text value and converts it (the engine's string buffer is leaked,
+// so call it on changes, not every tick). Empty on failure.
+std::string CallText(ue::UObject* object, const char* function);
 // A centred HUD caption above the native interact prompt; empty hides it.
 void Hint(const std::string& text);
 

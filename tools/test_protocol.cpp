@@ -1045,6 +1045,53 @@ void TestStory() {
     std::puts("story ok");
 }
 
+void TestObjectiveText() {
+    using namespace coop;
+    auto packet = EncodeObjectiveText(77, 3, "Don't Get Caught", "Follow Skizzo");
+    ObjectiveTextPacket decoded{};
+    assert(DecodeObjectiveText(reinterpret_cast<const char*>(&packet), sizeof packet, decoded));
+    assert(decoded.session == 77 && decoded.sequence == 3);
+    assert(std::string(decoded.title) == "Don't Get Caught" && std::string(decoded.text) == "Follow Skizzo");
+    assert(!DecodeObjectiveText(reinterpret_cast<const char*>(&packet), sizeof packet - 1, decoded));
+    // An empty text is valid: the host tracks nothing.
+    auto none = EncodeObjectiveText(77, 4, "", "");
+    assert(DecodeObjectiveText(reinterpret_cast<const char*>(&none), sizeof none, decoded) && !decoded.text[0]);
+    assert(EncodeObjectiveText(0, 4, "a", "b").magic == 0 && EncodeObjectiveText(77, 0, "a", "b").magic == 0);
+    assert(EncodeObjectiveText(77, 5, "a", "line\nbreak").magic == 0); // control characters are refused
+    // Long text is cut between characters, never inside one.
+    std::string wide;
+    for (int i = 0; i < 120; ++i) wide += "\xC3\xA9"; // 240 bytes of two-byte characters
+    auto cut = EncodeObjectiveText(77, 6, "t", wide);
+    assert(cut.magic == kObjectiveTextMagic && std::strlen(cut.text) == 190);
+    assert(FitUtf8("abc", 8) == "abc" && FitUtf8("abcdefgh", 4) == "abc");
+    auto bad = packet;
+    bad.reserved = 1;
+    assert(!DecodeObjectiveText(reinterpret_cast<const char*>(&bad), sizeof bad, decoded));
+    bad = packet;
+    std::memset(bad.text, 'x', sizeof bad.text); // no terminator
+    assert(!DecodeObjectiveText(reinterpret_cast<const char*>(&bad), sizeof bad, decoded));
+    std::puts("objective text ok");
+}
+
+void TestCutscene() {
+    using namespace coop;
+    auto packet = EncodeCutscene(77, 2, true, 56, "PBC2_Intro");
+    CutscenePacket decoded{};
+    assert(DecodeCutscene(reinterpret_cast<const char*>(&packet), sizeof packet, decoded));
+    assert(decoded.active == 1 && decoded.mission == 56 && std::string(decoded.name) == "PBC2_Intro");
+    auto ended = EncodeCutscene(77, 3, false, 56, "");
+    assert(DecodeCutscene(reinterpret_cast<const char*>(&ended), sizeof ended, decoded) && !decoded.active);
+    assert(EncodeCutscene(77, 4, true, 56, "").magic == 0);       // an active cutscene needs a name
+    assert(EncodeCutscene(77, 4, false, 56, "X").magic == 0);     // an ended one has none
+    assert(EncodeCutscene(77, 4, true, 56, "bad name").magic == 0);
+    assert(EncodeCutscene(0, 4, true, 56, "X").magic == 0);
+    assert(!DecodeCutscene(reinterpret_cast<const char*>(&packet), sizeof packet - 1, decoded));
+    auto bad = packet;
+    bad.active = 2;
+    assert(!DecodeCutscene(reinterpret_cast<const char*>(&bad), sizeof bad, decoded));
+    std::puts("cutscene ok");
+}
+
 void TestObjectiveProgress() {
     using namespace coop;
     auto packet = EncodeObjectiveProgress(77, 8, "IND-JobData", "IND3", 2);
@@ -1920,6 +1967,8 @@ int main() {
     TestAdoptedReloadLimit();
     TestStoryResyncDuringMission();
     TestObjectiveProgress();
+    TestObjectiveText();
+    TestCutscene();
     TestFNameNumber();
     TestEnemyHit();
     using coop::DebugCommand;

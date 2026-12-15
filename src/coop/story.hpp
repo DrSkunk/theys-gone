@@ -149,6 +149,106 @@ inline bool StoryNameIsValid(std::string_view name) {
     return true;
 }
 
+// The host's mission cutscene: its cinematic level name while one plays.
+constexpr uint32_t kCutsceneMagic = 0x53434D44; // "DMCS"
+constexpr uint16_t kCutsceneVersion = 1;
+#pragma pack(push, 1)
+struct CutscenePacket {
+    uint32_t magic;
+    uint16_t version;
+    uint8_t active, mission; // mission: the host's story mission ID, 0 for none
+    uint32_t session;
+    uint32_t sequence; // changes with each start and end; a repeat carries the same number
+    char name[kObjectiveNameBytes]; // empty when not active
+};
+#pragma pack(pop)
+static_assert(sizeof(CutscenePacket) == 64, "cutscene wire size");
+
+inline bool StoryNameIsValid(std::string_view name);
+
+inline CutscenePacket EncodeCutscene(uint32_t session, uint32_t sequence, bool active, uint8_t mission,
+                                     std::string_view name) {
+    CutscenePacket out{};
+    if (!session || !sequence || (active ? !StoryNameIsValid(name) : !name.empty())) return out;
+    out.magic = kCutsceneMagic;
+    out.version = kCutsceneVersion;
+    out.active = active ? 1 : 0;
+    out.mission = mission;
+    out.session = session;
+    out.sequence = sequence;
+    std::memcpy(out.name, name.data(), name.size());
+    return out;
+}
+
+inline bool DecodeCutscene(const char* data, int len, CutscenePacket& out) {
+    if (len != static_cast<int>(sizeof(CutscenePacket))) return false;
+    std::memcpy(&out, data, sizeof out);
+    size_t length = 0;
+    while (length < kObjectiveNameBytes && out.name[length]) ++length;
+    if (length >= kObjectiveNameBytes) return false;
+    bool nameOk = out.active ? StoryNameIsValid(std::string_view(out.name, length)) : length == 0;
+    return out.magic == kCutsceneMagic && out.version == kCutsceneVersion && out.active <= 1 && out.session &&
+           out.sequence && nameOk;
+}
+
+// The host's tracked objective as text, for the guest's HUD: the guest runs no copy of the host's mission.
+constexpr uint32_t kObjectiveTextMagic = 0x544F4D44; // "DMOT"
+constexpr uint16_t kObjectiveTextVersion = 1;
+constexpr size_t kObjectiveTitleBytes = 64, kObjectiveTextBytes = 192;
+#pragma pack(push, 1)
+struct ObjectiveTextPacket {
+    uint32_t magic;
+    uint16_t version, reserved;
+    uint32_t session;
+    uint32_t sequence; // changes with the content; a repeat carries the same number
+    char title[kObjectiveTitleBytes]; // UTF-8, may be empty
+    char text[kObjectiveTextBytes];   // UTF-8; empty means the host tracks no objective
+};
+#pragma pack(pop)
+static_assert(sizeof(ObjectiveTextPacket) == 272, "objective text wire size");
+
+// Cuts UTF-8 text to fit a field of `capacity` bytes with its terminator, never inside a character.
+inline std::string_view FitUtf8(std::string_view text, size_t capacity) {
+    if (text.size() < capacity) return text;
+    size_t end = capacity - 1;
+    while (end > 0 && (static_cast<uint8_t>(text[end]) & 0xC0) == 0x80) --end;
+    return text.substr(0, end);
+}
+
+inline bool DisplayTextIsValid(const char* value, size_t capacity) {
+    size_t length = 0;
+    while (length < capacity && value[length]) {
+        if (static_cast<uint8_t>(value[length]) < 0x20) return false;
+        ++length;
+    }
+    return length < capacity;
+}
+
+inline ObjectiveTextPacket EncodeObjectiveText(uint32_t session, uint32_t sequence, std::string_view title,
+                                               std::string_view text) {
+    ObjectiveTextPacket out{};
+    if (!session || !sequence) return out;
+    title = FitUtf8(title, kObjectiveTitleBytes);
+    text = FitUtf8(text, kObjectiveTextBytes);
+    std::memcpy(out.title, title.data(), title.size());
+    std::memcpy(out.text, text.data(), text.size());
+    if (!DisplayTextIsValid(out.title, kObjectiveTitleBytes) || !DisplayTextIsValid(out.text, kObjectiveTextBytes))
+        return ObjectiveTextPacket{};
+    out.magic = kObjectiveTextMagic;
+    out.version = kObjectiveTextVersion;
+    out.session = session;
+    out.sequence = sequence;
+    return out;
+}
+
+inline bool DecodeObjectiveText(const char* data, int len, ObjectiveTextPacket& out) {
+    if (len != static_cast<int>(sizeof(ObjectiveTextPacket))) return false;
+    std::memcpy(&out, data, sizeof out);
+    return out.magic == kObjectiveTextMagic && out.version == kObjectiveTextVersion && !out.reserved && out.session &&
+           out.sequence && DisplayTextIsValid(out.title, kObjectiveTitleBytes) &&
+           DisplayTextIsValid(out.text, kObjectiveTextBytes);
+}
+
 inline ObjectiveProgressPacket EncodeObjectiveProgress(uint32_t session, uint32_t sequence, std::string_view jobName,
                                                        std::string_view objectiveId, uint8_t state) {
     ObjectiveProgressPacket out{};

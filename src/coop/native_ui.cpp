@@ -1408,6 +1408,78 @@ bool Notify(const std::string& title, const std::string& body) {
     return true;
 }
 
+// The texts last put in the tracker, kept so KeepObjective can restore them without converting again.
+FText24 g_trackerTitle{}, g_trackerBody{};
+bool g_trackerHeld = false;
+
+const char* ShowObjective(UObject* context, const std::string& title, const std::string& text) {
+    FText24 titleText, bodyText;
+    if (!NewText(title, titleText) || !NewText(text, bodyText)) return nullptr;
+    g_trackerHeld = false;
+    // The HUD's own objective tracker (top left): the objective in large type, the mission name under it.
+    if (auto tracker = ObjectField(FindHud(), "_Objectives"); IsLive(tracker)) {
+        Call show(tracker, "DisplayNewObjective");
+        if (show.set("Category", uint8_t{0}).set("Type", uint8_t{0}).set("Title", bodyText).set("SubTitle", titleText)
+                .invoke()) {
+            // Two PCs, 2026-12-15: 7 s after a new text the tracker had fallen back to the previous one, so
+            // the stored text is replaced at once and not only by the first KeepObjective.
+            Call(tracker, "StorePersistantData").set("Type", uint8_t{0}).set("Title", bodyText)
+                .set("SubTitle", titleText).invoke();
+            g_trackerTitle = titleText;
+            g_trackerBody = bodyText;
+            g_trackerHeld = true;
+            return "objective tracker";
+        }
+    }
+    static UObject* library = nullptr;
+    if (!IsLive(library)) library = FindDefaultObject("BendLib_UI_FunctionLibrary_C");
+    if (!IsLive(library) || !IsLive(context)) return nullptr;
+    Call show(library, "AddObjectiveUnlocked");
+    return show.set("Category", uint8_t{0}).set("Type", uint8_t{0}).set("Title", titleText).set("SubTitle", bodyText)
+        .set("__WorldContext", context).invoke() ? "objective callout" : nullptr;
+}
+
+// After its new-objective animation the tracker falls back to the game's stored objective, which on a guest
+// is its own stale one (lab, 2026-12-14: "Drive to location"). This writes the shown texts back.
+// Once neither the banner nor the objective is on screen, the game's own update call brings it back.
+bool KeepObjective(std::string* state) {
+    auto tracker = ObjectField(FindHud(), "_Objectives");
+    if (!g_trackerHeld || !IsLive(tracker)) return false;
+    auto flag = [&](const char* name) {
+        auto value = Field<uint8_t>(tracker, name);
+        return value && *value;
+    };
+    bool banner = flag("BannerIsVisible"), visible = flag("ObjectiveIsVisible");
+    if (state) {
+        *state = std::string("banner=") + (banner ? "1" : "0") + " objective=" + (visible ? "1" : "0") +
+                 " quest=" + (flag("QuestActive") ? "1" : "0");
+    }
+    if (!banner && !visible) {
+        Call update(tracker, "UpdateObjective");
+        bool shown = update.set("Category", uint8_t{0}).set("Type", uint8_t{0}).set("Title", g_trackerBody)
+                         .set("SubTitle", g_trackerTitle).set("NotNew", true).invoke();
+        if (state) *state += shown ? " reshown" : " reshow failed";
+        return shown;
+    }
+    Call store(tracker, "StorePersistantData");
+    bool stored = store.set("Type", uint8_t{0}).set("Title", g_trackerBody).set("SubTitle", g_trackerTitle).invoke();
+    Call update(tracker, "UpdateObjectiveData");
+    return update.set("Title", g_trackerBody).set("SubTitle", g_trackerTitle).invoke() && stored;
+}
+
+bool HideObjective() {
+    g_trackerHeld = false;
+    auto tracker = ObjectField(FindHud(), "_Objectives");
+    return IsLive(tracker) && Call(tracker, "HideCurrentObjective").invoke();
+}
+
+std::string CallText(UObject* object, const char* function) {
+    if (!IsLive(object)) return {};
+    Call call(object, function);
+    if (!call.invoke()) return {};
+    return TextString(call.get<FText24>("ReturnValue"));
+}
+
 void Hint(const std::string& text) {
     if (text == g_hint && (text.empty() || IsLive(g_hintText.get()))) return;
     auto hud = text.empty() ? nullptr : FindHud();

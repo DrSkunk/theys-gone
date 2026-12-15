@@ -374,6 +374,10 @@ void RequestAssetLoad(const std::string& path);
 void ReceiveGear(const char* data, int len, double now);
 void ReceiveStory(const char* data, int len);
 void ReceiveObjectiveProgress(const char* data, int len);
+void ReceiveObjectiveText(const char* data, int len);
+void ReceiveCutscene(const char* data, int len);
+UObject* FindStreamingLevel(const std::string& package);
+bool StreamingAction(const char* function, FName level, bool perform);
 void SendGear(UObject* pawn, double now);
 void DestroyGear();
 void ReceiveDamage(const StatePacket& packet);
@@ -1597,6 +1601,14 @@ void ReceivePose(const char* data, int len, double now) {
     }
     if (magic == kObjectiveProgressMagic) {
         ReceiveObjectiveProgress(data, len);
+        return;
+    }
+    if (magic == kObjectiveTextMagic) {
+        ReceiveObjectiveText(data, len);
+        return;
+    }
+    if (magic == kCutsceneMagic) {
+        ReceiveCutscene(data, len);
         return;
     }
     if (magic == kEnemyMaterialsMagic) {
@@ -6640,6 +6652,23 @@ float SwingDamage(UObject* pawn) {
     return 15.f;
 }
 
+// [Research] AttackTrace=1: the first three of each attack-like event per class, to learn which events an
+// enemy kind raises when it shoots or swings at the partner stand-in.
+void TraceAttackEvent(UObject* obj, UObject* fn) {
+    static const char* const kNames[] = {"OnFired", "OnWeaponFired", "StartFire", "StartMeleeAttack", "OnAttackStart",
+                                         "OnSuccessfulAttack", "AnimNotify_MeleeAttack_Start", "ReceiveAnyDamage",
+                                         "ReceivePointDamage", "Received_NotifyBegin"};
+    static std::vector<int> indices;
+    static std::map<std::pair<int, UObject*>, int> seen;
+    if (indices.empty()) for (auto name : kNames) indices.push_back(FindNameIndex(name));
+    if (!IsLive(obj) || std::find(indices.begin(), indices.end(), fn->name.index) == indices.end()) return;
+    std::string cls = Name(obj->cls);
+    if (fn->name.index == indices.back() && cls.find("Melee") == std::string::npos &&
+        cls.find("Shoot") == std::string::npos && cls.find("Fire") == std::string::npos) return;
+    if (obj == g_pawn || ++seen[{fn->name.index, obj->cls}] > 3) return;
+    Log("attack-trace: %s on %s", Name(fn).c_str(), FullName(obj).substr(0, 150).c_str());
+}
+
 void OnEnemySwing(UObject* notify, UObject* fn, void* parms) {
     static int begin = FindNameIndex("Received_NotifyBegin");
     static UObject* armedClass = nullptr;
@@ -8333,6 +8362,317 @@ void ReceiveObjectiveProgress(const char* data, int len) {
     g_objectiveProgress.pending.push_back(packet);
 }
 
+// The objective the host's HUD tracks, as text. The guest runs no copy of the host's mission, so it is told.
+struct ObjectiveTextState {
+    double sampledAt = -10, sentAt = -10, rereadAt = -10;
+    UObject* job = nullptr;
+    int32_t index = -2;
+    uint8_t mission = 0;
+    std::string title, text;
+    uint32_t sequence = 0;
+    // Guest side.
+    uint32_t session = 0, received = 0, shown = 0;
+    std::string hostTitle, hostText;
+    double retryAt = -10, keepAt = 0;
+} g_objectiveText;
+
+// The job that carries the tracked objective: the tracked job itself, or the active job of the tracked mission.
+UObject* TrackedObjectiveJob() {
+    struct Array { UObject** data; int32_t count, capacity; };
+    static UObject *jobClass = FindClass("JobClassInfo"), *missionClass = FindClass("BendMissionData");
+    auto mission = FindLive("BendGameMission");
+    auto jobs = FindLive("BendJobManager");
+    if (!IsLive(mission) || !IsLive(jobs) || !jobClass) return nullptr;
+    Call current(mission, "GetCurrentTrackedMissionOrJob");
+    if (!current.invoke()) return nullptr;
+    auto tracked = current.get<UObject*>("ReturnValue");
+    if (!IsLive(tracked)) return nullptr;
+    if (IsA(tracked, jobClass)) return tracked;
+    if (!missionClass || !IsA(tracked, missionClass)) return nullptr;
+    Array active{};
+    if (!GetProp(jobs, "ActiveJobRefsInOrder", active) || active.count <= 0 || active.count > 256 || !active.data)
+        return nullptr;
+    for (int32_t i = 0; i < active.count; ++i) {
+        auto job = active.data[i];
+        Array missions{};
+        if (!IsLive(job) || !GetProp(job, "MissionDataRefs", missions) || missions.count <= 0 || missions.count > 64 ||
+            !missions.data) continue;
+        for (int32_t m = 0; m < missions.count; ++m)
+            if (missions.data[m] == tracked) return job;
+    }
+    return nullptr;
+}
+
+// The running mission's active objective (main objectives first): a BendObjective actor of the mission script.
+UObject* ActiveMissionObjective() {
+    struct Array { UObject** data; int32_t count, capacity; };
+    auto mission = FindLive("BendGameMission");
+    UObject* script = nullptr;
+    if (!IsLive(mission) || !GetProp(mission, "ActiveMissionScript", script) || !IsLive(script)) return nullptr;
+    Call all(script, "GetAllObjectives");
+    if (!all.invoke()) return nullptr;
+    auto list = all.get<Array>("ReturnValue");
+    if (list.count <= 0 || list.count > 128 || !list.data) return nullptr;
+    UObject* side = nullptr;
+    for (int32_t i = 0; i < list.count; ++i) {
+        auto objective = list.data[i];
+        if (!IsLive(objective)) continue;
+        Call state(objective, "GetCurrentObjectiveState");
+        if (!state.invoke() || state.get<uint8_t>("ReturnValue") != 1) continue;
+        bool main = false;
+        if (GetBoolProp(objective, "IsMainObjective", main) && main) return objective;
+        if (!side) side = objective;
+    }
+    return side;
+}
+
+void SendObjectiveText(double now) {
+    if (now - g_objectiveText.sampledAt >= 2.0) {
+        g_objectiveText.sampledAt = now;
+        auto objective = ActiveMissionObjective();
+        auto job = objective ? objective : TrackedObjectiveJob();
+        int32_t index = -1;
+        if (job && !objective) GetProp(job, "CurrentJobObjectiveIndex", index);
+        // Text conversion leaks an engine string, so it runs on a change and at a slow repeat only.
+        if (job != g_objectiveText.job || index != g_objectiveText.index || g_mission.id != g_objectiveText.mission ||
+            now - g_objectiveText.rereadAt >= 30.0) {
+            g_objectiveText.job = job;
+            g_objectiveText.index = index;
+            g_objectiveText.mission = g_mission.id;
+            g_objectiveText.rereadAt = now;
+            std::string text = objective ? ui::CallText(objective, "GetObjectiveNameText")
+                             : job ? ui::CallText(job, "GetActiveJobObjectiveText") : std::string();
+            std::string title = !text.empty() && g_mission.id
+                ? ui::CallText(FindLive("BendGameMission"), "GetCurrentActiveMissionNameText") : std::string();
+            if (text != g_objectiveText.text || title != g_objectiveText.title) {
+                g_objectiveText.text = text;
+                g_objectiveText.title = title;
+                if (++g_objectiveText.sequence == 0) ++g_objectiveText.sequence;
+                g_objectiveText.sentAt = -10;
+                Log("objectives: tracked objective '%s': %s", title.c_str(), text.empty() ? "(none)" : text.c_str());
+            }
+        }
+    }
+    if (!g_objectiveText.sequence || now - g_objectiveText.sentAt < 5.0) return;
+    g_objectiveText.sentAt = now;
+    auto packet = EncodeObjectiveText(g_session, g_objectiveText.sequence, g_objectiveText.title, g_objectiveText.text);
+    if (packet.magic == kObjectiveTextMagic) g_net->SendRaw(&packet, sizeof packet);
+}
+
+void ReceiveObjectiveText(const char* data, int len) {
+    ObjectiveTextPacket packet;
+    if (!IsGuest() || !DecodeObjectiveText(data, len, packet) || packet.session != g_peer.session || !g_peer.session)
+        return;
+    if (packet.session != g_objectiveText.session) {
+        g_objectiveText.session = packet.session;
+        g_objectiveText.shown = 0;
+    } else if (packet.sequence == g_objectiveText.received) {
+        return;
+    }
+    g_objectiveText.received = packet.sequence;
+    g_objectiveText.hostTitle = packet.title;
+    g_objectiveText.hostText = packet.text;
+    g_objectiveText.retryAt = -10;
+}
+
+// Guest: shows the host's tracked objective once per change, through the game's own objective callout.
+// Two PCs, 2026-12-15: the host's objective changed 1.6 s into its cutscene and replaced the guest's cutscene
+// notice. A changed objective now waits for the cutscene to end. The host repeats the cutscene state every
+// 2 s, so a lost end packet or a host that left cannot hold the objective back for long.
+double g_hostCutsceneUntil = -1;
+
+void ShowHostObjective(double now) {
+    // The hold also runs while a changed objective waits for the host's cutscene to end (two PCs, 2026-12-15:
+    // without it the cutscene notice faded after about 16 s).
+    bool waiting = now < g_hostCutsceneUntil;
+    if ((g_objectiveText.shown == g_objectiveText.received || waiting) && now >= g_objectiveText.keepAt) {
+        g_objectiveText.keepAt = now + 3.0;
+        static std::string last;
+        std::string state;
+        if (ui::KeepObjective(&state) && state != last) {
+            Log("objectives: holding the host's text in the tracker (%s)", state.c_str());
+            last = state;
+        }
+    }
+    if (g_objectiveText.shown == g_objectiveText.received || now < g_objectiveText.retryAt || !IsLive(g_pawn)) return;
+    if (now < g_hostCutsceneUntil) return;
+    if (g_objectiveText.hostText.empty()) {
+        g_objectiveText.shown = g_objectiveText.received;
+        Log("objectives: the host tracks no objective; tracker hidden=%d", ui::HideObjective());
+        return;
+    }
+    std::string title = g_objectiveText.hostTitle.empty() ? "Host objective" : g_objectiveText.hostTitle;
+    const char* how = ui::ShowObjective(g_pawn, title, g_objectiveText.hostText);
+    if (!how && ui::Notify(title, g_objectiveText.hostText)) how = "notice";
+    if (!how) {
+        g_objectiveText.retryAt = now + 2.0; // no HUD yet (loading)
+        return;
+    }
+    g_objectiveText.shown = g_objectiveText.received;
+    g_objectiveText.keepAt = now + 3.0;
+    Log("objectives: showing the host's objective '%s': %s (%s)", title.c_str(), g_objectiveText.hostText.c_str(), how);
+}
+
+// The host's mission cutscene. The guest runs no copy of the mission, so it is told which cinematic plays.
+struct CutsceneState {
+    double sampledAt = -10, sentAt = -10;
+    bool active = false;
+    std::string name;
+    uint32_t sequence = 0;
+    // Guest side.
+    uint32_t session = 0, received = 0, handled = 0;
+    bool hostActive = false, playing = false;
+    uint8_t hostMission = 0;
+    std::string hostName;
+    double reportAt = -1, checkAt = -1;
+    FName level{}; // research: the cinematic's streaming level forced in on the guest
+} g_cutscene;
+
+std::string CurrentCinematicName() {
+    Call level(FindLive("BendGameMission"), "GetCurrentCinematicLevel");
+    if (!level.invoke()) return {};
+    auto name = level.get<FName>("ReturnValue");
+    return name.index > 0 ? NameString(name.index) : std::string();
+}
+
+void SendCutscene(double now) {
+    if (now - g_cutscene.sampledAt >= 0.5) {
+        g_cutscene.sampledAt = now;
+        bool active = CinematicActive();
+        std::string name = active ? CurrentCinematicName() : std::string();
+        if (active && !StoryNameIsValid(name)) active = false; // not a mission cinematic the partner can look up
+        if (active != g_cutscene.active || name != g_cutscene.name) {
+            g_cutscene.active = active;
+            g_cutscene.name = name;
+            if (++g_cutscene.sequence == 0) ++g_cutscene.sequence;
+            g_cutscene.sentAt = -10;
+            Log("cutscene: host cutscene %s%s%s", active ? "'" : "ended", name.c_str(), active ? "' started" : "");
+        }
+    }
+    if (!g_cutscene.sequence || now - g_cutscene.sentAt < 2.0) return;
+    g_cutscene.sentAt = now;
+    // The mission's own data, not g_mission: a mission's opening cutscene starts before its script is live.
+    uint8_t missionId = g_mission.id;
+    UObject* data = nullptr;
+    if (auto mission = FindLive("BendGameMission"); mission && GetProp(mission, "ActiveMissionData", data) && IsLive(data))
+        GetProp(data, "MissionID", missionId);
+    if (g_cutscene.active && !missionId) return; // wait for the mission data before the first send
+    auto packet = EncodeCutscene(g_session, g_cutscene.sequence, g_cutscene.active, missionId, g_cutscene.name);
+    if (packet.magic == kCutsceneMagic) g_net->SendRaw(&packet, sizeof packet);
+}
+
+void ReceiveCutscene(const char* data, int len) {
+    CutscenePacket packet;
+    if (!IsGuest() || !DecodeCutscene(data, len, packet) || packet.session != g_peer.session || !g_peer.session) return;
+    g_hostCutsceneUntil = packet.active ? Now() + 6.0 : -1;
+    if (packet.session != g_cutscene.session) {
+        g_cutscene.session = packet.session;
+        g_cutscene.handled = 0;
+    } else if (packet.sequence == g_cutscene.received) {
+        return;
+    }
+    g_cutscene.received = packet.sequence;
+    g_cutscene.hostActive = packet.active != 0;
+    g_cutscene.hostMission = packet.mission;
+    g_cutscene.hostName = packet.name;
+}
+
+// Guest: tells the player the host watches a cutscene; with [Research] GuestCutscenes=1 it also asks the
+// game to play that cinematic here, with the host's mission data as the lookup.
+void FollowHostCutscene(double now) {
+    if (g_cutscene.reportAt >= 0 && now >= g_cutscene.reportAt) {
+        // Research: the play request alone did nothing (lab, 2026-12-14). Eight seconds on, look for the
+        // cinematic's Matinee actors (one object scan) and hand the first one to the mission's own starter.
+        g_cutscene.reportAt = -1;
+        static UObject* matineeClass = FindClass("MatineeActor");
+        auto mission = FindLive("BendGameMission");
+        UObject *found = nullptr, *current = nullptr;
+        int count = 0;
+        for (int32_t i = 0, n = ObjectCount(); matineeClass && i < n; ++i) {
+            auto object = ObjectAt(i);
+            if (!object || !IsLive(object) || !IsA(object, matineeClass)) continue;
+            std::string path = FullName(object);
+            if (path.find("Default__") != std::string::npos) continue;
+            ++count;
+            if (count <= 6) Log("cutscene: matinee %s", path.c_str());
+            if (!found && path.find(g_cutscene.hostName) != std::string::npos) found = object;
+        }
+        if (mission) GetProp(mission, "CurrentMatinee", current);
+        Log("cutscene: 8 s after the play request: cinematic active=%d level '%s' black=%d, %d matinee actors, "
+            "match=%d, current matinee=%d", CinematicActive(), CurrentCinematicName().c_str(), BlackScreenActive(),
+            count, found != nullptr, IsLive(current));
+        if (found && mission && !CinematicActive() && g_cutscene.hostActive) {
+            Call start(mission, "RequestCinematicToStart");
+            bool ok = start.set("TheMatinee", found).set("SafeTeleportPoint", static_cast<UObject*>(nullptr)).invoke();
+            Log("cutscene: RequestCinematicToStart(%s) call=%d returned=%d", Name(found).c_str(), ok,
+                ok && start.get<bool>("ReturnValue"));
+            g_cutscene.playing = ok;
+            g_cutscene.checkAt = now + 4.0;
+        }
+    }
+    if (g_cutscene.checkAt >= 0 && now >= g_cutscene.checkAt) {
+        g_cutscene.checkAt = -1;
+        Log("cutscene: 4 s after the start request: cinematic active=%d level '%s' black=%d", CinematicActive(),
+            CurrentCinematicName().c_str(), BlackScreenActive());
+    }
+    if (g_cutscene.handled == g_cutscene.received || !IsLive(g_pawn)) return;
+    g_cutscene.handled = g_cutscene.received;
+    auto mission = FindLive("BendGameMission");
+    if (!g_cutscene.hostActive) {
+        Log("cutscene: the host's cutscene ended");
+        if (g_cutscene.playing && CinematicActive()) {
+            Call skip(mission, "SkipCurrentCinematic");
+            Log("cutscene: skipping the local copy (%s)", skip.invoke() ? "ok" : "failed");
+        }
+        if (g_cutscene.level.index) {
+            Log("cutscene: released level %s (%d)", NameString(g_cutscene.level.index).c_str(),
+                StreamingAction("ClearActionOnStreamingLevels", g_cutscene.level, false));
+            g_cutscene.level = {};
+        }
+        g_cutscene.playing = false;
+        g_objectiveText.shown = 0; // put the host's objective back in the tracker
+        if (g_objectiveText.hostText.empty()) ui::HideObjective();
+        return;
+    }
+    Log("cutscene: the host watches '%s' (mission %u)", g_cutscene.hostName.c_str(), g_cutscene.hostMission);
+    // The tracker stays up for the whole cutscene; a notice would be gone after a few seconds.
+    const char* how = ui::ShowObjective(g_pawn, g_objectiveText.hostTitle.empty() ? "Theys Gone" : g_objectiveText.hostTitle,
+                                        "The host is watching a cutscene");
+    if (!how && ui::Notify("Theys Gone", "The host is watching a cutscene")) how = "notice";
+    Log("cutscene: told the player (%s)", how ? how : "no HUD");
+    if (!g_cfg.guestCutscenes || !IsLive(mission)) return;
+    UObject* data = nullptr;
+    if (g_cutscene.hostMission) {
+        Call lookup(mission, "GetMissionDataFromIDNew");
+        if (lookup.set<uint8_t>("MissionID", g_cutscene.hostMission).invoke()) data = lookup.get<UObject*>("ReturnValue");
+    }
+    FName id{FindNameIndex(g_cutscene.hostName.c_str()), 0};
+    if (id.index <= 0 || !IsLive(data)) {
+        Log("cutscene: cannot play it here (name known=%d, mission data=%d)", id.index > 0, IsLive(data));
+        return;
+    }
+    // The play request alone streamed nothing in (lab, 2026-12-14), so the cinematic's level is forced in the
+    // way the partner's mission weather level is.
+    if (auto level = FindStreamingLevel(g_cutscene.hostName)) {
+        FName package{};
+        GetProp(level, "PackageNameToLoad", package);
+        if (!package.index) GetProp(level, "PackageName", package);
+        bool ok = StreamingAction("PerformActionOnStreamingLevels", package, true);
+        if (ok) g_cutscene.level = package;
+        Log("cutscene: forcing level %s in (%d)", NameString(package.index).c_str(), ok);
+    } else {
+        Log("cutscene: no streaming level named '%s' here", g_cutscene.hostName.c_str());
+    }
+    Call preload(mission, "PreLoadCinematicLevelByID");
+    bool preloaded = preload.set("CinID", id).invoke();
+    Call play(mission, "PlayMissionCinematicByID");
+    bool played = play.set("CinematicID", id).set("OverrideMissionData", data).invoke();
+    g_cutscene.playing = played;
+    g_cutscene.reportAt = now + 8.0;
+    Log("cutscene: asked the game to play '%s' with %s (preload %d, play %d)", g_cutscene.hostName.c_str(),
+        Name(data).c_str(), preloaded, played);
+}
+
 void SampleStory(double now) {
     if (now - g_story.sampledAt < kStorySampleInterval) return;
     g_story.sampledAt = now;
@@ -8500,6 +8840,8 @@ void UpdateStory(double now) {
     }
     if (!IsGuest()) {
         if (!g_cfg.hostSave) return;
+        SendObjectiveText(now);
+        SendCutscene(now);
         if (g_cfg.missionObjectiveSync && now - g_story.objectiveSentAt >= kObjectiveProgressInterval) {
             g_story.objectiveSentAt = now;
             for (const auto& objective : research::CompletedObjectiveProgress()) {
@@ -8533,6 +8875,8 @@ void UpdateStory(double now) {
     }
     if (!SaveGuardAdopted() || SaveGuardPinned() || g_saveLoading || g_loadVerificationPending) return;
     SampleStory(now);
+    ShowHostObjective(now);
+    FollowHostCutscene(now);
     if (Options().objectiveSync) {
         size_t applied = 0;
         while (!g_objectiveProgress.pending.empty() && applied < kObjectiveProgressApplyPerTick) {
@@ -8977,6 +9321,7 @@ void HookedProcessEvent(UObject* obj, UObject* fn, void* parms) {
     if (g_ready && GetCurrentThreadId() == g_gameThread && !g_inTick && g_proxy.pawn && fn) {
         g_inTick = true;
         OnEnemySwing(obj, fn, parms);
+        if (g_cfg.attackTrace) TraceAttackEvent(obj, fn);
         g_inTick = false;
     }
     if (g_ready && research::Tracing() && GetCurrentThreadId() == g_gameThread && !g_inTick)
@@ -9078,6 +9423,8 @@ Config LoadConfig(const std::wstring& ini) {
     c.hostSave = GetPrivateProfileIntW(L"Coop", L"HostSave", 1, ini.c_str()) != 0;
     c.debugTools = GetPrivateProfileIntW(L"Coop", L"DebugTools", 0, ini.c_str()) != 0;
     c.pawnEnemies = GetPrivateProfileIntW(L"Research", L"PawnEnemies", 1, ini.c_str()) != 0;
+    c.attackTrace = GetPrivateProfileIntW(L"Research", L"AttackTrace", 0, ini.c_str()) != 0;
+    c.guestCutscenes = GetPrivateProfileIntW(L"Research", L"GuestCutscenes", 0, ini.c_str()) != 0;
     c.crowdDisplay = c.debugTools && GetPrivateProfileIntW(L"Research", L"CrowdDisplay", 0, ini.c_str()) != 0;
     c.companionResourceTrace = GetPrivateProfileIntW(L"Research", L"CompanionResourceTrace", 0, ini.c_str()) != 0;
     c.debugInMissions = GetPrivateProfileIntW(L"Research", L"DebugInMissions", 0, ini.c_str()) != 0;
