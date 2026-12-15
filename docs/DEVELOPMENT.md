@@ -409,6 +409,12 @@ back to pose replicas for comparison runs; over Steam a dozen pose replicas
 exceed what Steam accepts. The `perf: stand-ins` log line counts
 motions, events, one-shots played and stand-ins spawned.
 
+`[Research] AttackTrace=1` logs the first three fire, melee and damage events per class as `attack-trace:` lines while a partner stand-in exists. Research only; it showed nothing in its one lab run.
+
+`[Research] GuestCutscenes=1` (guest, experimental) asks the game to play the
+host's mission cutscene on the guest; so far it has no effect, and the
+default is a notice.
+
 `[Research] CrowdDisplay=1` requires `DebugTools=1` on both games. It is a
 display-only horde prototype: it samples at most 256 body indices,
 uses one loaded mesh and looping animation for all replicas, and does not

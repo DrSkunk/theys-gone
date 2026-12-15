@@ -33,7 +33,7 @@ Sections are not in chronological order. Index by date:
 | 2026-12-04 | Crash baseline and native Steam join; Guarded native combat attempts; Native presentation stage control; Native host input and focus control; Native loading join trace; Ordered native loading caller trace; Ambient generator loading attribution; Ambient loading completion trace; Native loading pause control; Native loading singleton association |
 | 2026-12-07 | Native loading trace blocked by Steam identity; Native loading generator Tick comparison; Companion skin-cache setting and per-LOD path; Native loading per-call dispatch trace |
 | 2026-12-13 | Lab state and two-PC baseline setup; Two-PC Steam baseline of the core loop; Native connected-loading suppression; Native teardown fault analysis; Native disconnect cleanup; Evidence review and roadmap rewrite; Two-PC Steam baseline, second session with debug tools; Horde-display host fault: cause found and fixed; Host fault at exe+0x2b954fe: offline analysis and readiness guard; Two-PC Steam session: guest keys and natural-pool enemies in both pipelines |
-| 2026-12-14 | Mesh readiness guard: regression run; Enemy looks and materials: lab runs with pool-spawned Swarmers; Two-PC Steam session: enemy looks and materials; Two-PC Steam session: guest keys after a click, grey heads, crash tests; Grey enemy heads: cause found in the lab; Two-PC Steam session, roles swapped: crash recovery, debug walk, guest keys; Two-PC Steam session: grey heads persist; Steam refuses the pose stream; Stand-ins with the owner's materials: lab regression; Two-PC Steam session: stand-ins dressed as the owner's enemies; Stand-ins as the default: `coop` regression; Guest without god mode in a woken horde; Two-PC Steam session: guest without god mode in a woken horde |
+| 2026-12-14 | Mesh readiness guard: regression run; Enemy looks and materials: lab runs with pool-spawned Swarmers; Two-PC Steam session: enemy looks and materials; Two-PC Steam session: guest keys after a click, grey heads, crash tests; Grey enemy heads: cause found in the lab; Two-PC Steam session, roles swapped: crash recovery, debug walk, guest keys; Two-PC Steam session: grey heads persist; Steam refuses the pose stream; Stand-ins with the owner's materials: lab regression; Two-PC Steam session: stand-ins dressed as the owner's enemies; Stand-ins as the default: `coop` regression; Guest without god mode in a woken horde; Two-PC Steam session: guest without god mode in a woken horde; Host objective and cutscene on the guest |
 
 ## Weapon-wheel and pause timing investigation (2026-10-31)
 
@@ -9592,3 +9592,129 @@ separate-PC behavior.
   remain invisible to the guest (roadmap item 4).
 - **Cleanup:** menu quit; `restore` matched 57 and 85 save files, ASI and
   INI; `status both` shows the original ASI and no game running.
+
+### Host objective and cutscene on the guest (2026-12-14, one PC, two games, LAN)
+
+- **Owner decision:** the guest must see the host's mission objectives and
+  cutscenes; the game's own UI is the accepted way to show them.
+- **Scenario:** new `objective-text`: host on the later save, guest joined,
+  host starts mission 56 (`PBC2`, *Don't Get Caught*) with
+  `StartMissionFromID`.
+- **Change:** new datagrams `DMOT` (the host's tracked objective as text,
+  sent on change and every 5 s) and `DMCS` (the host's mission cinematic
+  by name while it plays).
+- **Ten runs** (`objective-text-20261214T221010` to `…T234634`). **Objectives:**
+  - Run 1 **FAIL**: no text. A mission's objectives are `BendObjective`
+    actors of the mission script (`GetAllObjectives`,
+    `GetObjectiveNameText`), not job objectives.
+  - Runs 2 and 3: host logged `tracked objective 'Don't Get Caught':
+    Follow Skizzo`; the guest called the UI library's
+    `AddObjectiveUnlocked` without error, but its screenshot showed
+    nothing on the HUD.
+  - Runs 4 to 6 **PASS**: the guest calls `DisplayNewObjective` on the
+    HUD's `_Objectives` widget. Screenshot (viewed): "Follow Skizzo" with
+    the "DON'T GET CAUGHT" tag top left, as on the host.
+- **Cutscene, observed on the host:** `cin_PBC_hike_start` played for
+  about 30 s. `GetCurrentCinematicLevel` names it, and
+  `HandleOnMissionCinematicBegan`/`Ended(Message=<name>)` pass through
+  ProcessEvent.
+- **Cutscene on the guest, `[Research] GuestCutscenes=1`, three attempts,
+  all without effect:**
+  - `PreLoadCinematicLevelByID` then `PlayMissionCinematicByID(name,
+    PBC2-MissionData)`: both calls returned, no cinematic became active.
+  - Eight seconds later the guest had one Matinee actor in the world (a
+    generic fade), none from the cinematic's level, so there was nothing
+    to hand to `RequestCinematicToStart`.
+  - Forcing the level in by name, as the mission weather level is: the
+    guest's world has no streaming level named `cin_PBC_hike_start`.
+- **Derived:** the mission registers its cinematic levels itself; a game
+  that does not run the mission has none of them. Native playback on the
+  guest is stopped here after three approaches.
+- **Fallback:** a notice shown at the start was gone 12 s into the
+  cutscene (screenshot). The guest's objective tracker is now given "The
+  host is watching a cutscene", then the host's objective again (log
+  lines in runs 8 and 9).
+- **How long the tracker shows it (runs 8 and 9, screenshots):** the text
+  is on screen during the tracker's new-objective animation. Twelve
+  seconds later run 8 showed the guest's own stale objective ("DRIVE TO
+  LOCATION") instead. Run 9 writes the host's text back every 3 s
+  (`StorePersistantData`, `UpdateObjectiveData`): the stale text no
+  longer appeared, but the tracker was empty at 12 s and 20 s.
+- **Fixed in run 10** (`…T234634`): the tracker reported `banner=0
+  objective=0 quest=1` once its animation ended; the mod then calls the
+  game's `UpdateObjective` with `NotNew`. Screenshots: "The host is
+  watching a cutscene / THEYS GONE" 12 s into the host's cutscene and
+  "Follow Skizzo / DON'T GET CAUGHT" 20 s after the objective. The flags
+  stay 0, so the call repeats every 3 s; no flicker seen in two stills.
+- **Also observed:** the guest got Skizzo and his bike as companion
+  replicas 36 m away; the mission start moved the host there.
+- **Unknown:** objective text for open-world jobs (no tracked job on this save);
+  hiding the tracker when the host's mission ends; a counter or timer
+  objective; two PCs.
+- **Next for cutscenes, if native playback is wanted:** find how the
+  mission adds its cinematic levels to the world (a `LevelStreaming`
+  object created from `CinematicLevelsToLoad`) and do the same on the
+  guest. This is a research item, not a quick fix.
+- **Cleanup:** retained clones archived intact; saves unchanged; no
+  `fault:` line in any run.
+
+## Armed humans near a guest without god mode (2026-12-15, one PC, two games, LAN)
+
+QA level: lab, exploratory. Scenario `marauders`, build `0.6.0-dev` of
+2026-12-14 23:56, late save, host in god mode, guest not.
+
+- **Hypothesis:** six ambient Marauders shoot the guest's stand-in and the
+  health loss is forwarded because a shown human fights it.
+- **Run 1** (`marauders-20261214T235811`): the guest showed six
+  `MarauderPawn_C` stand-ins. Five of six targeted the host beside it;
+  no health-loss or swing line for the guest's stand-in. Check SKIP.
+- **Run 2** (`marauders-20261215T000813`): the host stepped 70 m away
+  after 18 s. Marauders targeting the stand-in rose from 0 to 6 of 6 over
+  a minute, nearest 290 cm. Still no health-loss or swing line, guest
+  health unchanged. Check SKIP. No fault, saves unchanged, both runs.
+- **Observed:** armed humans are shown on the guest and do pick the
+  stand-in as target. **Unknown:** whether they fired; whether a shot at
+  the stand-in registers as health loss at all. The forwarding rule was
+  therefore not exercised.
+- **Run 3** (`marauders-20261215T083101`, `[Research] AttackTrace=1`,
+  a new trace of fire, melee and damage events): zero trace lines while
+  5 of 9 streamed enemies targeted the stand-in at awareness 2, nearest
+  355 cm. Either the spawned Marauders never attacked, or the trace
+  misses events raised inside the mod's own tick; not separated.
+- **Stopped after three runs.** Ambient-spawned Marauders are a poor
+  fixture. Next: an armed-human fight in a real camp or mission, with the
+  trace first checked against a Swarmer swing it is known to see.
+
+## Host objective and cutscene notice on the guest, two PCs (2026-12-15, Steam)
+
+QA level: two PCs. Sessions K to K5, handheld host (day-736 save), desktop
+guest, default settings plus `DebugTools=1`; host also `[Research]
+MissionActions=1` to start mission 56 by debug command. Every session: 0
+refused Steam sends, no fault line, menu quit, `restore` PASS (57 and 85
+save files, ASI and INI match).
+
+- **K** (`20261215k-steam`): stopped before the mission; the brief left
+  out `MissionActions`. Join and transfer worked (47.8 s).
+- **K2** (build `005968a42c9759a8`): screenshot shows the host's
+  open-world objective on the guest ("Locate Sterile Bandages / HOST
+  OBJECTIVE"; the host sends no title for it). **Fault found:** the host's
+  objective changed 1.6 s into its cutscene and replaced the guest's
+  cutscene notice for the rest of the 38 s cutscene.
+- **K3** (`23a9e96d2a22df85`, a changed objective waits for the cutscene
+  to end): "Follow Skizzo / DON'T GET CAUGHT" on screen 24 s after it
+  arrived. Notice not on screen 7 s in: the tracker fell back to the
+  previous text.
+- **K4** (`5cc62c4c2d75e426`, new text stored in the tracker at once):
+  notice on screen at 5 s, faded at 16 s, gone at 26 s. Cause: the 3 s
+  hold stopped while an objective was waiting.
+- **K5** (`e6c0c268e5fd1f31`, hold runs while waiting): notice on screen
+  at 5, 16, 17 and 30 s of a 39 s cutscene (30 s shot viewed by the main
+  agent); "Follow Skizzo / DON'T GET CAUGHT" stable 14 s after arriving.
+- **Left over:** about 6 s after each change the text fades once and
+  returns at the next hold (seen mid-fade at 6 s in K5). At the cutscene's
+  end the guest briefly shows the host's stale text under the new mission
+  name before the new objective, as the host itself reports it. The
+  mission was started by debug command, not played; nothing past its
+  first objective was tested.
+- Lab regression after the K3 fix: `objective-text-20261215T091133` PASS,
+  new text on screen 7 s after a change.

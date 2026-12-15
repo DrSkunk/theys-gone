@@ -162,7 +162,7 @@ horde the guest showed 7 horde pawns and took 30 of 30 hits from them, 59
 crowd hits withheld, no refused sends ([session J](REPLICATION-RESEARCH.md#two-pc-steam-session-guest-without-god-mode-in-a-woken-horde-2026-12-14-two-pcs-steam)).
 *Steps left:*
 1. What a dead stand-in looks like on the guest (not identified yet).
-2. Ranged damage from armed humans under the new forwarding rule.
+2. Ranged damage from armed humans: shown and targeting the guest in the lab (`marauders`), no attack seen in three runs; needs a real camp fight.
 3. Remove the README warning once the fixes are released.
 *Start:* `ParkedPawn`, `SharedEnemy`, `FinishEnemyScan` and
 `UpdatePartnerProxy` in `coop.cpp`; `enemy.hpp`; `standin.cpp`.
@@ -210,6 +210,18 @@ Enemy melee damage is an estimate today and ranged damage is unverified.
 mode off on both sides, then on two PCs.
 
 ### 6. One whole mission (L2)
+
+*Owner priority since 2026-12-14:* push one story mission end to end before
+more edge work; the guest must see objectives and cutscenes.
+*Status (two PCs, 2026-12-15):* the guest's HUD tracker shows the host's
+objective ("Follow Skizzo", `PBC2`) and, during a host cutscene, "The host
+is watching a cutscene" ([log](REPLICATION-RESEARCH.md#host-objective-and-cutscene-notice-on-the-guest-two-pcs-2026-12-15-steam)).
+**To improve (owner, 2026-12-15):** the guest gets a text notice, not the
+cutscene. Playing it failed three ways: its level does not exist in a
+world that does not run the mission ([log](REPLICATION-RESEARCH.md#host-objective-and-cutscene-on-the-guest-2026-12-14-one-pc-two-games-lan)).
+*Next:* a person plays `PBC2` as host on two PCs (injected keys cannot
+play a mission); native cutscenes need research into how a mission adds
+its cinematic levels.
 
 Pick one mission per category from [story co-op](STORY-COOP.md) and play it
 with a connected guest: start, cutscene, companion, objectives, completion,

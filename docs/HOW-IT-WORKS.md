@@ -317,6 +317,8 @@ The same socket carries more types, each identified by its own magic:
 | `DGSV` | Save transfer: request, offer, chunk pull, 1 KB chunk | only while a guest downloads the host's save |
 | `DMST` | Story signature: host's live and last-saved job and mission progress | every 1 s from the host |
 | `DMOB` | Completed objective: job, objective and sequence | every 3 s when the host's objective sync is on (default) |
+| `DMOT` | The host's tracked mission objective as text: mission name and objective | on change and every 5 s |
+| `DMCS` | The host's mission cutscene: cinematic name while it plays, mission ID | on start and end, repeated every 2 s |
 | `DMEH` | Hit on the other player's enemy: entity, damage, shot or melee | per hit, sent twice |
 | `DMPX` | Enemy strike on the other player: damage | per hit, sent twice |
 | `DUTY` | Tutorial panel kind, stable asset path, session and wrapping state sequence (version 2) | 2 Hz while connected |

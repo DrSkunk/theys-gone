@@ -21,8 +21,8 @@ reading it.
   (roadmap item 8), not something to build features on.
 - **Proven on two PCs over Steam:** menu join, host-save transfer, avatars,
   time and weather, guest save safety, leave and rejoin, recovery from a
-  killed guest or host, and spawn-pool enemies shown as dressed pawn
-  stand-ins. Everything else is one-PC lab evidence or untested.
+  killed guest or host, spawn-pool enemies shown as dressed pawn
+  stand-ins, and the host's objective text on the guest's HUD. Everything else is one-PC lab evidence or untested.
 - **Biggest gap:** the game's own enemies. Pawn stand-ins are the default
   since 2026-12-14, but a natural swarm has not been retested on two PCs
   with them, and hordes are not shown.
