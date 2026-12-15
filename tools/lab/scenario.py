@@ -3699,6 +3699,74 @@ def tutorial_display_calls(log: str) -> list[str]:
     )
 
 
+def scenario_objective_text(lab: Lab, checks: Checks) -> None:
+    """The guest runs no copy of the host's mission: it must be shown the host's tracked objective as text."""
+    if not start_host(lab, checks, save=LATE_SAVE) or not start_guest(lab, checks):
+        return
+    if not check_joined(lab, checks, "host", "guest", "objective"):
+        return
+    # Titles contain apostrophes ("Don't Get Caught"), so the title ends at the last quote before the colon.
+    host_pattern = r"objectives: tracked objective '(.*?)': (.+)"
+    guest_pattern = r"objectives: showing the host's objective '(.*?)': (.+) \((objective tracker|objective callout|notice)\)"
+
+    def last(name: str, pattern: str) -> tuple | None:
+        found = re.findall(pattern, lab.log_text(name))
+        return found[-1] if found else None
+
+    def shown_matches(label: str, shot: str) -> None:
+        deadline = time.time() + 40
+        host = guest = None
+        while time.time() < deadline:
+            host, guest = last("host", host_pattern), last("guest", guest_pattern)
+            if host and guest and guest[1] == host[1]:
+                break
+            time.sleep(1)
+        lab.shot("guest", shot)
+        lab.shot("host", shot)
+        checks.check(f"{label}: host reports its tracked objective", bool(host) and host[1] != "(none)", f"{host}")
+        checks.check(f"{label}: guest shows the same text", bool(host and guest) and guest[1] == host[1] and
+                     (guest[0] == host[0] or not host[0]), f"host {host} guest {guest}")
+        checks.check(f"{label}: guest uses the game's objective tracker", bool(guest) and guest[2] == "objective tracker",
+                     f"{guest[2] if guest else None}")
+
+    before = last("host", host_pattern)
+    lab.debug("host", "mission-watch-on")
+    lab.debug("host", "mission-act",
+              f"BendGameMission.StartMissionFromID - MissionID={LATE_SAVE_MISSION} OnlyLoadIfUnlocked=0")
+    started = lab.wait_for("host", lambda s: bool(s.get("mission", {}).get("code")), timeout=90)
+    if not checks.check("host starts the mission", started is not None, f"{(started or {}).get('mission')}"):
+        return
+    time.sleep(12)
+    lab.shot("guest", "objective-during-cutscene")
+    changed = None
+    deadline = time.time() + 120
+    while time.time() < deadline and changed is None:
+        now = last("host", host_pattern)
+        if now and now != before and now[1] != "(none)":
+            changed = now
+        time.sleep(1)
+    checks.check("host's tracked objective changes in the mission", changed is not None, f"{before} -> {changed}")
+    shown_matches("in the mission", "objective-mission")
+    # Two PCs, 2026-12-15: 7 s after a change the tracker showed the previous text again.
+    time.sleep(6)
+    lab.shot("guest", "objective-7s")
+    # Cutscenes: the host announces each mission cinematic; what the guest does with it is logged.
+    time.sleep(14)
+    host_cuts = re.findall(r"cutscene: host cutscene '(\S+)' started", lab.log_text("host"))
+    guest_cuts = [line.split("cutscene: ", 1)[1] for line in lab.log_text("guest").splitlines() if "cutscene: " in line]
+    if host_cuts:
+        checks.check("guest is told about the host's cutscene",
+                     any("told the player (objective tracker)" in line for line in guest_cuts),
+                     f"host {host_cuts}; guest {guest_cuts[:6]}")
+    else:
+        checks.skip("guest is told about the host's cutscene", "the host played no cutscene in this window")
+    lab.shot("guest", "objective-later")
+    faults = [line for line in (lab.log_text("host") + lab.log_text("guest")).splitlines() if "fault:" in line]
+    checks.check("no fault on either game", not faults, faults[0] if faults else "none")
+    guest = lab.snapshot("guest") or {}
+    checks.check("guest stays connected", connected(guest), f"{guest.get('connected')}")
+
+
 def scenario_job_recon(lab: Lab, checks: Checks) -> None:
     """Read-only: list the late save's jobs, objectives, map icons and fast-travel points for mission planning."""
     if not start_host(lab, checks, save=LATE_SAVE):
@@ -4433,6 +4501,78 @@ def scenario_horde_pawns(lab: Lab, checks: Checks) -> None:
             lab.debug("guest", "end", timeout=40)
 
 
+def scenario_marauders(lab: Lab, checks: Checks) -> None:
+    """Armed humans near a guest without god mode: which of their attacks reach the guest, and are they shown."""
+    if not start_host(lab, checks, save=LATE_SAVE) or not start_guest(lab, checks):
+        return
+    if not check_joined(lab, checks, "host", "guest", "marauders"):
+        return
+    ok, text = lab.debug("host", "begin")
+    if not checks.check("host opens a debug session", ok, text):
+        return
+    guest_debug = False
+    try:
+        guest_debug, text = lab.debug("guest", "begin")
+        if not checks.check("guest opens a debug session", guest_debug, text):
+            return
+        lab.debug("host", "god-on")
+        host_mark, guest_mark = len(lab.log_text("host")), len(lab.log_text("guest"))
+        start_health = (lab.snapshot("guest") or {}).get("health")
+        ok, text = lab.debug("host", "spawn-horde", "arcade MarauderPawn 6", timeout=40)
+        line = next((entry for entry in reversed(lab.log_text("host")[host_mark:].splitlines())
+                     if "research: spawn-horde:" in entry), text)
+        if not checks.check("host spawns ambient Marauders", ok and "returned true" in line, line[-160:]):
+            return
+        shots = 0
+        for step in range(30):
+            time.sleep(3)
+            # Run 20261214T235811: with the host beside the guest, five of six Marauders targeted the host
+            # and none hurt the guest's stand-in. The host steps 70 m away so the stand-in is the near target.
+            if step == 6:
+                ok, text = lab.debug("host", "move-by", "70 0", timeout=40)
+                checks.check("host moves 70 m away from the guest", ok, text)
+            state = lab.snapshot("guest") or {}
+            if shots < 2 and state.get("enemies", {}).get("replicas", 0) >= 2:
+                lab.shot("guest", f"marauders-{shots}")
+                lab.shot("host", f"marauders-{shots}")
+                shots += 1
+            health = state.get("health")
+            if isinstance(health, (int, float)) and isinstance(start_health, (int, float)) and \
+                    health <= start_health - 60:
+                break
+        lab.debug("guest", "god-on")
+        host_log, guest_log = lab.log_text("host")[host_mark:], lab.log_text("guest")[guest_mark:]
+        classes = sorted({m[1] for m in re.finditer(r"enemies: stand-in \d+ is a (\S+?)(?:_\d+)?$", guest_log, re.M)})
+        checks.check("guest shows the Marauders as stand-ins", any("Marauder" in name for name in classes),
+                     f"classes {', '.join(classes) or 'none'}")
+        proxy = re.findall(r"partner stand-in took ([\d.]+) ([^;]*); (forwarded|not forwarded)", host_log)
+        swings = re.findall(r"\(enemy \d+\) swung at the partner from \d+ cm; forwarded", host_log)
+        hits = re.findall(r"enemies: partner enemy hit you for ([\d.]+)", guest_log)
+        sent = [entry for entry in proxy if entry[2] == "forwarded"]
+        kinds = sorted({f"{who} ({verdict})" for _, who, verdict in proxy})
+        end_health = (lab.snapshot("guest") or {}).get("health")
+        if proxy or swings:
+            checks.check("Marauder attacks on the guest's stand-in reach the guest",
+                         bool(hits) and len(hits) == len(sent) + len(swings),
+                         f"{len(proxy)} health-loss events ({len(sent)} forwarded), {len(swings)} swings, "
+                         f"{len(hits)} guest hits {sorted(set(hits))[:6]}; health {start_health} -> {end_health}; "
+                         f"{kinds[:6]}")
+        else:
+            checks.skip("Marauder attacks on the guest's stand-in reach the guest",
+                        "no Marauder hurt the guest's stand-in")
+        faults = [entry for entry in (host_log + guest_log).splitlines() if "fault:" in entry]
+        checks.check("no fault on either game", not faults, faults[0] if faults else "none")
+        checks.check("guest stays connected", connected(lab.snapshot("guest") or {}), "")
+    finally:
+        lab.debug("host", "cleanup", timeout=40)
+        lab.debug("host", "god-off")
+        ok, text = lab.debug("host", "end", timeout=40)
+        checks.check("host debug session ends and saving is restored", ok, text)
+        if guest_debug:
+            lab.debug("guest", "god-off")
+            lab.debug("guest", "end", timeout=40)
+
+
 def crowd_member_count(log: str) -> int:
     counts = re.findall(r"horde-members: (\d+) visible crowd members; manager lists \d+", log)
     return int(counts[-1]) if counts else 0
@@ -4747,6 +4887,7 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "horde": scenario_horde,
     "horde-display": scenario_horde_display,
     "horde-pawns": scenario_horde_pawns,
+    "marauders": scenario_marauders,
     "standin": scenario_standin,
     "pool-enemies": scenario_pool_enemies,
     "pair": scenario_pair,
@@ -4776,6 +4917,7 @@ SCENARIOS: dict[str, Callable[[Lab, Checks], None]] = {
     "midjoin": scenario_midjoin,
     "dropinout": scenario_dropinout,
     "coop": scenario_coop,
+    "objective-text": scenario_objective_text,
     "job-recon": scenario_job_recon,
     "ambush-camp": scenario_ambush_camp,
     "tutorial-census": scenario_tutorial_census,
